@@ -9,6 +9,47 @@ from puresound.nnet.loss.sdr import si_snr
 
 _DNSMOS_METRICS = {}
 
+# onnxruntime session config key that turns off its KleidiAI (Arm) kernels.
+_ORT_DISABLE_KLEIDIAI = "mlas.disable_kleidiai"
+
+
+def _keep_dnsmos_off_kleidiai() -> None:
+    """Make torchmetrics build its DNSMOS sessions with KleidiAI turned off.
+
+    With the KleidiAI kernels (onnxruntime 1.26.0 on an Apple M4), every DNSMOS
+    run whose input differs from the previous one leaves memory behind. That is
+    about 250 MB per 20 s clip, and dropping the session does not give it back.
+    Scoring the 921-clip DNS dev set in one process therefore outgrows the
+    machine, and the OS kills it. Rerunning the same input does not grow, which
+    is why a short smoke test never shows it.
+
+    Without KleidiAI the scores match to 1e-5 and memory stays flat. The cost is
+    speed: about 2.7x slower on an M4, roughly 0.15 real-time factor per thread.
+    The product's streaming frame graphs do not grow and keep the fast kernels;
+    only the DNSMOS sessions are changed. On builds without KleidiAI the setting
+    does nothing.
+
+    torchmetrics creates the sessions itself and accepts no session options, so
+    this wraps the ``InferenceSession`` name its loader calls. The wrap happens
+    once, and the loader's cache is emptied then, so a session built before the
+    wrap is never reused.
+    """
+    import onnxruntime
+    import torchmetrics.functional.audio.dnsmos as functional
+
+    real = functional.InferenceSession
+    if getattr(real, "_puresound_kleidiai_off", False):
+        return
+
+    def session(path, *args, sess_options=None, **kwargs):
+        options = sess_options if sess_options is not None else onnxruntime.SessionOptions()
+        options.add_session_config_entry(_ORT_DISABLE_KLEIDIAI, "1")
+        return real(path, *args, sess_options=options, **kwargs)
+
+    session._puresound_kleidiai_off = True
+    functional.InferenceSession = session
+    functional._cached_load_session.cache_clear()
+
 
 def _mono_audio_tensor(wav: torch.Tensor) -> torch.Tensor:
     wav = wav.detach().cpu().float()
@@ -123,6 +164,9 @@ class Metrics:
         worker pool must pass 1, because ``torch.set_num_threads(1)`` in the worker
         does not reach onnxruntime, so every worker would otherwise start a full
         set of threads and oversubscribe the machine.
+
+        The sessions are built with onnxruntime's KleidiAI kernels turned off,
+        which stops a per-clip memory leak; see ``_keep_dnsmos_off_kleidiai``.
         """
         del clean
         try:
@@ -137,6 +181,7 @@ class Metrics:
 
         key = (int(sr), bool(personalized), num_threads)
         if key not in _DNSMOS_METRICS:
+            _keep_dnsmos_off_kleidiai()
             _DNSMOS_METRICS[key] = DeepNoiseSuppressionMeanOpinionScore(
                 fs=int(sr),
                 personalized=bool(personalized),

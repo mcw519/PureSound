@@ -1,6 +1,7 @@
 """``puresound.metrics``: the wrappers' input handling and forwarding, the
 scores computed in-house, and DNSMOS -- an optional dependency whose ONNX
-sessions must be told their thread count by the caller."""
+sessions must be told their thread count by the caller and are built with
+onnxruntime's KleidiAI kernels off."""
 
 import builtins
 
@@ -126,6 +127,7 @@ def test_dnsmos_names_its_optional_dependency_and_caches_one_session_per_thread_
 
     monkeypatch.setattr(dnsmos, "DeepNoiseSuppressionMeanOpinionScore", Fake)
     monkeypatch.setattr(metrics_module, "_DNSMOS_METRICS", {})
+    monkeypatch.setattr(metrics_module, "_keep_dnsmos_off_kleidiai", lambda: None)
     wav = torch.zeros(1, 16000)
     Metrics.dnsmos_p835(None, wav, sr=16000, num_threads=1)
     Metrics.dnsmos_p835(None, wav, sr=16000, num_threads=1)   # cached: no second build
@@ -144,6 +146,40 @@ def test_dnsmos_names_its_optional_dependency_and_caches_one_session_per_thread_
     monkeypatch.setattr(builtins, "__import__", blocked_import)
     with pytest.raises(ModuleNotFoundError, match="DNSMOS requires"):
         Metrics.dnsmos_p835(torch.zeros(16000), torch.zeros(16000))
+
+
+def test_dnsmos_sessions_are_built_with_kleidiai_off(monkeypatch, tmp_path):
+    """With KleidiAI (onnxruntime 1.26.0, Apple M4), the DNSMOS graphs keep
+    ~250 MB per distinct clip and the OS kills a long scoring run. Every
+    session torchmetrics' loader builds, including one it builds with no
+    options, must carry the switch that turns those kernels off. The wrap is
+    applied once and empties the loader's cache, so a session built earlier is
+    not reused."""
+    pytest.importorskip("onnxruntime")
+    functional = pytest.importorskip("torchmetrics.functional.audio.dnsmos")
+
+    built = []
+
+    def recording_session(path, *args, sess_options=None, **kwargs):
+        built.append(sess_options.get_session_config_entry("mlas.disable_kleidiai"))
+        return object()
+
+    monkeypatch.setattr(functional, "InferenceSession", recording_session)
+    cleared = []
+    monkeypatch.setattr(functional, "_cached_load_session",
+                        type("Cache", (), {"cache_clear": lambda self: cleared.append(True)})())
+    model = tmp_path / "sig_bak_ovr.onnx"
+    model.write_bytes(b"")  # the loader only checks that the file exists
+
+    metrics_module._keep_dnsmos_off_kleidiai()
+    wrapped = functional.InferenceSession
+    metrics_module._keep_dnsmos_off_kleidiai()  # idempotent: no second wrap, no second clear
+    assert functional.InferenceSession is wrapped
+    assert cleared == [True]
+
+    functional._load_session(str(model), torch.device("cpu"), 1)  # torchmetrics passes its options
+    functional.InferenceSession(str(model))                        # built with no options at all
+    assert built == ["1", "1"]
 
 
 class EchoMetricSystem(EncDecMaskBase):
