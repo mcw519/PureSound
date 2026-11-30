@@ -924,23 +924,23 @@
   },
   {
    "revision": "504ee3ae9a7fdeb520218aaffdabe5134c8b2159",
-   "created_at": "2026-11-23T03:32:53+00:00",
+   "created_at": "2026-11-30T03:34:31+00:00",
    "platforms": {
     "linux": {
      "machine": {
       "system": "Linux",
       "machine": "x86_64",
-      "cpu": "AMD EPYC 9V45 96-Core Processor",
+      "cpu": "Intel(R) Xeon(R) 6975P-C",
       "logical_cpus": 4,
       "onnxruntime": "1.26.0",
-      "ci_image": "ubuntu24 20261116.376.1"
+      "ci_image": "ubuntu24 20261122.23.1"
      },
      "results": [
       {
        "model_id": "noise-suppression-dpcrn-mamba-v1",
        "variant": "default",
-       "rtf": 0.0991484512999989,
-       "cold_start_seconds": 0.018742228999997224,
+       "rtf": 0.15916592420000483,
+       "cold_start_seconds": 0.023188836000031188,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -949,8 +949,8 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v1",
        "variant": "flash",
-       "rtf": 0.074824712100002,
-       "cold_start_seconds": 0.016997666999998273,
+       "rtf": 0.15014903240000307,
+       "cold_start_seconds": 0.02225836600001685,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -959,8 +959,8 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v2",
        "variant": "default",
-       "rtf": 0.09911476710000215,
-       "cold_start_seconds": 0.015382761000012124,
+       "rtf": 0.1598059212999999,
+       "cold_start_seconds": 0.020069027999966238,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -969,8 +969,8 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v2",
        "variant": "flash",
-       "rtf": 0.07332451249999963,
-       "cold_start_seconds": 0.017924944000014875,
+       "rtf": 0.15060145649999868,
+       "cold_start_seconds": 0.023082020000003922,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -979,8 +979,8 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v3",
        "variant": "default",
-       "rtf": 0.15272261510000362,
-       "cold_start_seconds": 0.017792283999995107,
+       "rtf": 0.23210640489999718,
+       "cold_start_seconds": 0.021884143999955086,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -989,8 +989,8 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v3",
        "variant": "flash",
-       "rtf": 0.10513908949999973,
-       "cold_start_seconds": 0.01705666499998415,
+       "rtf": 0.19654819619999558,
+       "cold_start_seconds": 0.023534706000020833,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -999,8 +999,8 @@
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v1",
        "variant": "default",
-       "rtf": 0.09429480269999999,
-       "cold_start_seconds": 0.012628956000014568,
+       "rtf": 0.14618993710000155,
+       "cold_start_seconds": 0.017801084999973682,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1009,8 +1009,8 @@
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v1",
        "variant": "flash",
-       "rtf": 0.06430993369999669,
-       "cold_start_seconds": 0.014804806000029203,
+       "rtf": 0.13426026129999968,
+       "cold_start_seconds": 0.020196094000027642,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1019,8 +1019,8 @@
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v2",
        "variant": "default",
-       "rtf": 0.13724336920000155,
-       "cold_start_seconds": 0.012208264000037161,
+       "rtf": 0.2067081961000042,
+       "cold_start_seconds": 0.019117574999995668,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1029,8 +1029,8 @@
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v2",
        "variant": "flash",
-       "rtf": 0.10345437999999944,
-       "cold_start_seconds": 0.014908495000042876,
+       "rtf": 0.18534652430000165,
+       "cold_start_seconds": 0.020697751000000153,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1039,8 +1039,8 @@
       {
        "model_id": "voice-isolate-dpcrn-v8",
        "variant": "default",
-       "rtf": 0.09887632850000046,
-       "cold_start_seconds": 0.014167788999998265,
+       "rtf": 0.14815131380000252,
+       "cold_start_seconds": 0.01700243400000545,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1049,8 +1049,8 @@
       {
        "model_id": "voice-isolate-dpcrn-v8",
        "variant": "flash",
-       "rtf": 0.06686549109999759,
-       "cold_start_seconds": 0.016335756999978912,
+       "rtf": 0.13476652690000038,
+       "cold_start_seconds": 0.019564020999951026,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1062,17 +1062,17 @@
      "machine": {
       "system": "Windows",
       "machine": "AMD64",
-      "cpu": "AMD EPYC 9V74 80-Core Processor",
+      "cpu": "AMD EPYC 7763 64-Core Processor",
       "logical_cpus": 4,
       "onnxruntime": "1.26.0",
-      "ci_image": "win25-vs2026 20261116.315.1"
+      "ci_image": "win25-vs2026 20261123.321.1"
      },
      "results": [
       {
        "model_id": "noise-suppression-dpcrn-mamba-v1",
        "variant": "default",
-       "rtf": 0.20734886999999844,
-       "cold_start_seconds": 0.04375499999997601,
+       "rtf": 0.2682572499999992,
+       "cold_start_seconds": 0.04898459999998295,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1081,18 +1081,18 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v1",
        "variant": "flash",
-       "rtf": 0.17521497999999838,
-       "cold_start_seconds": 0.04143140000002177,
+       "rtf": 0.22155374999999822,
+       "cold_start_seconds": 0.06486480000000938,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
-       "int8_relative_error": 0.009147047996520996
+       "int8_relative_error": 0.009807519614696503
       },
       {
        "model_id": "noise-suppression-dpcrn-mamba-v2",
        "variant": "default",
-       "rtf": 0.20773759000000497,
-       "cold_start_seconds": 0.03540119999996705,
+       "rtf": 0.2682945899999993,
+       "cold_start_seconds": 0.04296129999994491,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1101,18 +1101,18 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v2",
        "variant": "flash",
-       "rtf": 0.1744397700000036,
-       "cold_start_seconds": 0.04071849999996857,
+       "rtf": 0.22120137999999656,
+       "cold_start_seconds": 0.050020500000016455,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
-       "int8_relative_error": 0.008354414254426956
+       "int8_relative_error": 0.008917242288589478
       },
       {
        "model_id": "noise-suppression-dpcrn-mamba-v3",
        "variant": "default",
-       "rtf": 0.3062372499999981,
-       "cold_start_seconds": 0.03719520000004195,
+       "rtf": 0.4029456700000026,
+       "cold_start_seconds": 0.04836199999999735,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1121,18 +1121,18 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v3",
        "variant": "flash",
-       "rtf": 0.2390564299999994,
-       "cold_start_seconds": 0.04158239999998159,
+       "rtf": 0.3062365600000021,
+       "cold_start_seconds": 0.050816999999995005,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
-       "int8_relative_error": 0.007889896631240845
+       "int8_relative_error": 0.007723676040768623
       },
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v1",
        "variant": "default",
-       "rtf": 0.19122133999999846,
-       "cold_start_seconds": 0.028859399999987545,
+       "rtf": 0.254828619999995,
+       "cold_start_seconds": 0.04027619999999388,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1141,18 +1141,18 @@
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v1",
        "variant": "flash",
-       "rtf": 0.15138418999999886,
-       "cold_start_seconds": 0.03437690000004068,
+       "rtf": 0.19844630000000052,
+       "cold_start_seconds": 0.05635050000000774,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
-       "int8_relative_error": 0.007489652372896671
+       "int8_relative_error": 0.010672084987163544
       },
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v2",
        "variant": "default",
-       "rtf": 0.2669599099999971,
-       "cold_start_seconds": 0.03122769999998809,
+       "rtf": 0.35740178000000355,
+       "cold_start_seconds": 0.038870799999983774,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1161,18 +1161,18 @@
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v2",
        "variant": "flash",
-       "rtf": 0.21214856000000282,
-       "cold_start_seconds": 0.04488880000002382,
+       "rtf": 0.2713070500000015,
+       "cold_start_seconds": 0.04298289999996996,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
-       "int8_relative_error": 0.00475319754332304
+       "int8_relative_error": 0.015071950852870941
       },
       {
        "model_id": "voice-isolate-dpcrn-v8",
        "variant": "default",
-       "rtf": 0.1911089199999992,
-       "cold_start_seconds": 0.03492649999998321,
+       "rtf": 0.24610213000000272,
+       "cold_start_seconds": 0.035149500000045464,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1181,12 +1181,12 @@
       {
        "model_id": "voice-isolate-dpcrn-v8",
        "variant": "flash",
-       "rtf": 0.15365553999999976,
-       "cold_start_seconds": 0.035141799999962586,
+       "rtf": 0.19446427999999968,
+       "cold_start_seconds": 0.04168260000000146,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
-       "int8_relative_error": 0.01857765205204487
+       "int8_relative_error": 0.023573465645313263
       }
      ]
     },
@@ -1197,14 +1197,14 @@
       "cpu": "Apple M1 (Virtual)",
       "logical_cpus": 3,
       "onnxruntime": "1.26.0",
-      "ci_image": "macos15 20261118.0550.1"
+      "ci_image": "macos15 20261123.0558.1"
      },
      "results": [
       {
        "model_id": "noise-suppression-dpcrn-mamba-v1",
        "variant": "default",
-       "rtf": 0.3279290749999973,
-       "cold_start_seconds": 0.03087141599996812,
+       "rtf": 0.32257476249999967,
+       "cold_start_seconds": 0.03993862499999068,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1213,8 +1213,8 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v1",
        "variant": "flash",
-       "rtf": 0.2476893333000021,
-       "cold_start_seconds": 0.039445125000042935,
+       "rtf": 0.264783216699999,
+       "cold_start_seconds": 0.02914941699998508,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1223,8 +1223,8 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v2",
        "variant": "default",
-       "rtf": 0.3330459082999937,
-       "cold_start_seconds": 0.039570582999999715,
+       "rtf": 0.28583490419999863,
+       "cold_start_seconds": 0.021732250000013664,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1233,8 +1233,8 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v2",
        "variant": "flash",
-       "rtf": 0.23762069580000117,
-       "cold_start_seconds": 0.04528045800009295,
+       "rtf": 0.25487631249999937,
+       "cold_start_seconds": 0.0634515419999957,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1243,8 +1243,8 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v3",
        "variant": "default",
-       "rtf": 0.5014637875000062,
-       "cold_start_seconds": 0.04699833299991951,
+       "rtf": 0.4564286874999993,
+       "cold_start_seconds": 0.026116042000012385,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1253,8 +1253,8 @@
       {
        "model_id": "noise-suppression-dpcrn-mamba-v3",
        "variant": "flash",
-       "rtf": 0.3275772542000027,
-       "cold_start_seconds": 0.0515189590000773,
+       "rtf": 0.3573041957999976,
+       "cold_start_seconds": 0.024918124999999236,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1263,8 +1263,8 @@
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v1",
        "variant": "default",
-       "rtf": 0.3612567791999936,
-       "cold_start_seconds": 0.022453625000025568,
+       "rtf": 0.26791519589999097,
+       "cold_start_seconds": 0.018748834000007264,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1273,8 +1273,8 @@
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v1",
        "variant": "flash",
-       "rtf": 0.26533046669999294,
-       "cold_start_seconds": 0.040163584000083574,
+       "rtf": 0.19578614170000036,
+       "cold_start_seconds": 0.033949083999914365,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1283,8 +1283,8 @@
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v2",
        "variant": "default",
-       "rtf": 0.540265162500009,
-       "cold_start_seconds": 0.03319575000000441,
+       "rtf": 0.432206733299995,
+       "cold_start_seconds": 0.024328999999966072,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1293,8 +1293,8 @@
       {
        "model_id": "voice-isolate-dpcrn-curriculum-v2",
        "variant": "flash",
-       "rtf": 0.374408133299994,
-       "cold_start_seconds": 0.07612137499995697,
+       "rtf": 0.3173441000000025,
+       "cold_start_seconds": 0.03254254199998741,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1303,8 +1303,8 @@
       {
        "model_id": "voice-isolate-dpcrn-v8",
        "variant": "default",
-       "rtf": 0.42271642090000794,
-       "cold_start_seconds": 0.035019625000018095,
+       "rtf": 0.2647068207999951,
+       "cold_start_seconds": 0.022786291999977948,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
@@ -1313,8 +1313,8 @@
       {
        "model_id": "voice-isolate-dpcrn-v8",
        "variant": "flash",
-       "rtf": 0.2908257749999962,
-       "cold_start_seconds": 0.09852595799998198,
+       "rtf": 0.18275315839999848,
+       "cold_start_seconds": 0.02394612499995219,
        "native_ssm": false,
        "intra_op_threads": 1,
        "latency_ms": 30.0,
