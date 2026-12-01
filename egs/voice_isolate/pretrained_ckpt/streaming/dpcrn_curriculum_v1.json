@@ -186,6 +186,14 @@
     "layout": "frequency_major",
     "batch_size": 1,
     "intra_op_num_threads": 1,
-    "inter_lstm": "vectorized_gates"
+    "inter_lstm": "vectorized_gates",
+    "frame_block": {
+      "path": "dpcrn_curriculum_v1.block.onnx",
+      "sha256": "e1167a778867ac25de1e39576735436082f362533a732c02d9599508f4687f9d",
+      "frame_sha256": "bf69dfbf03d01415a6307f23d8a10fa985f101d34a2bb6fccfcdc4f3250ff84e",
+      "hops": 32,
+      "intra_op_num_threads": 4
+    },
+    "vi_frame_sha256": "bf69dfbf03d01415a6307f23d8a10fa985f101d34a2bb6fccfcdc4f3250ff84e"
   }
 }

@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 import warnings
 
+from puresound.inference.frame_block import FrameBlockSession, FrameBlockSpec
+
 
 @dataclass(frozen=True)
 class SessionSelection:
@@ -20,6 +22,9 @@ class SessionSelection:
     execution_path: Path
     native_ssm_enabled: bool = False
     native_fallback_reason: str | None = None
+    frame_block: FrameBlockSession | None = None
+    native_vi_frame_enabled: bool = False
+    vi_pcm_model: Any | None = None
 
 
 def create_session(onnx_path, manifest, providers, *, native_ssm="auto",
@@ -69,10 +74,42 @@ def create_session(onnx_path, manifest, providers, *, native_ssm="auto",
                     warnings.warn(reason + "; using portable ONNX", RuntimeWarning, stacklevel=2)
         if native_ssm == "required":
             raise RuntimeError(reason)
-    if threads is None:
-        session = ort.InferenceSession(str(onnx_path), providers=providers)
-    else:
+    primary = str(onnx_path)
+    block_spec = None
+    if providers == ["CPUExecutionProvider"] and os.environ.get("PURESOUND_ORT_FRAME_BLOCK") != "off":
+        try:
+            spec = FrameBlockSpec.from_manifest(onnx_path, manifest)
+            if spec is not None:
+                graph = onnx_path.read_bytes()
+                if hashlib.sha256(graph).hexdigest() != spec.frame_sha256:
+                    raise ValueError("frame block was exported for a different frame graph")
+                primary = graph
+                block_spec = spec
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            warnings.warn(f"Could not select frame block for {onnx_path.name}: {exc}; using the frame graph",
+                          RuntimeWarning, stacklevel=2)
+    session = None
+    pcm_model = None
+    vi_library = os.environ.get("PURESOUND_VI_FRAME_LIBRARY")
+    if vi_library and config.get("vi_frame_sha256") and providers == ["CPUExecutionProvider"]:
+        from .vi import vi_frame_available, vi_frame_session
+
+        if vi_frame_available():
+            try:
+                source = primary if isinstance(primary, bytes) else onnx_path.read_bytes()
+                session, pcm_model = vi_frame_session(source, manifest, vi_library, threads)
+            except Exception as exc:
+                warnings.warn(f"Could not load native VI frame for {onnx_path.name}: {exc}; using the frame graph",
+                              RuntimeWarning, stacklevel=2)
+    native_vi_frame = session is not None
+    if session is None and threads is None:
+        session = ort.InferenceSession(primary, providers=providers)
+    elif session is None:
         options = ort.SessionOptions()
         options.intra_op_num_threads = int(threads)
-        session = ort.InferenceSession(str(onnx_path), sess_options=options, providers=providers)
-    return SessionSelection(session, onnx_path, False, reason)
+        session = ort.InferenceSession(primary, sess_options=options, providers=providers)
+    block = FrameBlockSession(block_spec, session, intra_op_num_threads) if block_spec else None
+    return SessionSelection(
+        session, onnx_path, native_fallback_reason=reason, frame_block=block,
+        native_vi_frame_enabled=native_vi_frame, vi_pcm_model=pcm_model,
+    )

@@ -47,6 +47,27 @@ backend through `create(bytes, manifest, {backend: ort})`, as
 `puresound/web/static/device/worker.js` does. Unsupported manifest processors and
 postprocessing are rejected explicitly.
 
+### Frame blocks for large chunks
+
+When serving FP32 DPCRN assets, publish the primary graph, manifest and
+matching `.block.onnx` together. Pass the companion URL or `Uint8Array` to opt in.
+
+```ts
+const runtime = await PureSoundStreamingRuntime.create("/models/dpcrn_mamba_v3.onnx", manifest, {
+  frameBlock: "/models/dpcrn_mamba_v3.block.onnx",
+});
+const output = concat(await runtime.processSamples(samples), await runtime.flush());
+console.log(runtime.frameBlockHops);
+await runtime.dispose();
+```
+
+`samples` is mono 16 kHz float32 PCM. Serve URL assets via HTTPS or localhost
+so Web Crypto can verify the graph hashes. The SDK loads the companion only
+when a full block is already available after startup and falls back to the
+frame graph if it cannot load or verify the companion. One-hop calls keep
+their emission schedule. Injecting a session uses the frame path. See the
+[DPCRN runtime guide](../../docs/usage/streaming/dpcrn_onnx.md#frame-blocks-for-files-and-large-chunks).
+
 ## In the web app: `window.PureSoundDevice`
 
 `puresound/web/static/device/device.js` runs the runtime in a Worker and is the one

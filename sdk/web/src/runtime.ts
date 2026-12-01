@@ -12,6 +12,11 @@ export interface Manifest {
   state_output_names: string[];
   state_shapes: Record<string, number[]>;
   streaming_delay_frames?: number;
+  extra_output_names?: string[];
+  quantization?: unknown;
+  cpu_optimization?: {
+    frame_block?: { path: string; sha256: string; frame_sha256: string; hops: number };
+  };
   onset_guard?: Record<string, number | null>;
   recommended_inference?: {
     dry_blend?: number;
@@ -22,6 +27,20 @@ export interface Manifest {
 }
 type Backend = typeof import("onnxruntime-web");
 type Session = Pick<InferenceSession, "run" | "release">;
+type ModelSource = string | Uint8Array;
+const wasm = { executionProviders: ["wasm"] } as const;
+
+async function modelBytes(source: ModelSource): Promise<Uint8Array> {
+  if (typeof source !== "string") return source;
+  const response = await fetch(source);
+  if (!response.ok) throw Error(`Model download failed (${response.status})`);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+async function sha256(bytes: Uint8Array): Promise<string> {
+  const digest = await globalThis.crypto.subtle.digest("SHA-256", Uint8Array.from(bytes));
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+}
 const f32 = Math.fround;
 export function concat(...arrays: Float32Array[]): Float32Array {
   const out = new Float32Array(arrays.reduce((n, a) => n + a.length, 0));
@@ -216,6 +235,10 @@ export class PureSoundStreamingRuntime {
   private ended = false;
   private disposed = false;
   private busy = false;
+  private blockHops = 0;
+  private blockLoader: (() => Promise<Session>) | null = null;
+  private blockSession: Session | null = null;
+  private processedBlockHops = 0;
   private constructor(backend: Backend, session: Session, m: Manifest) {
     this.backend = backend;
     this.session = session;
@@ -253,29 +276,83 @@ export class PureSoundStreamingRuntime {
     this.reset();
   }
   static async create(
-    model: string | Uint8Array,
+    model: ModelSource,
     manifest: Manifest,
-    options: { backend?: Backend; session?: Session } = {},
+    options: { backend?: Backend; session?: Session; frameBlock?: ModelSource } = {},
   ): Promise<PureSoundStreamingRuntime> {
     const backend = options.backend ?? (await import("onnxruntime-web"));
+    const companion = options.session ? undefined : options.frameBlock;
+    // Load the primary bytes once when the two assets must be paired by hash.
+    const source = companion === undefined ? model : await modelBytes(model);
     const session =
       options.session ??
-      (await (typeof model === "string"
-        ? backend.InferenceSession.create(model, {
-            executionProviders: ["wasm"],
-          })
-        : backend.InferenceSession.create(model, {
-            executionProviders: ["wasm"],
-          })));
+      (await (typeof source === "string"
+        ? backend.InferenceSession.create(source, wasm)
+        : backend.InferenceSession.create(source, wasm)));
     try {
-      return new PureSoundStreamingRuntime(backend, session, manifest);
+      const runtime = new PureSoundStreamingRuntime(backend, session, manifest);
+      if (companion !== undefined && typeof source !== "string")
+        runtime.configureFrameBlock(source, companion);
+      return runtime;
     } catch (error) {
       await session.release();
       throw error;
     }
   }
+
+  private configureFrameBlock(primary: Uint8Array, companion: ModelSource): void {
+    const m = this.manifest, spec = m.cpu_optimization?.frame_block;
+    const digest = /^[0-9a-f]{64}$/;
+    if (!spec || !Number.isSafeInteger(spec.hops) || spec.hops <= Math.max(1, m.streaming_delay_frames ?? 0)
+        || !m.streaming_delay_frames || typeof spec.path !== "string" || !spec.path
+        || spec.path !== spec.path.split(/[\\/]/).pop()
+        || !digest.test(spec.sha256) || !digest.test(spec.frame_sha256)
+        || m.quantization || m.extra_output_names?.length || m.state_shapes.counter?.[0] !== 1) {
+      console.warn("Invalid frame block manifest; using the frame graph");
+      return;
+    }
+    this.blockHops = spec.hops;
+    this.blockLoader = async () => {
+      if (await sha256(primary) !== spec.frame_sha256)
+        throw Error("Frame graph SHA256 mismatch");
+      const bytes = await modelBytes(companion);
+      if (await sha256(bytes) !== spec.sha256) throw Error("Frame block SHA256 mismatch");
+      const session = await this.backend.InferenceSession.create(bytes, wasm);
+      const spectrum = [1, m.freq_bins, spec.hops, 2];
+      const shapes = [spectrum, ...m.state_input_names.map((name) => m.state_shapes[name])];
+      const match = (ports: readonly InferenceSession.ValueMetadata[], names: string[]) =>
+        ports.length === names.length && ports.every((port, i) => port.name === names[i]
+          && port.isTensor && port.type === "float32" && port.shape.length === shapes[i].length
+          && port.shape.every((dim, j) => dim === shapes[i][j]));
+      if (!match(session.inputMetadata, ["noisy_frame", ...m.state_input_names])
+          || !match(session.outputMetadata, m.output_names)) {
+        await session.release();
+        throw Error("Frame block ports disagree with the manifest");
+      }
+      return session;
+    };
+  }
+
+  private async getFrameBlock(): Promise<Session | null> {
+    if (this.blockLoader) {
+      const load = this.blockLoader;
+      this.blockLoader = null;
+      try {
+        this.blockSession = await load();
+      } catch (error) {
+        console.warn("Could not load frame block; using the frame graph", error);
+        this.blockHops = 0;
+      }
+    }
+    return this.blockSession;
+  }
+
+  get frameBlockHops(): number {
+    return this.processedBlockHops;
+  }
   reset(): void {
     if (this.busy || this.disposed) throw Error("Runtime is busy or disposed");
+    this.processedBlockHops = 0;
     for (const name of this.manifest.state_input_names) {
       const dims = this.manifest.state_shapes[name];
       if (!dims || dims.some((v) => !Number.isInteger(v) || v < 1))
@@ -384,14 +461,8 @@ export class PureSoundStreamingRuntime {
       n = m.fft_length,
       re = new Float64Array(n),
       im = new Float64Array(n);
-    for (let i = 0; i < m.win_length; i++)
-      re[i] = f32(frame[i] * this.window[i]);
-    fft(re, im);
     const data = new Float32Array(m.freq_bins * 2);
-    for (let i = 0; i < m.freq_bins; i++) {
-      data[2 * i] = re[i];
-      data[2 * i + 1] = im[i];
-    }
+    this.analyze(frame, re, im, data, 2, 0);
     const outputs = await this.session.run(
       {
         noisy_frame: new this.backend.Tensor("float32", data, [
@@ -406,9 +477,28 @@ export class PureSoundStreamingRuntime {
     for (let i = 0; i < m.state_input_names.length; i++)
       this.states[m.state_input_names[i]] = outputs[m.state_output_names[i]];
     const enhanced = outputs[m.output_names[0]].data as Float32Array;
+    return this.synthesize(enhanced, re, im, keep, 2, 0);
+  }
+
+  private analyze(frame: Float32Array, re: Float64Array, im: Float64Array,
+                  data: Float32Array, stride: number, offset: number): void {
+    const m = this.manifest;
+    re.fill(0, m.win_length);
+    im.fill(0);
+    for (let i = 0; i < m.win_length; i++) re[i] = f32(frame[i] * this.window[i]);
+    fft(re, im);
     for (let i = 0; i < m.freq_bins; i++) {
-      re[i] = enhanced[2 * i];
-      im[i] = enhanced[2 * i + 1];
+      data[i * stride + offset] = re[i];
+      data[i * stride + offset + 1] = im[i];
+    }
+  }
+
+  private synthesize(enhanced: Float32Array, re: Float64Array, im: Float64Array,
+                     keep: number, stride: number, offset: number): Float32Array {
+    const m = this.manifest, n = m.fft_length;
+    for (let i = 0; i < m.freq_bins; i++) {
+      re[i] = enhanced[i * stride + offset];
+      im[i] = enhanced[i * stride + offset + 1];
     }
     for (let i = m.freq_bins; i < n; i++) {
       re[i] = re[n - i];
@@ -431,6 +521,25 @@ export class PureSoundStreamingRuntime {
     this.norm.fill(0, m.win_length - m.hop_length);
     return this.blend(out);
   }
+
+  private async block(session: Session, samples: Float32Array, hops: number): Promise<Float32Array[]> {
+    const m = this.manifest, stride = hops * 2;
+    const re = new Float64Array(m.fft_length), im = new Float64Array(m.fft_length);
+    const data = new Float32Array(m.freq_bins * stride);
+    for (let t = 0; t < hops; t++) {
+      const start = t * m.hop_length;
+      this.analyze(samples.subarray(start, start + m.win_length), re, im, data, stride, 2 * t);
+    }
+    const outputs = await session.run({
+      noisy_frame: new this.backend.Tensor("float32", data, [1, m.freq_bins, hops, 2]),
+      ...this.states,
+    }, m.output_names);
+    const enhanced = outputs[m.output_names[0]].data as Float32Array;
+    for (let i = 0; i < m.state_input_names.length; i++)
+      this.states[m.state_input_names[i]] = outputs[m.state_output_names[i]];
+    this.processedBlockHops += hops;
+    return Array.from({ length: hops }, (_, t) => this.synthesize(enhanced, re, im, m.hop_length, stride, 2 * t));
+  }
   async processSamples(samples: Float32Array): Promise<Float32Array> {
     if (this.busy || this.ended || this.disposed)
       throw Error(
@@ -449,11 +558,23 @@ export class PureSoundStreamingRuntime {
       this.received += samples.length;
       this.input = concat(this.input, samples);
       const out: Float32Array[] = [];
-      while (this.input.length >= this.manifest.win_length) {
+      const m = this.manifest;
+      while (this.input.length >= m.win_length) {
+        const hops = this.blockHops;
+        const span = m.win_length + (hops - 1) * m.hop_length;
+        if (hops && this.input.length >= span
+            && Number(this.states.counter.data[0]) >= (m.streaming_delay_frames ?? 0)) {
+          const session = await this.getFrameBlock();
+          if (session) {
+            out.push(...(await this.block(session, this.input, hops)));
+            this.input = this.input.slice(hops * m.hop_length);
+            continue;
+          }
+        }
         out.push(
-          await this.frame(this.input.subarray(0, this.manifest.win_length)),
+          await this.frame(this.input.subarray(0, m.win_length)),
         );
-        this.input = this.input.slice(this.manifest.hop_length);
+        this.input = this.input.slice(m.hop_length);
       }
       return concat(...out);
     } finally {
@@ -504,7 +625,12 @@ export class PureSoundStreamingRuntime {
       this.dry = new Float32Array(0);
       this.input = new Float32Array(0);
       this.states = {};
-      await this.session.release();
+      this.blockLoader = null;
+      try {
+        await this.blockSession?.release();
+      } finally {
+        await this.session.release();
+      }
     }
   }
 }

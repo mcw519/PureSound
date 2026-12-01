@@ -50,7 +50,8 @@ def test_a_selection_that_measures_nothing_is_refused(zoo, models, variants, err
         streaming_artifacts(zoo, models, variants)
 
 
-def test_a_record_names_the_graph_and_threads_its_timing_belongs_to(zoo):
+def test_a_record_names_the_graph_and_threads_its_timing_belongs_to(zoo, monkeypatch):
+    monkeypatch.delenv("PURESOUND_ORT_FRAME_BLOCK", raising=False)
     record = run_benchmark(zoo, models=["voice-isolate-dpcrn-v8"], variants=["default"],
                            seconds=0.5, repeats=2)
 
@@ -65,6 +66,9 @@ def test_a_record_names_the_graph_and_threads_its_timing_belongs_to(zoo):
     assert result["int8_relative_error"] is None
     # The manifest recommends one thread for the optimized streaming graphs.
     assert result["intra_op_threads"] == 1
+    assert result["frame_block_graph"] == "dpcrn_v8.block.onnx"
+    assert result["frame_block_hops"] == result["frame_block_size"] == 32
+    assert 1 <= result["frame_block_intra_op_threads"] <= 4
     # The record carries the catalog card of what it measured, so it reads alone.
     card = record["models"]["voice-isolate-dpcrn-v8"]
     assert card["task"] == "voice_isolation" and card["display_name"]

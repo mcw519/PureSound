@@ -13,6 +13,15 @@ ships six optional `.native.onnx` companions, one per NS artifact. Companion fil
 `cpu_optimization` section and are checked by catalog validation. The two speaker
 embedding exports retain dynamic waveform length and batch size.
 
+The six default DPCRN artifacts ship verified FP32 frame-block companions.
+Voice isolation uses 32-hop blocks and noise suppression uses 16-hop blocks.
+The repository runtime and Python SDK select them for CPU input that already
+covers a block. Web SDK callers can provide the companion explicitly for WASM.
+The frame graph handles startup, short chunks and the remaining tail.
+
+The [DPCRN runtime guide](../docs/usage/streaming/dpcrn_onnx.md#frame-blocks-for-files-and-large-chunks)
+covers deployment, SDK options, use with native libraries and Apple M4 measurements.
+
 Every DPCRN model (voice isolation v8, curriculum-v1, curriculum-v2; noise
 suppression v1, v2, v3) also ships a `flash` variant: the same weights with int8
 LSTM and matrix-product weights, 11-21% less single-thread CPU time on an x86

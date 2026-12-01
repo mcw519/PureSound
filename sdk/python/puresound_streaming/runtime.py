@@ -1,11 +1,16 @@
 import json
+import hashlib
 import math
+import os
+import warnings
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional, Protocol, Sequence
 
 import numpy as np
+
+from .frame_block import FrameBlockSession, FrameBlockSpec
 
 
 _PROVIDER_ALIASES = {
@@ -349,6 +354,7 @@ class StftFrameOrtProcessor:
         self.hop_length = config.hop_length
         self.freq_bins = config.freq_bins
         self.window = np.hanning(self.win_length + 1)[:-1].astype(np.float32)
+        self.frame_block: FrameBlockSession | None = None
         self.dry_blend = config.dry_blend
         # How far back in the input the sample aligned with the next emitted
         # output sample sits. The overlap-add itself is index-aligned -- an
@@ -400,6 +406,7 @@ class StftFrameOrtProcessor:
         # index ``i - dry_delay``, so `flush` owes up to ``received + dry_delay``.
         self.received = 0
         self.emitted = 0
+        self.frame_block_hops = 0
         # Onset guard: one fresh detector state per stream, so a second stream
         # starts protected again rather than inheriting the last one's anchor.
         self.guard_state = (
@@ -432,14 +439,27 @@ class StftFrameOrtProcessor:
     def process_samples(self, samples: np.ndarray) -> np.ndarray:
         # The state is recurrent, so one NaN would turn every later sample into
         # NaN until `reset`; a non-finite input sample is treated as silence.
-        samples = np.nan_to_num(
-            np.asarray(samples, dtype=np.float32).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0
-        )
+        samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if not np.isfinite(samples).all():
+            samples = np.nan_to_num(samples, nan=0.0, posinf=0.0, neginf=0.0)
         self.received += samples.size
         self._remember_dry(samples)
         self.input_buffer = np.concatenate([self.input_buffer, samples])
         chunks = []
+        block = self.frame_block
+        if block is not None:
+            hops = block.spec.hops
+            span = self.win_length + (hops - 1) * self.hop_length
         while self.input_buffer.shape[0] >= self.win_length:
+            if (block is not None and self.input_buffer.size >= span
+                    and self.state["counter"][0] >= self.config.streaming_delay_frames):
+                session = block.get()
+                if session is not None:
+                    frames = self._process_block(session, self.input_buffer[:span], hops)
+                    self.input_buffer = self.input_buffer[hops * self.hop_length:]
+                    chunks.extend(self._blend_dry(self._add_ola_frame(frame)) for frame in frames)
+                    continue
+                block = None
             frame = self.input_buffer[: self.win_length]
             self.input_buffer = self.input_buffer[self.hop_length :]
             chunks.append(self._blend_dry(self._add_ola_frame(self._process_frame(frame))))
@@ -478,12 +498,24 @@ class StftFrameOrtProcessor:
 
     def _process_frame(self, frame: np.ndarray) -> np.ndarray:
         spec = np.fft.rfft(frame * self.window, n=self.fft_length).astype(np.complex64)
-        noisy_frame = np.stack([spec.real, spec.imag], axis=-1)
-        noisy_frame = noisy_frame.reshape(1, self.freq_bins, 2).astype(np.float32)
-        enhanced = self.run_frame(noisy_frame)[0]
-        enhanced_complex = enhanced[:, 0] + 1j * enhanced[:, 1]
+        return self._synthesize(self.run_frame(spec.view(np.float32).reshape(1, self.freq_bins, 2))[0])
+
+    def _process_block(self, session, samples: np.ndarray, hops: int) -> np.ndarray:
+        frames = np.lib.stride_tricks.sliding_window_view(samples, self.win_length)[::self.hop_length]
+        spec = np.fft.rfft(frames * self.window, n=self.fft_length).astype(np.complex64)
+        noisy = spec.view(np.float32).reshape(hops, self.freq_bins, 2).transpose(1, 0, 2)[None]
+        enhanced, *state = session.run(
+            self.config.output_names, {"noisy_frame": np.ascontiguousarray(noisy), **self.state}
+        )
+        waveforms = self._synthesize(enhanced[0].transpose(1, 0, 2))
+        self.state.update(zip(self.config.state_input_names, state))
+        self.frame_block_hops += hops
+        return waveforms
+
+    def _synthesize(self, enhanced: np.ndarray) -> np.ndarray:
+        enhanced_complex = enhanced[..., 0] + 1j * enhanced[..., 1]
         wav = np.fft.irfft(enhanced_complex, n=self.fft_length).astype(np.float32)
-        return wav[: self.win_length] * self.window
+        return wav[..., :self.win_length] * self.window
 
     def _remember_dry(self, samples: np.ndarray) -> None:
         """Keep the input the post-graph stages read back, and feed the guard.
@@ -672,6 +704,7 @@ class PureSoundStreamingRuntime:
         )
         self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         self.config = StreamingRuntimeConfig.from_manifest(self.manifest)
+        block_spec = None
         if intra_op_num_threads is not None and intra_op_num_threads < 1:
             raise ValueError("intra_op_num_threads must be positive")
         if session is None:
@@ -684,14 +717,28 @@ class PureSoundStreamingRuntime:
             threads = self.session_threads(self.manifest, providers, intra_op_num_threads)
             if threads is not None:
                 options.intra_op_num_threads = threads
+            primary = str(self.onnx_path)
+            if providers == [_CPU_PROVIDER] and os.environ.get("PURESOUND_ORT_FRAME_BLOCK") != "off":
+                try:
+                    spec = FrameBlockSpec.from_manifest(self.onnx_path, self.manifest)
+                    if spec is not None:
+                        graph = self.onnx_path.read_bytes()
+                        if hashlib.sha256(graph).hexdigest() != spec.frame_sha256:
+                            raise ValueError("frame block was exported for a different frame graph")
+                        primary, block_spec = graph, spec
+                except (OSError, ValueError, TypeError, AttributeError) as exc:
+                    warnings.warn(f"Could not select frame block for {self.onnx_path.name}: {exc}; using the frame graph",
+                                  RuntimeWarning, stacklevel=2)
             session = onnxruntime.InferenceSession(
-                str(self.onnx_path), sess_options=options, providers=providers
+                primary, sess_options=options, providers=providers
             )
         elif intra_op_num_threads is not None:
             raise ValueError("thread options cannot be applied to an injected session")
         self.session = session
         self.providers = self.session.get_providers()
         self.processor = self.create_processor(self.config, self.session)
+        if block_spec is not None and isinstance(self.processor, StftFrameOrtProcessor):
+            self.processor.frame_block = FrameBlockSession(block_spec, session, intra_op_num_threads)
         self.sample_rate = self.processor.sample_rate
         self.fft_length = self.processor.fft_length
         self.win_length = self.processor.win_length
@@ -754,6 +801,11 @@ class PureSoundStreamingRuntime:
 
     def reset(self, batch_size: int = 1) -> None:
         self.processor.reset(batch_size=batch_size)
+
+    @property
+    def frame_block_hops(self) -> int:
+        """Number of frames processed by the companion since the last reset."""
+        return getattr(self.processor, "frame_block_hops", 0)
 
     def run_frame(self, frame: np.ndarray) -> np.ndarray:
         return self.processor.run_frame(frame)

@@ -45,13 +45,36 @@ def build_library(output: str | Path, compiler: str | None = None) -> Path:
     return output
 
 
+def build_vi_frame_library(output: str | Path, compiler: str | None = None) -> Path:
+    """Build the optional single-hop VI kernel with the system Accelerate library."""
+    from .vi import vi_frame_available
+
+    if not vi_frame_available():
+        raise RuntimeError("the native VI frame build requires Apple Silicon and macOS 14 or later")
+    output = Path(output).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    source = Path(__file__).with_name("vi_frame.cc")
+    cxx = shlex.split(compiler or os.environ.get("CXX", "clang++"))
+    with tempfile.TemporaryDirectory(prefix="puresound-vi-", dir=output.parent) as temp:
+        staged = Path(temp) / output.name
+        subprocess.run([
+            *cxx, "-arch", "arm64", "-mmacosx-version-min=14.0", "-std=c++17",
+            "-O3", "-fno-math-errno", "-fblocks", "-dynamiclib", str(source), "-framework", "Accelerate",
+            "-o", str(staged),
+        ], check=True)
+        os.replace(staged, output)
+    return output
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--compiler", default=None,
                         help="defaults to CXX, else clang++ on macOS and g++ on Linux")
+    parser.add_argument("--vi-frame", action="store_true", help="build the Apple Silicon VI single-hop library")
     args = parser.parse_args()
-    print(build_library(args.output, args.compiler))
+    build = build_vi_frame_library if args.vi_frame else build_library
+    print(build(args.output, args.compiler))
 
 
 if __name__ == "__main__":

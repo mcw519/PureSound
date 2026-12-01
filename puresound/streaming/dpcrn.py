@@ -16,6 +16,7 @@ streamed output is the offline result delayed by that many frames.
 """
 
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -686,8 +687,13 @@ def export_streaming_dpcrn_onnx(
     optimization: str = "none",
     native_library: str | Path | None = None,
     quantization: str = "none",
+    frame_block_hops: int | None = None,
 ) -> dict[str, Any]:
-    return export_streaming_onnx(
+    if frame_block_hops is not None and (
+        optimization == "none" or quantization != "none" or frame_block_hops < 2
+    ):
+        raise ValueError("frame blocks require a fixed-batch FP32 export and at least two hops")
+    manifest = export_streaming_onnx(
         _VARIANT,
         config_path,
         checkpoint_path,
@@ -700,3 +706,12 @@ def export_streaming_dpcrn_onnx(
         native_library=native_library,
         quantization=quantization,
     )
+    if frame_block_hops is not None:
+        from puresound.streaming.dpcrn_block import export_dpcrn_frame_block
+
+        manifest["cpu_optimization"]["frame_block"] = export_dpcrn_frame_block(
+            config_path, checkpoint_path, onnx_path, manifest, hops=frame_block_hops,
+        )
+        sidecar = Path(manifest_path) if manifest_path else Path(onnx_path).with_suffix(".json")
+        sidecar.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    return manifest

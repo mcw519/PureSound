@@ -3,8 +3,9 @@
 Run from the repository root with a locally built SSM library:
   uv run python model_zoo/reexport.py --native-library /path/libpuresound_ssm.so
 All graphs are staged first. Primary graphs use standard ONNX operators; Mamba
-models also get a hashed native companion. A variant whose sidecar records int8
-quantization is re-quantized the same way (per tensor or per channel). Checkpoint weights are unchanged.
+models also get a hashed native companion. The VI block companions are rebuilt
+against their new frame graphs. A variant whose sidecar records int8 quantization
+is re-quantized the same way (per tensor or per channel).
 """
 
 import argparse
@@ -31,6 +32,7 @@ if str(ROOT) not in sys.path:
 from puresound.config import load_recipe  # noqa: E402
 from puresound.inference import ModelZoo  # noqa: E402
 from puresound.streaming import StreamingOrt, export_streaming_dpcrn_onnx  # noqa: E402
+from puresound.streaming.dpcrn_block import export_dpcrn_frame_block  # noqa: E402
 from puresound.system.onset_guard import OnsetGuard  # noqa: E402
 from puresound.system.postprocess import Postprocessor  # noqa: E402
 
@@ -57,8 +59,8 @@ def stream_check(old_path, old_manifest, new_path, library, samples):
     manifest = json.loads(new_path.with_suffix(".json").read_text())
     previous = json.loads(Path(old_manifest).read_text())
     variants = {
-        "original": StreamingOrt(old_path, manifest_path=old_manifest, provider="cpu", native_ssm="off",
-                                 intra_op_num_threads=1),
+        "original": StreamingOrt(old_path, manifest_path=old_manifest, provider="cpu",
+                                 session=session(old_path)),
         "portable": StreamingOrt(new_path, provider="cpu", native_ssm="off"),
     }
     # Each new graph is held to the release in the same execution mode. An int8
@@ -174,6 +176,17 @@ def reexport(library, report_path):
                     native_library=library, quantization=("int8-per-channel" if record.get("per_channel") else "int8") if quantized else "none",
                 )
                 validation = stream_check(destination, ROOT / artifact["manifest"], output, library, samples)
+                # The native VI kernel is validated against specific graph
+                # bytes. A different export must pass native parity first.
+                vi_digest = previous.get("cpu_optimization", {}).get("vi_frame_sha256")
+                if vi_digest is not None and vi_digest == digest(output):
+                    manifest["cpu_optimization"]["vi_frame_sha256"] = vi_digest
+                block = previous.get("cpu_optimization", {}).get("frame_block")
+                if block is not None:
+                    manifest["cpu_optimization"]["frame_block"] = export_dpcrn_frame_block(
+                        ROOT / model["source_config"], ROOT / model["source_checkpoint"], output, manifest,
+                        hops=block["hops"], threads=block["intra_op_num_threads"],
+                    )
                 manifest["onnx_path"] = artifact["path"]
                 output.with_suffix(".json").write_text(json.dumps(manifest, indent=2) + "\n")
             else:
@@ -196,9 +209,10 @@ def reexport(library, report_path):
             if artifact.get("manifest"):
                 shutil.copy2(output.with_suffix(".json"), ROOT / artifact["manifest"])
                 manifest = json.loads(output.with_suffix(".json").read_text())
-                companion = manifest["cpu_optimization"].get("native_graph")
-                if companion:
-                    shutil.copy2(output.with_name(companion), destination.with_name(companion))
+                optimization = manifest["cpu_optimization"]
+                for companion in (optimization.get("native_graph"), optimization.get("frame_block", {}).get("path")):
+                    if companion:
+                        shutil.copy2(output.with_name(companion), destination.with_name(companion))
             catalog_text = catalog_text.replace(artifact["sha256"], digest(output), 1)
         catalog_path.write_text(catalog_text)
     validation = ModelZoo.default().validate()

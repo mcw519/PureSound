@@ -152,7 +152,12 @@ def run_benchmark(
             "provider": first.provider,
             "execution_graph": metadata.get("execution_graph"),
             "native_ssm": metadata.get("native_ssm"),
+            "native_vi_frame": metadata.get("native_vi_frame"),
             "intra_op_threads": metadata.get("intra_op_threads"),
+            "frame_block_graph": metadata.get("frame_block_graph"),
+            "frame_block_size": metadata.get("frame_block_size"),
+            "frame_block_hops": metadata.get("frame_block_hops", 0),
+            "frame_block_intra_op_threads": metadata.get("frame_block_intra_op_threads"),
             "latency_ms": metadata.get("latency_ms"),
             # The flash graph's distance from its float graph on this machine.
             "int8_relative_error": (
@@ -265,7 +270,9 @@ def format_table(record: dict[str, Any]) -> str:
     """The results as an aligned text table, one row per artifact."""
     rows = [("model", "variant", "RTF", "cold start", "graph")]
     for item in record["results"]:
-        graph = "native" if item.get("native_ssm") else "portable"
+        graph = "native" if item.get("native_ssm") or item.get("native_vi_frame") else "portable"
+        if item.get("frame_block_hops"):
+            graph = "frame + block"
         rows.append((item["model_id"], item["variant"], f"{item['rtf']:.4f}",
                      f"{item['cold_start_seconds']:.2f} s", graph))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]

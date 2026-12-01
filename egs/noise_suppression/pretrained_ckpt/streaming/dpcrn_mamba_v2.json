@@ -190,6 +190,13 @@
     "native_graph": "dpcrn_mamba_v2.native.onnx",
     "native_sha256": "b47fa2378ab57885463a08305741caf11ba192425f144392617c1089b5ec0426",
     "native_domain": "com.puresound",
-    "native_op_version": 1
+    "native_op_version": 1,
+    "frame_block": {
+      "path": "dpcrn_mamba_v2.block.onnx",
+      "sha256": "e44727055b65e322f1e18f1f7ab026e77bf0697cfcbc1d2c425cda582488526c",
+      "frame_sha256": "a28cc5c9736f415a5ed603bd97cc415d11d8088cb2e288d20334a0713f723c86",
+      "hops": 16,
+      "intra_op_num_threads": 4
+    }
   }
 }

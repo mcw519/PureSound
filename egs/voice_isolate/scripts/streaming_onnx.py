@@ -74,6 +74,7 @@ def export(args) -> None:
         optimization=args.optimization,
         native_library=args.native_library,
         quantization=args.quantize,
+        frame_block_hops=getattr(args, "frame_block_hops", None),
     )
     print(json.dumps(manifest, indent=2))
 
@@ -268,6 +269,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="portable: fixed batch + frequency-major + single-step LSTM; cpu: also export Mamba SSM companion")
     p.add_argument("--native-library", type=Path, default=None,
                    help="required to validate the native companion for --optimization cpu")
+    p.add_argument("--frame-block-hops", type=int, default=None,
+                   help="export a validated FP32 companion for already available audio chunks")
     p.add_argument("--quantize", choices=("none", "int8", "int8-per-channel"), default="none",
                    help="int8: dynamic int8 LSTM/MatMul/Gemm weights for CPU; lossy, so gate the result. "
                         "int8-per-channel: one scale per weight channel, same size, finer fit")

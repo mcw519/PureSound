@@ -561,13 +561,20 @@ class StreamingOrt:
         self.execution_path = session.execution_path
         self.native_ssm_enabled = session.native_ssm_enabled
         self.native_fallback_reason = session.native_fallback_reason
+        self.native_vi_frame_enabled = session.native_vi_frame_enabled
+        self.frame_block = session.frame_block
         self.providers = self.session.get_providers()
         self.sample_rate = int(self.manifest["sample_rate"])
         self.fft_length = int(self.manifest["fft_length"])
         self.win_length = int(self.manifest["win_length"])
         self.hop_length = int(self.manifest["hop_length"])
         self.freq_bins = int(self.manifest["freq_bins"])
+        self._block_span = (
+            self.win_length + (self.frame_block.spec.hops - 1) * self.hop_length
+            if self.frame_block is not None else 0
+        )
         self.window = np.hanning(self.win_length + 1)[:-1].astype(np.float32)
+        self._window_squared = self.window * self.window
         # Side-information history. OFF by default: a long-running stream would
         # grow it without bound, and the common deployment does not read it.
         # `drain_extras()` returns and clears, so a caller that drains stays
@@ -690,6 +697,8 @@ class StreamingOrt:
                 "output hop is emitted, so the gain would be unaligned. Export "
                 "with win_length >= 2*hop_length or a non-zero look-ahead delay."
             )
+        self._pcm = None
+        self._realtime_pcm = False
         self.reset()
 
     @staticmethod
@@ -699,21 +708,22 @@ class StreamingOrt:
     def reset(self, batch_size: int = 1) -> None:
         if batch_size != 1:
             raise ValueError("StreamingOrt currently supports batch_size=1 for waveform streaming")
-        self.state = {
+        self._state = {
             name: np.zeros(shape, dtype=np.float32)
             for name, shape in self.manifest["state_shapes"].items()
         }
         self.extras = {}
         self.extra_history = {name: [] for name in self.extra_names}
         self.input_buffer = np.zeros(0, dtype=np.float32)
-        self.ola = np.zeros(0, dtype=np.float32)
-        self.ola_norm = np.zeros(0, dtype=np.float32)
+        self.ola = np.zeros(self.win_length, dtype=np.float32)
+        self.ola_norm = np.zeros(self.win_length, dtype=np.float32)
         self.dry_history = np.zeros(0, dtype=np.float32)
         self.dry_history_start = 0
         # Samples taken in and samples handed out. Output index i carries input
         # index ``i - dry_delay``, so `flush` owes up to ``received + dry_delay``.
         self.received = 0
         self.emitted = 0
+        self.frame_block_hops = 0
         # Onset guard: one fresh detector state per stream, so a second stream
         # starts protected again rather than inheriting the last one's anchor.
         self.guard_state = (
@@ -728,6 +738,49 @@ class StreamingOrt:
         self.guard_gain_start = 0
         self.guard_hops_fed = 0
         self.guard_flushed = False
+        if self._pcm is not None:
+            self._pcm.reset()
+        elif self._realtime_pcm:
+            self.enable_realtime_pcm()
+
+    @property
+    def native_vi_pcm_enabled(self) -> bool:
+        return self._pcm is not None
+
+    def enable_realtime_pcm(self) -> None:
+        """Use the PCM kernel at stream creation or following a reset."""
+        model = self.selection.vi_pcm_model
+        if (model is not None and self._pcm is None and not self.received
+                and not self._state["counter"][0] and not self.pcs
+                and self.onset_guard is None and not self.collect_extras
+                and (self.sample_rate, self.fft_length, self.win_length, self.hop_length,
+                     self.freq_bins, self.dry_delay) == (16000, 512, 512, 160, 257, 480)):
+            self._realtime_pcm = True
+            self._pcm = model.open(self.window, self.hop_length, self.dry_delay, self.dry_blend)
+
+    def _leave_pcm(self) -> None:
+        # Transfer the exact stream position before switching to spectral frames,
+        # a bulk input chunk, or a request with per-frame callbacks.
+        if self._pcm is None:
+            return
+        self.dry_history_start = max(0, self.emitted - self.dry_delay) if self.dry_blend < 1.0 else 0
+        dry_samples = self.received - self.dry_history_start if self.dry_blend < 1.0 else 0
+        self.input_buffer, self.dry_history = self._pcm.snapshot(
+            [self._state[name] for name in self.manifest["state_input_names"]],
+            self.ola, self.ola_norm, dry_samples,
+        )
+        self._pcm.close()
+        self._pcm = None
+
+    @property
+    def state(self) -> dict[str, np.ndarray]:
+        self._leave_pcm()
+        return self._state
+
+    @state.setter
+    def state(self, state: dict[str, np.ndarray]) -> None:
+        self._leave_pcm()
+        self._state = state
 
     def _remember_dry(self, samples: np.ndarray) -> None:
         """Keep the input the post-graph stages read back, and feed the guard.
@@ -931,31 +984,47 @@ class StreamingOrt:
         return out
 
     def _process_frame(self, frame: np.ndarray) -> np.ndarray:
-        spec = np.fft.rfft(frame * self.window, n=self.fft_length).astype(np.complex64)
-        noisy_frame = np.stack([spec.real, spec.imag], axis=-1).reshape(1, self.freq_bins, 2).astype(np.float32)
-        enhanced = self.run_frame(noisy_frame)[0]
-        enhanced_complex = enhanced[:, 0] + 1j * enhanced[:, 1]
+        spec = np.fft.rfft(frame * self.window, n=self.fft_length).astype(np.complex64, copy=False)
+        noisy_frame = spec.view(np.float32).reshape(1, self.freq_bins, 2)
+        return self._synthesize(self.run_frame(noisy_frame)[0])
+
+    def _synthesize(self, enhanced: np.ndarray) -> np.ndarray:
+        enhanced_complex = enhanced[..., 0] + 1j * enhanced[..., 1]
         if self.pcs_gamma is not None:
             magnitude = np.abs(enhanced_complex)
             enhanced_complex = enhanced_complex * (
                 stretch_magnitude_np(magnitude, self.pcs_gamma) / np.maximum(magnitude, 1e-8)
             )
-        wav = np.fft.irfft(enhanced_complex, n=self.fft_length).astype(np.float32)[: self.win_length]
+        wav = np.fft.irfft(enhanced_complex, n=self.fft_length).astype(np.float32, copy=False)
+        wav = wav[..., :self.win_length]
         return wav * self.window
 
+    def _process_block(self, session, samples: np.ndarray, hops: int) -> np.ndarray:
+        frames = np.lib.stride_tricks.sliding_window_view(samples, self.win_length)[::self.hop_length]
+        spec = np.fft.rfft(frames * self.window, n=self.fft_length).astype(np.complex64)
+        noisy = spec.view(np.float32).reshape(hops, self.freq_bins, 2).transpose(1, 0, 2)[None]
+        enhanced, *state = session.run(
+            self.manifest["output_names"], {"noisy_frame": np.ascontiguousarray(noisy), **self.state}
+        )
+        waveforms = self._synthesize(enhanced[0].transpose(1, 0, 2))
+        self.state.update(zip(self.manifest["state_input_names"], state))
+        self.frame_block_hops += hops
+        return waveforms
+
+    def prepare_frame_block(self, sample_count: int) -> None:
+        """Warm the companion before timing a file with enough input to use it."""
+        if self.frame_block is not None and sample_count >= self._block_span + self.dry_delay:
+            self.frame_block.get()
+
     def _add_ola_frame(self, frame: np.ndarray) -> np.ndarray:
-        if self.ola.size < self.win_length:
-            pad = self.win_length - self.ola.size
-            self.ola = np.pad(self.ola, (0, pad))
-            self.ola_norm = np.pad(self.ola_norm, (0, pad))
-        self.ola[: self.win_length] += frame
-        self.ola_norm[: self.win_length] += self.window * self.window
-        emit = self.ola[: self.hop_length].copy()
-        norm = self.ola_norm[: self.hop_length].copy()
-        emit = emit / np.maximum(norm, 1e-8)
-        self.ola = self.ola[self.hop_length :]
-        self.ola_norm = self.ola_norm[self.hop_length :]
-        return emit.astype(np.float32)
+        self.ola += frame
+        self.ola_norm += self._window_squared
+        hop = self.hop_length
+        emit = self.ola[:hop] / np.maximum(self.ola_norm[:hop], 1e-8)
+        for buffer in (self.ola, self.ola_norm):
+            buffer[:-hop] = buffer[hop:]
+            buffer[-hop:] = 0.0
+        return emit
 
     @staticmethod
     def _check_cancelled(cancel_check: Callable[[], bool] | None) -> None:
@@ -971,15 +1040,41 @@ class StreamingOrt:
     ) -> np.ndarray:
         # The state is recurrent, so one NaN would turn every later sample into
         # NaN until `reset`; a non-finite input sample is treated as silence.
-        samples = np.nan_to_num(
-            np.asarray(samples, dtype=np.float32).reshape(-1), nan=0.0, posinf=0.0, neginf=0.0
-        )
+        samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if self._pcm is not None:
+            if samples.size <= self.hop_length and frame_callback is None and cancel_check is None:
+                output = self._pcm.push(samples)
+                self.received += samples.size
+                self.emitted += output.size
+                return output
+            self._leave_pcm()
+        if not np.isfinite(samples).all():
+            samples = np.nan_to_num(samples, nan=0.0, posinf=0.0, neginf=0.0)
         self.received += samples.size
         self._remember_dry(samples)
         self.input_buffer = np.concatenate([self.input_buffer, samples])
         chunks = []
+        block = self.frame_block
+        if block is not None:
+            block_hops = block.spec.hops
+            warmup = self.manifest["streaming_delay_frames"]
         while self.input_buffer.shape[0] >= self.win_length:
             self._check_cancelled(cancel_check)
+            if (block is not None and self.input_buffer.size >= self._block_span
+                    and self.state["counter"][0] >= warmup):
+                session = block.get()
+                if session is not None:
+                    frames = self._process_block(session, self.input_buffer[:self._block_span], block_hops)
+                    self.input_buffer = self.input_buffer[block_hops * self.hop_length:]
+                    chunks.extend(self._blend_dry(self._add_ola_frame(frame)) for frame in frames)
+                    # Commit one block as a unit. Progress still reports each
+                    # emitted hop, and a cancelled request skips the next ORT run.
+                    if frame_callback is not None:
+                        for _ in range(block_hops):
+                            self._check_cancelled(cancel_check)
+                            frame_callback()
+                    continue
+                block = None
             frame = self.input_buffer[: self.win_length]
             self.input_buffer = self.input_buffer[self.hop_length :]
             chunks.append(self._blend_dry(self._add_ola_frame(self._process_frame(frame))))
@@ -1004,6 +1099,12 @@ class StreamingOrt:
         that near-zero sum would blow it up, so it is dropped, not emitted.
         Idempotent; start another stream with `reset()`.
         """
+        if self._pcm is not None:
+            if frame_callback is None and cancel_check is None:
+                output = self._pcm.flush()
+                self.emitted += output.size
+                return output
+            self._leave_pcm()
         # No more input is coming, so the guard's last frames can be decided now
         # (they need one hop past the end, which the offline framing zero-pads).
         self._flush_guard()
@@ -1021,6 +1122,6 @@ class StreamingOrt:
                 frame_callback()
         self._check_cancelled(cancel_check)
         self.input_buffer = np.zeros(0, dtype=np.float32)
-        self.ola = np.zeros(0, dtype=np.float32)
-        self.ola_norm = np.zeros(0, dtype=np.float32)
+        self.ola.fill(0.0)
+        self.ola_norm.fill(0.0)
         return np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)

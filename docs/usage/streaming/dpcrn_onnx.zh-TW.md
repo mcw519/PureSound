@@ -55,6 +55,65 @@ uv run python egs/voice_isolate/scripts/streaming_onnx.py export \
 判斷新的匯出要用真實語音（`verify --input_audio`）。預設的白噪音探針是壓力訊號：它的
 一致性數字反映的是某版本調變遮罩有多激進，而不是串流 graph 是否正確。
 
+## 檔案與大 chunk 的 frame block
+
+部署時將原始 `.onnx`、manifest JSON 和同目錄的 `.block.onnx` 一起提供給 runtime。
+repository runtime 與 Python SDK 在 CPU 上會等模型完成啟動，再於**本次已到的樣本**足以涵蓋整個
+block 時使用 companion。VI v8、curriculum-v1、curriculum-v2 每個 block 為 32 hops，NS
+Mamba v1、v2、v3 為 16 hops。NS 將 projection 和 depthwise convolution 一起運算，再按時間順序
+推進 Mamba state。runtime 驗證兩張圖的 SHA256 和 ports，companion 不可用時沿用逐幀 graph。
+
+分析窗、look-ahead 與逐包輸出時機維持原值。每 10 ms 送 160 samples 的串流會走單 hop，
+無需累積更多音訊。repository runtime 若已選到 NS 原生 SSM session，會優先使用該路徑。
+`flash` variant 使用各自的逐幀 graph。
+
+```bash
+uv run puresound infer noise-suppression-dpcrn-mamba-v3 \
+    --input audio=input.wav --provider cpu --output audio=output.wav
+```
+
+要比較逐幀基準，在載入 Python runtime 或 SDK 前設定 `PURESOUND_ORT_FRAME_BLOCK=off`。
+repository runtime 在實際跑過 block 時會回報 `frame_block_hops`。[Python SDK](../../../sdk/python/README.zh-TW.md)
+也公開這個計數。[Web SDK](../../../sdk/web/README.zh-TW.md) 透過 `frameBlock` 明確傳入 companion 的 URL 或 bytes。
+
+自訂 checkpoint 可以在 `egs/voice_isolate/scripts/streaming_onnx.py export` 加上
+`--optimization portable --frame-block-hops 16`，VI 的已發布設定則是 `32`。
+匯出器會先比對頻譜、recurrent state 和快取，再發布 companion。這個選項需要固定 batch 的 FP32
+look-ahead graph，且沒有 auxiliary 或 deep-filter outputs。
+
+### Apple M4 實測
+
+音檔測試包含 waveform processing 與 flush，已排除 session 建立。逐幀 graph 用 1 個 ORT thread，
+block graph 最多用 4 個。VI 用 18 秒音訊計時 5 輪，NS 用 20 秒音訊計時 4 輪，交替後端順序。
+
+| FP32 模型 | Block 大小 | 相對逐幀的中位加速 |
+|---|---:|---:|
+| VI v8 | 32 hops | 2.32× |
+| VI curriculum-v1 | 32 hops | 2.42× |
+| VI curriculum-v2 | 32 hops | 2.42× |
+| NS Mamba v1 | 16 hops | 2.03× |
+| NS Mamba v2 | 16 hops | 2.10× |
+| NS Mamba v3 | 16 hops | 1.83× |
+
+repository runtime 的 Apple Silicon VI 即時路徑可選用原生函式庫。建置後透過
+`load_model(..., provider="cpu").open_stream()` 開啟串流。
+
+```bash
+uv run python -m puresound.streaming.native.build --vi-frame --output build/libpuresound_vi.dylib
+export PURESOUND_VI_FRAME_LIBRARY="$PWD/build/libpuresound_vi.dylib"
+uv run python model_zoo/benchmark_vi_realtime.py --library build/libpuresound_vi.dylib \
+    --model voice-isolate-dpcrn-curriculum-v2 --repeats 3 --seconds 12
+```
+
+Curriculum-v2 在每次最多 160 samples 時，可在一次原生呼叫內完成 STFT、模型和 overlap-add。
+啟用 PCS、onset guard 或使用較大的 chunk 時，則走頻譜路徑。Python 和 Web SDK 的單 hop 使用標準 ONNX。
+
+選用的 curriculum-v2 原生路徑在兩組 Apple M4 的 10 ms 長測中，相對 portable ONNX 的中位加速為
+1.67–1.80×。相對上一版 Native PCM，每條路徑計時 5,920 個 hop，超過 10 ms 的呼叫從 5 次降至 3 次，
+P99 由 3.01／3.15 ms 變為 3.06／3.21 ms。後續的 FP32 recurrent GEMV 原地累加試驗與選用版本的
+最大波形絕對差為 `1.19e-7`。每條路徑計時 9,840 個 hop，超過 10 ms 由 5 次增至 6 次，含排程晚到
+的超時由 17 次增至 23 次。runtime 沿用原有 recurrent GEMV。
+
 ## DPCRN 與 DPCRN-Mamba 的 CPU 優化
 
 匯出時加上 `--optimization portable`，固定 batch=1，讓兩個 recurrent block
