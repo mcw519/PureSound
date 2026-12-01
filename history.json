@@ -2127,6 +2127,408 @@
      ]
     }
    }
+  },
+  {
+   "revision": "582e995a7b06a9f96e82eaa420754677e957fd88",
+   "created_at": "2026-12-01T13:23:37+00:00",
+   "platforms": {
+    "linux": {
+     "machine": {
+      "system": "Linux",
+      "machine": "x86_64",
+      "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+      "logical_cpus": 4,
+      "onnxruntime": "1.26.0",
+      "ci_image": "ubuntu24 20261122.23.1"
+     },
+     "results": [
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v1",
+       "variant": "default",
+       "rtf": 0.113151912699999,
+       "cold_start_seconds": 0.13603136300002916,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v1",
+       "variant": "flash",
+       "rtf": 0.1455792152000015,
+       "cold_start_seconds": 0.029305248000014217,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.009147047996520996
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v2",
+       "variant": "default",
+       "rtf": 0.1126782167999977,
+       "cold_start_seconds": 0.1259317320000264,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v2",
+       "variant": "flash",
+       "rtf": 0.1459154462000015,
+       "cold_start_seconds": 0.029246157000045514,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.008354414254426956
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v3",
+       "variant": "default",
+       "rtf": 0.15792773729999682,
+       "cold_start_seconds": 0.14102445899999339,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v3",
+       "variant": "flash",
+       "rtf": 0.20037434120000058,
+       "cold_start_seconds": 0.0302280489999589,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.007889896631240845
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v1",
+       "variant": "default",
+       "rtf": 0.07281995220000112,
+       "cold_start_seconds": 0.04510275000001229,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v1",
+       "variant": "flash",
+       "rtf": 0.12430642620000185,
+       "cold_start_seconds": 0.02541070799998124,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.007489652372896671
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v2",
+       "variant": "default",
+       "rtf": 0.09796413010000152,
+       "cold_start_seconds": 0.05147352400001637,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v2",
+       "variant": "flash",
+       "rtf": 0.1784482226000023,
+       "cold_start_seconds": 0.026963697999974556,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.00475319754332304
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-v8",
+       "variant": "default",
+       "rtf": 0.07306563870000105,
+       "cold_start_seconds": 0.0462207570000146,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-v8",
+       "variant": "flash",
+       "rtf": 0.1246192988999951,
+       "cold_start_seconds": 0.02685708000001341,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.01857765205204487
+      }
+     ]
+    },
+    "windows": {
+     "machine": {
+      "system": "Windows",
+      "machine": "AMD64",
+      "cpu": "AMD EPYC 7763 64-Core Processor",
+      "logical_cpus": 4,
+      "onnxruntime": "1.26.0",
+      "ci_image": "win25-vs2026 20261123.321.1"
+     },
+     "results": [
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v1",
+       "variant": "default",
+       "rtf": 0.14421925999999985,
+       "cold_start_seconds": 0.257971500000167,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v1",
+       "variant": "flash",
+       "rtf": 0.21853708000001007,
+       "cold_start_seconds": 0.06368919999999889,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.009807519614696503
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v2",
+       "variant": "default",
+       "rtf": 0.148297249999996,
+       "cold_start_seconds": 0.22579240000004575,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v2",
+       "variant": "flash",
+       "rtf": 0.21781094000000395,
+       "cold_start_seconds": 0.06787029999986771,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.008917242288589478
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v3",
+       "variant": "default",
+       "rtf": 0.20972042000000785,
+       "cold_start_seconds": 0.2571302999999716,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v3",
+       "variant": "flash",
+       "rtf": 0.30944794999998065,
+       "cold_start_seconds": 0.05901739999990241,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.007723676040768623
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v1",
+       "variant": "default",
+       "rtf": 0.09458661999999549,
+       "cold_start_seconds": 0.07161780000001272,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v1",
+       "variant": "flash",
+       "rtf": 0.19082877000000736,
+       "cold_start_seconds": 0.04558819999988373,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.010672084987163544
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v2",
+       "variant": "default",
+       "rtf": 0.13011429999999108,
+       "cold_start_seconds": 0.08039750000011736,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v2",
+       "variant": "flash",
+       "rtf": 0.2687579599999935,
+       "cold_start_seconds": 0.06033959999990657,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.015071950852870941
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-v8",
+       "variant": "default",
+       "rtf": 0.0938311899999917,
+       "cold_start_seconds": 0.07310179999990396,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-v8",
+       "variant": "flash",
+       "rtf": 0.19157966999998735,
+       "cold_start_seconds": 0.04286980000006224,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.023573465645313263
+      }
+     ]
+    },
+    "macos": {
+     "machine": {
+      "system": "Darwin",
+      "machine": "arm64",
+      "cpu": "Apple M1 (Virtual)",
+      "logical_cpus": 3,
+      "onnxruntime": "1.26.0",
+      "ci_image": "macos15 20261123.0558.1"
+     },
+     "results": [
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v1",
+       "variant": "default",
+       "rtf": 0.17356508330000225,
+       "cold_start_seconds": 0.13386441699998386,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v1",
+       "variant": "flash",
+       "rtf": 0.2630476209000051,
+       "cold_start_seconds": 0.03169937499995967,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.008801521733403206
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v2",
+       "variant": "default",
+       "rtf": 0.15823292080000328,
+       "cold_start_seconds": 0.16427287499999466,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v2",
+       "variant": "flash",
+       "rtf": 0.2727637458000004,
+       "cold_start_seconds": 0.03975370900002417,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.008241696283221245
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v3",
+       "variant": "default",
+       "rtf": 0.23408889999999474,
+       "cold_start_seconds": 0.11927604100003464,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "noise-suppression-dpcrn-mamba-v3",
+       "variant": "flash",
+       "rtf": 0.38703389999999444,
+       "cold_start_seconds": 0.031760167000015826,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.008020740933716297
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v1",
+       "variant": "default",
+       "rtf": 0.11869598750000705,
+       "cold_start_seconds": 0.05590641699996013,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v1",
+       "variant": "flash",
+       "rtf": 0.21436254159999635,
+       "cold_start_seconds": 0.045454250000034335,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.006735981907695532
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v2",
+       "variant": "default",
+       "rtf": 0.17804092919999448,
+       "cold_start_seconds": 0.05126783399998658,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-curriculum-v2",
+       "variant": "flash",
+       "rtf": 0.3254102584000066,
+       "cold_start_seconds": 0.049633834000019306,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.004875289276242256
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-v8",
+       "variant": "default",
+       "rtf": 0.1331818333000001,
+       "cold_start_seconds": 0.05382899999995061,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": null
+      },
+      {
+       "model_id": "voice-isolate-dpcrn-v8",
+       "variant": "flash",
+       "rtf": 0.2608531083999992,
+       "cold_start_seconds": 0.03127700000004552,
+       "native_ssm": false,
+       "intra_op_threads": 1,
+       "latency_ms": 30.0,
+       "int8_relative_error": 0.01796676591038704
+      }
+     ]
+    }
+   }
   }
  ]
 }
