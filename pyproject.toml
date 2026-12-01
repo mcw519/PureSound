@@ -108,7 +108,7 @@ constraint-dependencies = [
   "multidict>=6.9.1",
   "pytorch-lightning>=2.6.6",
   "setuptools>=84.1.0",
-  "soupsieve>=2.9.0",
+  "soupsieve>=4.0.0",
   "urllib3>=2.8.0",
   "werkzeug>=3.1.9",
 ]
