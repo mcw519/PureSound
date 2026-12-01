@@ -1,4 +1,4 @@
-"""Bindings for the optional single-hop curriculum-v2 PCM path."""
+"""Bindings for the optional single-hop DPCRN PCM runtime."""
 
 import ctypes as ct
 from pathlib import Path
@@ -11,14 +11,14 @@ def _address(array: np.ndarray) -> int:
     return array.__array_interface__["data"][0]
 
 
-class ViPcmModel:
+class PcmModel:
     def __init__(self, library, handle):
         self._library = library
         self._handle = handle
         self._close = finalize(self, library.puresound_vi_pcm_model_destroy, handle)
 
     @classmethod
-    def from_graph(cls, graph: bytes, library_path: str, state_shapes: dict):
+    def from_graph(cls, graph: bytes, library_path: str, state_shapes: dict, *, mamba: bool = False):
         import onnx
         from onnx import numpy_helper
 
@@ -27,8 +27,8 @@ class ViPcmModel:
         except OSError:
             return None
         pointer, size, gain = ct.c_void_p, ct.c_size_t, ct.c_float
+        # The shared stream ABI keeps the symbols shipped by the original VI library.
         functions = {
-            "model": (pointer, (pointer, pointer, size)),
             "model_destroy": (None, (pointer,)),
             "open": (pointer, (pointer, pointer, gain, gain)),
             "close": (None, (pointer,)),
@@ -42,6 +42,9 @@ class ViPcmModel:
                 function = getattr(library, f"puresound_vi_pcm_{name}")
                 function.restype = result
                 function.argtypes = arguments
+            create = library.puresound_mamba_pcm_model if mamba else library.puresound_vi_pcm_model
+            create.restype = pointer
+            create.argtypes = (pointer, pointer, size, ct.c_int) if mamba else (pointer, pointer, size)
         except AttributeError:
             # Older libraries still supply the ORT frame operator.
             return None
@@ -54,21 +57,22 @@ class ViPcmModel:
         weights = [numpy_helper.to_array(weight) for weight in packed.initializer]
         addresses = (pointer * len(weights))(*map(_address, weights))
         sizes = (size * len(weights))(*(weight.size for weight in weights))
-        handle = library.puresound_vi_pcm_model(addresses, sizes, len(weights))
+        args = (addresses, sizes, len(weights))
+        handle = create(*args, state_shapes["h_0"][1]) if mamba else create(*args)
         return cls(library, handle) if handle else None
 
     def open(self, window: np.ndarray, hop: int, delay: int, wet: float):
         handle = self._library.puresound_vi_pcm_open(self._handle, _address(window), wet, 1.0 - wet)
         if handle:
-            return ViPcmStream(self, handle, hop, len(window), delay)
+            return PcmStream(self, handle, hop, len(window), delay)
         return None
 
     def close_stream(self, handle):
         self._library.puresound_vi_pcm_close(handle)
 
 
-class ViPcmStream:
-    def __init__(self, model: ViPcmModel, handle, hop: int, window: int, delay: int):
+class PcmStream:
+    def __init__(self, model: PcmModel, handle, hop: int, window: int, delay: int):
         library = model._library
         self._handle = handle
         # The bound method retains the model until after the stream closes.

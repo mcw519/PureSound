@@ -1,4 +1,4 @@
-// Single-hop FP32 DPCRN for the released VI frame graphs on Apple Silicon.
+// Single-hop FP32 DPCRN and DPCRN-Mamba for Apple Silicon.
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
 #include <arm_neon.h>
@@ -26,6 +26,9 @@ constexpr int kChannels = 128;
 constexpr int kMaxHidden = 128;
 constexpr int kFramePorts = 15;
 constexpr int kWeightPorts = 49;
+constexpr int kMambaWeightPorts = 63;
+constexpr int kContextBands = 24;
+constexpr int kStateWidth = 16;
 constexpr int kScratchFloats = kBands * kMaxHidden * (8 + 2);
 
 enum Port {
@@ -68,12 +71,18 @@ struct RecurrentBlock {
     Dense inter_gates, inter_projection;
     Normalization inter_norm;
 };
+struct MambaWeights {
+    const float *pool, *expand, *input, *conv, *conv_bias, *project, *delta, *delta_bias;
+    const float *decay, *skip, *output;
+    Normalization norm;
+};
 struct FrameWeights {
     Normalization input_norm;
     Convolution down[3];
     RecurrentBlock recurrent[2];
     TransposeConvolution up[2];
     Dense mask;
+    MambaWeights mamba[2];
 };
 
 // Clamp before range reduction so the vector exponent cannot overflow.
@@ -209,29 +218,6 @@ static void inter_rows(int H, const RecurrentBlock& w, float* x, const float* hs
              1e-5f);
 }
 
-static void dprnn(int H, const RecurrentBlock& w, float* x, const float* hs, const float* cs, float* hn,
-                  float* cn, bool keep, float* scratch) {
-    int G = 4 * H;
-    float* wx = scratch;
-    float* y = scratch + kBands * 8 * kMaxHidden;
-    gemm(64, 2 * G, 128, x, w.intra_input, wx);
-
-    dispatch_apply(2, DISPATCH_APPLY_AUTO, ^(size_t d) {
-      dir(H, w.intra_recurrent + d * G * H, w.intra_bias + d * G, wx + d * G, y + d * H, (int)d);
-    });
-    if (H == kMaxHidden) {
-        // In the wide model, one 64-row temporal projection has better
-        // packing reuse and avoids a second worker join in each block.
-        inter_rows<kBands>(H, w, x, hs, cs, hn, cn, keep, y);
-        return;
-    }
-    dispatch_apply(2, DISPATCH_APPLY_AUTO, ^(size_t part) {
-      size_t begin = part * (kBands / 2);
-      inter_rows<kBands / 2>(H, w, x + begin * 128, hs + begin * H, cs + begin * H, hn + begin * H,
-                             cn + begin * H, keep, y + begin * 2 * H);
-    });
-}
-
 // One sleeping helper per PCM stream. Work is handed back before the next hop.
 class RecurrentWorker {
    public:
@@ -281,6 +267,52 @@ class RecurrentWorker {
     bool stopping_ = false;
     std::thread worker_;
 };
+
+static float* intra(int H, int channels, const RecurrentBlock& w, const float* x, float* scratch,
+                    RecurrentWorker* worker = nullptr) {
+    int G = 4 * H;
+    float* wx = scratch;
+    float* y = scratch + kBands * 8 * kMaxHidden;
+    gemm(kBands, 2 * G, channels, x, w.intra_input, wx);
+
+    const auto direction = [&](size_t d) {
+        dir(H, w.intra_recurrent + d * G * H, w.intra_bias + d * G, wx + d * G, y + d * H, d != 0);
+    };
+    if (worker)
+        worker->pair(direction);
+    else
+        dispatch_apply(2, DISPATCH_APPLY_AUTO, ^(size_t d) { direction(d); });
+    return y;
+}
+
+static void dprnn(int H, const RecurrentBlock& w, float* x, const float* hs, const float* cs, float* hn,
+                  float* cn, bool keep, float* scratch) {
+    float* y = intra(H, kChannels, w, x, scratch);
+    if (H == kMaxHidden) {
+        // In the wide model, one 64-row temporal projection has better
+        // packing reuse and avoids a second worker join in each block.
+        inter_rows<kBands>(H, w, x, hs, cs, hn, cn, keep, y);
+        return;
+    }
+    dispatch_apply(2, DISPATCH_APPLY_AUTO, ^(size_t part) {
+      size_t begin = part * (kBands / 2);
+      inter_rows<kBands / 2>(H, w, x + begin * 128, hs + begin * H, cs + begin * H, hn + begin * H,
+                             cn + begin * H, keep, y + begin * 2 * H);
+    });
+}
+
+#include "include/mamba_frame.h"
+
+static void dprnn_mamba(int width, const RecurrentBlock& w, const MambaWeights& mamba, float* x,
+                        const float* cache, const float* h, float* next_cache, float* next_h, bool keep,
+                        float* scratch, RecurrentWorker* worker) {
+    const float* y = intra(width, width, w, x, scratch, worker);
+    gemm(kBands, width, 2 * width, y, w.intra_projection.weights, scratch);
+    for (int row = 0; row < kBands; ++row)
+        norm(width, scratch + row * width, w.intra_projection.bias, w.intra_norm.gain,
+             w.intra_norm.shift, x + row * width, 1e-5f);
+    mamba_step(width, mamba, x, cache, h, next_cache, next_h, keep);
+}
 
 class TwoWayBarrier {
    public:
@@ -429,7 +461,7 @@ static void up(const float* input, const float* skip, const float* prev, float* 
 }
 
 static void run_frame(const float* const* inputs, float* const* outputs, const FrameWeights& w, int C1,
-                      int C2, int H, RecurrentWorker* worker = nullptr) {
+                      int C2, int H, RecurrentWorker* worker = nullptr, bool mamba = false) {
     // The largest projection would otherwise overflow a Python or GCD worker
     // stack. The encode, recurrent and decode stages reuse one per-thread
     // buffer. Each dispatch joins before the following stage reclaims it.
@@ -450,11 +482,16 @@ static void run_frame(const float* const* inputs, float* const* outputs, const F
     vDSP_mtrans(x0, 1, x0f, 1, 256, 2);
     down(x0f, inputs[Down0], x1, outputs[Down0], 256, 2, C1, 2, 5, w.down[0], scratch);
     down(x1, inputs[Down1], x2, outputs[Down1], 128, C1, C2, 2, 3, w.down[1], scratch);
-    down(x2, inputs[Down2], x3, outputs[Down2], 64, C2, 128, 1, 3, w.down[2], scratch);
+    const int channels = mamba ? H : kChannels;
+    down(x2, inputs[Down2], x3, outputs[Down2], 64, C2, channels, 1, 3, w.down[2], scratch);
     bool keep = inputs[Counter][0] >= 3.f;
     outputs[Counter][0] = inputs[Counter][0] + 1.f;
-    std::memcpy(main, x3, sizeof(x3));
-    if (worker) {
+    std::memcpy(main, x3, kBands * channels * sizeof(float));
+    if (mamba) {
+        for (int i = 0; i < 2; ++i)
+            dprnn_mamba(H, w.recurrent[i], w.mamba[i], main, inputs[Hidden0 + i], inputs[Cell0 + i],
+                        outputs[Hidden0 + i], outputs[Cell0 + i], keep, scratch, worker);
+    } else if (worker) {
         dprnn_wide_pair(w, main, inputs, outputs, keep, scratch, *worker);
     } else {
         dprnn(H, w.recurrent[0], main, inputs[Hidden0], inputs[Cell0], outputs[Hidden0], outputs[Cell0], keep,
@@ -462,7 +499,7 @@ static void run_frame(const float* const* inputs, float* const* outputs, const F
         dprnn(H, w.recurrent[1], main, inputs[Hidden1], inputs[Cell1], outputs[Hidden1], outputs[Cell1], keep,
               scratch);
     }
-    up(main, x3, inputs[Up0], y0, outputs[Up0], 64, 128, C2, 1, 3, w.up[0].filter, &w.up[0], scratch);
+    up(main, x3, inputs[Up0], y0, outputs[Up0], 64, channels, C2, 1, 3, w.up[0].filter, &w.up[0], scratch);
     vDSP_mtrans(inputs[Skip1], 1, skip1, 1, 64, C2);
     std::memcpy(outputs[Skip1], outputs[Down2], 64 * C2 * sizeof(float));
     up(y0, skip1, inputs[Up1], y1, outputs[Up1], 64, C2, C1, 2, 3, w.up[1].filter, &w.up[1], scratch);
@@ -483,15 +520,32 @@ static void run_frame(const float* const* inputs, float* const* outputs, const F
 }
 
 using Shape = std::vector<int64_t>;
+
+static std::array<Shape, kFramePorts> frame_shapes(int low, int middle, int hidden, bool mamba) {
+    std::array<Shape, kFramePorts> shapes{
+        Shape{1, 257, 2}, {1, 2, 256, 1}, {1, low, 128, 1},
+        {1, middle, 64, 1}, {1, middle, 64, 1}, {1, low, 128, 1}, {1, 2, 256, 1},
+        {1, kBands, hidden}, {1, kBands, hidden}, {1, kBands, hidden}, {1, kBands, hidden},
+        {1, middle, 64, 1}, {1, low, 128, 2}, {1, 2, 256, 3}, {1},
+    };
+    if (mamba)
+        for (int i = 0; i < 2; ++i) {
+            shapes[Hidden0 + i] = {kContextBands, hidden, 3};
+            shapes[Cell0 + i] = {kContextBands, hidden, kStateWidth};
+        }
+    return shapes;
+}
+
 struct Kernel {
     const OrtApi* api;
     int low_channels, middle_channels, hidden;
     std::array<Shape, kFramePorts> shapes;
-    std::array<std::vector<float>, kWeightPorts> parameters;
+    std::array<std::vector<float>, kMambaWeightPorts> parameters;
     FrameWeights weights;
 };
 
-static FrameWeights assign_weights(const std::array<std::vector<float>, kWeightPorts>& parameters) {
+template <size_t N>
+static FrameWeights assign_weights(const std::array<std::vector<float>, N>& parameters, bool mamba = false) {
     size_t index = 0;
     const auto take = [&] { return parameters[index++].data(); };
     const auto dense = [&] { return Dense{take(), take()}; };
@@ -499,8 +553,18 @@ static FrameWeights assign_weights(const std::array<std::vector<float>, kWeightP
     FrameWeights weights{};
     weights.input_norm = affine();
     for (auto& layer : weights.down) layer = {dense(), *take()};
-    for (auto& block : weights.recurrent)
-        block = {take(), take(), take(), dense(), affine(), dense(), dense(), affine()};
+    for (int i = 0; i < 2; ++i) {
+        auto& block = weights.recurrent[i];
+        block = {take(), take(), take(), dense(), affine(), {}, {}, {}};
+        if (mamba) {
+            weights.mamba[i] = {take(), take(), take(), take(), take(), take(), take(), take(),
+                                take(), take(), take(), affine()};
+        } else {
+            block.inter_gates = dense();
+            block.inter_projection = dense();
+            block.inter_norm = affine();
+        }
+    }
     for (auto& layer : weights.up) layer = {dense(), affine(), *take()};
     weights.mask = dense();
     return weights;
@@ -511,33 +575,39 @@ struct ParameterLayout {
     int projection_inputs = 0;
 };
 
-static std::vector<ParameterLayout> parameter_layouts(int low, int middle, int hidden) {
+static std::vector<ParameterLayout> parameter_layouts(int low, int middle, int hidden, bool mamba = false) {
     const int gates = 4 * hidden;
+    const int channels = mamba ? hidden : kChannels;
+    const int rank = hidden / 16;
     const auto projection = [](int outputs, int inputs) { return ParameterLayout{outputs * inputs, inputs}; };
     std::vector<ParameterLayout> layouts{
         {512},       {512}, projection(low, 2 * 5 * 2),
         {low},       {1},   projection(middle, low * 3 * 2),
-        {middle},    {1},   projection(kChannels, middle * 3 * 2),
-        {kChannels}, {1},
+        {middle},    {1},   projection(channels, middle * 3 * 2),
+        {channels},  {1},
     };
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < 2; ++i) {
         layouts.insert(layouts.end(), {
-                                          projection(2 * gates, kChannels),
+                                          projection(2 * gates, channels),
                                           {2 * gates * hidden},
                                           {2 * gates},
-                                          projection(kChannels, 2 * hidden),
-                                          {kChannels},
-                                          {kChannels},
-                                          {kChannels},
-                                          projection(gates, kChannels + hidden),
-                                          {gates},
-                                          projection(kChannels, hidden),
-                                          {kChannels},
-                                          {kChannels},
-                                          {kChannels},
+                                          projection(channels, 2 * hidden),
+                                          {channels}, {channels}, {channels},
                                       });
+        if (mamba)
+            layouts.insert(layouts.end(), {
+                {kContextBands * kBands}, {kBands * kContextBands}, {2 * hidden * hidden},
+                {4 * hidden}, {hidden}, {hidden * (rank + 2 * kStateWidth)}, {rank * hidden},
+                {hidden}, {hidden * kStateWidth}, {hidden}, {hidden * hidden}, {hidden}, {hidden},
+            });
+        else
+            layouts.insert(layouts.end(), {
+                projection(gates, channels + hidden), {gates}, projection(channels, hidden),
+                {channels}, {channels}, {channels},
+            });
+    }
     layouts.insert(layouts.end(), {
-                                      projection(middle * 3 * 2, 2 * kChannels),
+                                      projection(middle * 3 * 2, 2 * channels),
                                       {middle},
                                       {middle},
                                       {middle},
@@ -581,10 +651,11 @@ static OrtStatus* validate_input(const OrtApi* api, const OrtKernelInfo* info, s
     if (dtype != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || rank != expected.size() ||
         !std::equal(expected.begin(), expected.end(), dimensions.begin()))
         return api->CreateStatus(ORT_INVALID_ARGUMENT,
-                                 "ViFrame received an incompatible frame or state shape");
+                                 "DPCRN frame received an incompatible frame or state shape");
     return nullptr;
 }
 
+template <bool Mamba>
 static OrtStatus* ORT_API_CALL create(const OrtCustomOp*, const OrtApi* api, const OrtKernelInfo* info,
                                       void** result) {
     try {
@@ -594,35 +665,31 @@ static OrtStatus* ORT_API_CALL create(const OrtCustomOp*, const OrtApi* api, con
         if (auto* status = api->KernelInfoGetAttribute_int64(info, "hidden", &hidden)) return status;
         if (!((low == 32 && middle == 64 && hidden == 96) ||
               (low == 48 && middle == 96 && hidden == kMaxHidden)))
-            return api->CreateStatus(ORT_INVALID_ARGUMENT, "ViFrame received unsupported channel widths");
+            return api->CreateStatus(ORT_INVALID_ARGUMENT, "DPCRN frame received unsupported channel widths");
         auto kernel = std::make_unique<Kernel>();
         kernel->api = api;
         kernel->low_channels = static_cast<int>(low);
         kernel->middle_channels = static_cast<int>(middle);
         kernel->hidden = static_cast<int>(hidden);
-        kernel->shapes = {Shape{1, 257, 2},    {1, 2, 256, 1},      {1, low, 128, 1},
-                          {1, middle, 64, 1},  {1, middle, 64, 1},  {1, low, 128, 1},
-                          {1, 2, 256, 1},      {1, kBands, hidden}, {1, kBands, hidden},
-                          {1, kBands, hidden}, {1, kBands, hidden}, {1, middle, 64, 1},
-                          {1, low, 128, 2},    {1, 2, 256, 3},      {1}};
+        kernel->shapes = frame_shapes(kernel->low_channels, kernel->middle_channels, kernel->hidden, Mamba);
         for (size_t i = 0; i < kFramePorts; ++i)
             if (auto* status = validate_input(api, info, i, kernel->shapes[i])) return status;
-        const auto layouts = parameter_layouts(kernel->low_channels, kernel->middle_channels, kernel->hidden);
-        for (size_t i = 0; i < kWeightPorts; ++i) {
+        const auto layouts = parameter_layouts(kernel->low_channels, kernel->middle_channels, kernel->hidden, Mamba);
+        for (size_t i = 0; i < layouts.size(); ++i) {
             const OrtValue* value = nullptr;
             int is_constant = 0;
             if (auto* status =
                     api->KernelInfoGetConstantInput_tensor(info, kFramePorts + i, &is_constant, &value))
                 return status;
             if (!is_constant || !value)
-                return api->CreateStatus(ORT_INVALID_ARGUMENT, "ViFrame requires constant weights");
+                return api->CreateStatus(ORT_INVALID_ARGUMENT, "DPCRN frame requires constant weights");
             if (auto* status = validate_input(api, info, kFramePorts + i, Shape{layouts[i].elements}))
                 return status;
             void* data = nullptr;
             if (auto* status = api->GetTensorMutableData(const_cast<OrtValue*>(value), &data)) return status;
             store_parameter(kernel->parameters[i], static_cast<const float*>(data), layouts[i]);
         }
-        kernel->weights = assign_weights(kernel->parameters);
+        kernel->weights = assign_weights(kernel->parameters, Mamba);
         *result = kernel.release();
         return nullptr;
     } catch (const std::exception& error) {
@@ -630,6 +697,7 @@ static OrtStatus* ORT_API_CALL create(const OrtCustomOp*, const OrtApi* api, con
     }
 }
 
+template <bool Mamba>
 static OrtStatus* ORT_API_CALL compute(void* raw, OrtKernelContext* context) {
     const auto* kernel = static_cast<const Kernel*>(raw);
     const auto* api = kernel->api;
@@ -651,13 +719,17 @@ static OrtStatus* ORT_API_CALL compute(void* raw, OrtKernelContext* context) {
         outputs[i] = static_cast<float*>(out_data);
     }
     run_frame(inputs.data(), outputs.data(), kernel->weights, kernel->low_channels, kernel->middle_channels,
-              kernel->hidden);
+              kernel->hidden, nullptr, Mamba);
     return nullptr;
 }
 
-static const char* ORT_API_CALL name(const OrtCustomOp*) { return "ViFrame"; }
+template <bool Mamba>
+static const char* ORT_API_CALL name(const OrtCustomOp*) { return Mamba ? "MambaFrame" : "ViFrame"; }
 static const char* ORT_API_CALL provider(const OrtCustomOp*) { return "CPUExecutionProvider"; }
-static size_t ORT_API_CALL inputs(const OrtCustomOp*) { return kFramePorts + kWeightPorts; }
+template <bool Mamba>
+static size_t ORT_API_CALL inputs(const OrtCustomOp*) {
+    return kFramePorts + (Mamba ? kMambaWeightPorts : kWeightPorts);
+}
 static size_t ORT_API_CALL outputs(const OrtCustomOp*) { return kFramePorts; }
 static ONNXTensorElementDataType ORT_API_CALL float_type(const OrtCustomOp*, size_t) {
     return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
@@ -667,14 +739,15 @@ static OrtCustomOpInputOutputCharacteristic ORT_API_CALL required(const OrtCusto
 }
 static OrtMemType ORT_API_CALL memory(const OrtCustomOp*, size_t) { return OrtMemTypeDefault; }
 static void ORT_API_CALL destroy(void* kernel) { delete static_cast<Kernel*>(kernel); }
+template <bool Mamba>
 static OrtCustomOp custom_op = []() {
     OrtCustomOp op{};
     op.version = ORT_API_VERSION;
-    op.CreateKernelV2 = create;
-    op.KernelComputeV2 = compute;
-    op.GetName = name;
+    op.CreateKernelV2 = create<Mamba>;
+    op.KernelComputeV2 = compute<Mamba>;
+    op.GetName = name<Mamba>;
     op.GetExecutionProviderType = provider;
-    op.GetInputTypeCount = inputs;
+    op.GetInputTypeCount = inputs<Mamba>;
     op.GetOutputTypeCount = outputs;
     op.GetInputType = float_type;
     op.GetOutputType = float_type;
@@ -688,7 +761,7 @@ static OrtCustomOp custom_op = []() {
 
 extern "C" OrtStatus* ORT_API_CALL RegisterCustomOps(OrtSessionOptions* options, const OrtApiBase* base) {
     const OrtApi* api = base->GetApi(ORT_API_VERSION);
-    if (!api) return base->GetApi(1)->CreateStatus(ORT_FAIL, "ViFrame needs ORT API 20 or newer");
+    if (!api) return base->GetApi(1)->CreateStatus(ORT_FAIL, "DPCRN frame kernels need ORT API 20 or newer");
     try {
         struct Domain {
             const OrtApi* api;
@@ -696,19 +769,23 @@ extern "C" OrtStatus* ORT_API_CALL RegisterCustomOps(OrtSessionOptions* options,
             ~Domain() {
                 if (value) api->ReleaseCustomOpDomain(value);
             }
+            OrtStatus* add(OrtSessionOptions* options, const char* name, const OrtCustomOp* op) {
+                if (!value) {
+                    if (auto* status = api->CreateCustomOpDomain(name, &value)) return status;
+                    if (auto* status = api->CustomOpDomain_Add(value, op)) {
+                        api->ReleaseCustomOpDomain(value);
+                        value = nullptr;
+                        return status;
+                    }
+                }
+                return api->AddCustomOpDomain(options, value);
+            }
         };
-        static Domain domain{api};
+        static Domain vi{api}, dpcrn{api};
         static std::mutex mutex;
         std::lock_guard<std::mutex> lock(mutex);
-        if (!domain.value) {
-            if (auto* status = api->CreateCustomOpDomain("com.puresound.vi", &domain.value)) return status;
-            if (auto* status = api->CustomOpDomain_Add(domain.value, &custom_op)) {
-                api->ReleaseCustomOpDomain(domain.value);
-                domain.value = nullptr;
-                return status;
-            }
-        }
-        return api->AddCustomOpDomain(options, domain.value);
+        if (auto* status = vi.add(options, "com.puresound.vi", &custom_op<false>)) return status;
+        return dpcrn.add(options, "com.puresound.dpcrn", &custom_op<true>);
     } catch (const std::exception& error) {
         return api->CreateStatus(ORT_FAIL, error.what());
     }
@@ -725,7 +802,9 @@ constexpr int kPcmLow = 48;
 constexpr int kPcmMiddle = 96;
 
 struct PcmModel {
-    std::array<std::vector<float>, kWeightPorts> parameters;
+    int low, middle, hidden;
+    bool mamba;
+    std::array<std::vector<float>, kMambaWeightPorts> parameters;
     FrameWeights weights;
 };
 
@@ -766,8 +845,9 @@ static size_t process_pcm_window(PcmStream& stream, float* audio, size_t count) 
         noisy[2 * k + 1] = 0.5f * imag[k];
     }
 
-    run_frame(stream.feeds[src].data(), stream.results[dst].data(), stream.model->weights, kPcmLow,
-              kPcmMiddle, kMaxHidden, &stream.worker);
+    const auto& model = *stream.model;
+    run_frame(stream.feeds[src].data(), stream.results[dst].data(), model.weights, model.low,
+              model.middle, model.hidden, &stream.worker, model.mamba);
     stream.current = dst;
 
     const float* enhanced = stream.feeds[dst][Spectrum];
@@ -803,22 +883,37 @@ static size_t process_pcm_window(PcmStream& stream, float* audio, size_t count) 
     }
     return count;
 }
-}  // namespace
-
-extern "C" PcmModel* puresound_vi_pcm_model(const float* const* weights, const size_t* sizes, size_t count) {
-    if (!weights || !sizes || count != kWeightPorts) return nullptr;
+static PcmModel* create_pcm_model(const float* const* weights, const size_t* sizes, size_t count,
+                                  int low, int middle, int hidden, bool mamba) {
+    if (!weights || !sizes || count != (mamba ? kMambaWeightPorts : kWeightPorts)) return nullptr;
     try {
-        const auto layouts = parameter_layouts(kPcmLow, kPcmMiddle, kMaxHidden);
+        const auto layouts = parameter_layouts(low, middle, hidden, mamba);
         auto model = std::make_unique<PcmModel>();
-        for (size_t i = 0; i < kWeightPorts; ++i) {
+        model->low = low;
+        model->middle = middle;
+        model->hidden = hidden;
+        model->mamba = mamba;
+        for (size_t i = 0; i < count; ++i) {
             if (!weights[i] || sizes[i] != static_cast<size_t>(layouts[i].elements)) return nullptr;
             store_parameter(model->parameters[i], weights[i], layouts[i]);
         }
-        model->weights = assign_weights(model->parameters);
+        model->weights = assign_weights(model->parameters, mamba);
         return model.release();
     } catch (...) {
         return nullptr;
     }
+}
+}  // namespace
+
+extern "C" PcmModel* puresound_vi_pcm_model(const float* const* weights, const size_t* sizes, size_t count) {
+    return create_pcm_model(weights, sizes, count, kPcmLow, kPcmMiddle, kMaxHidden, false);
+}
+
+extern "C" PcmModel* puresound_mamba_pcm_model(const float* const* weights, const size_t* sizes,
+                                               size_t count, int hidden) {
+    if (hidden == 96) return create_pcm_model(weights, sizes, count, 32, 64, hidden, true);
+    if (hidden == 128) return create_pcm_model(weights, sizes, count, 48, 96, hidden, true);
+    return nullptr;
 }
 
 extern "C" void puresound_vi_pcm_model_destroy(PcmModel* model) { delete model; }
@@ -832,13 +927,13 @@ extern "C" PcmStream* puresound_vi_pcm_open(const PcmModel* model, const float* 
         if (!stream->fft) return nullptr;
         stream->wet_gain = wet;
         stream->dry_gain = dry;
-        constexpr size_t sizes[kFramePorts] = {514,      512,     48 * 128,     96 * 64,  96 * 64,
-                                               48 * 128, 512,     128 * 64,     128 * 64, 128 * 64,
-                                               128 * 64, 96 * 64, 48 * 128 * 2, 512 * 3,  1};
+        const auto shapes = frame_shapes(model->low, model->middle, model->hidden, model->mamba);
         for (int bank = 0; bank < 2; ++bank) {
             for (int port = 0; port < kFramePorts; ++port) {
                 auto& value = stream->state[bank][port];
-                value.resize(sizes[port]);
+                size_t elements = 1;
+                for (auto dim : shapes[port]) elements *= dim;
+                value.resize(elements);
                 stream->feeds[bank][port] = value.data();
                 stream->results[bank][port] = value.data();
             }

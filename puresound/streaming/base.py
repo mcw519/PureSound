@@ -561,7 +561,8 @@ class StreamingOrt:
         self.execution_path = session.execution_path
         self.native_ssm_enabled = session.native_ssm_enabled
         self.native_fallback_reason = session.native_fallback_reason
-        self.native_vi_frame_enabled = session.native_vi_frame_enabled
+        self.native_vi_frame_enabled = session.native_frame == "vi"
+        self.native_mamba_frame_enabled = session.native_frame == "mamba"
         self.frame_block = session.frame_block
         self.providers = self.session.get_providers()
         self.sample_rate = int(self.manifest["sample_rate"])
@@ -745,11 +746,15 @@ class StreamingOrt:
 
     @property
     def native_vi_pcm_enabled(self) -> bool:
+        return self.native_vi_frame_enabled and self.native_pcm_enabled
+
+    @property
+    def native_pcm_enabled(self) -> bool:
         return self._pcm is not None
 
     def enable_realtime_pcm(self) -> None:
         """Use the PCM kernel at stream creation or following a reset."""
-        model = self.selection.vi_pcm_model
+        model = self.selection.pcm_model
         if (model is not None and self._pcm is None and not self.received
                 and not self._state["counter"][0] and not self.pcs
                 and self.onset_guard is None and not self.collect_extras

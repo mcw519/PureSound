@@ -176,11 +176,13 @@ def reexport(library, report_path):
                     native_library=library, quantization=("int8-per-channel" if record.get("per_channel") else "int8") if quantized else "none",
                 )
                 validation = stream_check(destination, ROOT / artifact["manifest"], output, library, samples)
-                # The native VI kernel is validated against specific graph
+                # The native frame kernels are validated against specific graph
                 # bytes. A different export must pass native parity first.
-                vi_digest = previous.get("cpu_optimization", {}).get("vi_frame_sha256")
-                if vi_digest is not None and vi_digest == digest(output):
-                    manifest["cpu_optimization"]["vi_frame_sha256"] = vi_digest
+                for kind in ("vi", "mamba"):
+                    key = f"{kind}_frame_sha256"
+                    frame_digest = previous.get("cpu_optimization", {}).get(key)
+                    if frame_digest is not None and frame_digest == digest(output):
+                        manifest["cpu_optimization"][key] = frame_digest
                 block = previous.get("cpu_optimization", {}).get("frame_block")
                 if block is not None:
                     manifest["cpu_optimization"]["frame_block"] = export_dpcrn_frame_block(

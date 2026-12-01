@@ -23,8 +23,8 @@ class SessionSelection:
     native_ssm_enabled: bool = False
     native_fallback_reason: str | None = None
     frame_block: FrameBlockSession | None = None
-    native_vi_frame_enabled: bool = False
-    vi_pcm_model: Any | None = None
+    native_frame: str | None = None
+    pcm_model: Any | None = None
 
 
 def create_session(onnx_path, manifest, providers, *, native_ssm="auto",
@@ -90,18 +90,25 @@ def create_session(onnx_path, manifest, providers, *, native_ssm="auto",
                           RuntimeWarning, stacklevel=2)
     session = None
     pcm_model = None
-    vi_library = os.environ.get("PURESOUND_VI_FRAME_LIBRARY")
-    if vi_library and config.get("vi_frame_sha256") and providers == ["CPUExecutionProvider"]:
-        from .vi import vi_frame_available, vi_frame_session
+    native_frame = None
+    kind = next((kind for kind in ("mamba", "vi") if config.get(f"{kind}_frame_sha256")), None)
+    frame_library = os.environ.get("PURESOUND_DPCRN_FRAME_LIBRARY")
+    if not frame_library and kind == "vi":
+        frame_library = os.environ.get("PURESOUND_VI_FRAME_LIBRARY")
+    if kind and frame_library and providers == ["CPUExecutionProvider"]:
+        from .dpcrn_frame import frame_available, open_frame_session
 
-        if vi_frame_available():
+        if frame_available():
             try:
                 source = primary if isinstance(primary, bytes) else onnx_path.read_bytes()
-                session, pcm_model = vi_frame_session(source, manifest, vi_library, threads)
+                session, pcm_model = open_frame_session(
+                    source, manifest, frame_library, threads, mamba=kind == "mamba",
+                )
+                native_frame = kind
             except Exception as exc:
-                warnings.warn(f"Could not load native VI frame for {onnx_path.name}: {exc}; using the frame graph",
+                name = "VI" if kind == "vi" else "Mamba"
+                warnings.warn(f"Could not load native {name} frame for {onnx_path.name}: {exc}; using the frame graph",
                               RuntimeWarning, stacklevel=2)
-    native_vi_frame = session is not None
     if session is None and threads is None:
         session = ort.InferenceSession(primary, providers=providers)
     elif session is None:
@@ -111,5 +118,5 @@ def create_session(onnx_path, manifest, providers, *, native_ssm="auto",
     block = FrameBlockSession(block_spec, session, intra_op_num_threads) if block_spec else None
     return SessionSelection(
         session, onnx_path, native_fallback_reason=reason, frame_block=block,
-        native_vi_frame_enabled=native_vi_frame, vi_pcm_model=pcm_model,
+        native_frame=native_frame, pcm_model=pcm_model,
     )

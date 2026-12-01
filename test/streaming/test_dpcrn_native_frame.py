@@ -5,15 +5,21 @@ import pytest
 import soundfile as sf
 
 from puresound.inference import ModelZoo, load_model
-from puresound.streaming.native.build import build_vi_frame_library
-from puresound.streaming.native.vi import vi_frame_available
+from puresound.streaming.native.build import build_frame_library
+from puresound.streaming.native.dpcrn_frame import frame_available
 
 
 @pytest.fixture(scope="module")
 def native_library(tmp_path_factory):
-    if not vi_frame_available():
-        pytest.skip("native VI frame requires Apple Silicon and macOS 14 or later")
-    return build_vi_frame_library(tmp_path_factory.mktemp("vi-frame") / "libvi.dylib")
+    if not frame_available():
+        pytest.skip("native DPCRN frame requires Apple Silicon and macOS 14 or later")
+    return build_frame_library(tmp_path_factory.mktemp("dpcrn-frame") / "libdpcrn.dylib")
+
+
+@pytest.fixture(autouse=True)
+def isolate_library_selection(monkeypatch):
+    for key in ("PURESOUND_DPCRN_FRAME_LIBRARY", "PURESOUND_VI_FRAME_LIBRARY", "PURESOUND_ORT_SSM_LIBRARY"):
+        monkeypatch.delenv(key, raising=False)
 
 
 def stream_hops(stream, samples):
@@ -106,3 +112,46 @@ def test_invalid_vi_library_falls_back_without_selecting_it_for_flash(native_lib
         default = load_model("voice-isolate-dpcrn-v8", provider="cpu").open_stream()
     flash = load_model("voice-isolate-dpcrn-v8", provider="cpu", variant="flash").open_stream()
     assert not default.native_vi_frame_enabled and not flash.native_vi_frame_enabled
+
+
+@pytest.mark.parametrize("version", [1, 2, 3])
+def test_mamba_frame_matches_portable_hop_schedule_waveform_and_state(native_library, monkeypatch, version):
+    model_id = f"noise-suppression-dpcrn-mamba-v{version}"
+    portable = load_model(model_id, provider="cpu").open_stream()
+    monkeypatch.setenv("PURESOUND_DPCRN_FRAME_LIBRARY", str(native_library))
+    model = load_model(model_id, provider="cpu")
+    native = model.open_stream()
+    assert native.native_mamba_frame_enabled and native.native_pcm_enabled
+    assert not native.native_vi_frame_enabled
+
+    clip = ModelZoo.default().path_for("puresound/web/static/samples/noisy-speech.wav")
+    audio, _ = sf.read(clip, dtype="float32")
+    signal = np.concatenate([audio, np.zeros(997, dtype=np.float32)])
+    expected, before = stream_hops(portable, signal)
+    actual, after = stream_hops(native, signal)
+    assert before == after and after[:5] == [0, 0, 0, 160, 160]
+    assert actual.size == signal.size + native.dry_delay and native.dry_delay == 480
+    assert native.frame_block_hops == 0 and native.native_pcm_enabled
+    np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=2e-5)
+    for name, state in portable.state.items():
+        np.testing.assert_allclose(native.state[name], state, atol=8e-4, rtol=6e-4, err_msg=name)
+    native.reset()
+    assert native.native_pcm_enabled
+
+
+def test_mamba_pcm_transfers_state_on_large_chunk(native_library, monkeypatch):
+    model_id = "noise-suppression-dpcrn-mamba-v3"
+    portable = load_model(model_id, provider="cpu").open_stream()
+    monkeypatch.setenv("PURESOUND_DPCRN_FRAME_LIBRARY", str(native_library))
+    model = load_model(model_id, provider="cpu")
+    native = model.open_stream()
+    assert native.native_pcm_enabled
+    assert not model.open_stream({"pcs": True}).native_pcm_enabled
+    assert not load_model(model_id, provider="cpu", variant="flash").open_stream().native_mamba_frame_enabled
+    rng = np.random.default_rng(19)
+    for size in (160, 160, 160, 159, 160, 160, 6987, 11):
+        packet = rng.normal(0, 0.1, size).astype(np.float32)
+        np.testing.assert_allclose(native.process_samples(packet), portable.process_samples(packet),
+                                   atol=2e-6, rtol=2e-5)
+    assert not native.native_pcm_enabled and native.frame_block_hops > 0
+    np.testing.assert_allclose(native.flush(), portable.flush(), atol=2e-6, rtol=2e-5)
