@@ -197,6 +197,7 @@
       "frame_sha256": "eabdca9fa7b0cc66c839d41e2fe07e409c9c09ad476e4dd0681a7bc63f04bfab",
       "hops": 16,
       "intra_op_num_threads": 4
-    }
+    },
+    "mamba_frame_sha256": "eabdca9fa7b0cc66c839d41e2fe07e409c9c09ad476e4dd0681a7bc63f04bfab"
   }
 }

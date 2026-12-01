@@ -295,6 +295,7 @@ class VoiceIsolationRuntime:
             "execution_graph": stream.execution_path.name,
             "native_ssm": bool(stream.native_ssm_enabled),
             "native_vi_frame": stream.native_vi_frame_enabled,
+            "native_mamba_frame": stream.native_mamba_frame_enabled,
             "intra_op_threads": int(stream.session.get_session_options().intra_op_num_threads),
             "sample_rate": sample_rate,
             "input_samples": int(samples.size),

@@ -45,15 +45,15 @@ def build_library(output: str | Path, compiler: str | None = None) -> Path:
     return output
 
 
-def build_vi_frame_library(output: str | Path, compiler: str | None = None) -> Path:
-    """Build the optional single-hop VI kernel with the system Accelerate library."""
-    from .vi import vi_frame_available
+def build_frame_library(output: str | Path, compiler: str | None = None) -> Path:
+    """Build the single-hop DPCRN frame kernels with system Accelerate."""
+    from .dpcrn_frame import frame_available
 
-    if not vi_frame_available():
-        raise RuntimeError("the native VI frame build requires Apple Silicon and macOS 14 or later")
+    if not frame_available():
+        raise RuntimeError("the native DPCRN frame build requires Apple Silicon and macOS 14 or later")
     output = Path(output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    source = Path(__file__).with_name("vi_frame.cc")
+    source = Path(__file__).with_name("dpcrn_frame.cc")
     cxx = shlex.split(compiler or os.environ.get("CXX", "clang++"))
     with tempfile.TemporaryDirectory(prefix="puresound-vi-", dir=output.parent) as temp:
         staged = Path(temp) / output.name
@@ -66,14 +66,18 @@ def build_vi_frame_library(output: str | Path, compiler: str | None = None) -> P
     return output
 
 
+build_vi_frame_library = build_frame_library
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--compiler", default=None,
                         help="defaults to CXX, else clang++ on macOS and g++ on Linux")
-    parser.add_argument("--vi-frame", action="store_true", help="build the Apple Silicon VI single-hop library")
+    parser.add_argument("--dpcrn-frame", "--vi-frame", action="store_true",
+                        help="build the Apple Silicon DPCRN single-hop library for VI and NS")
     args = parser.parse_args()
-    build = build_vi_frame_library if args.vi_frame else build_library
+    build = build_frame_library if args.dpcrn_frame else build_library
     print(build(args.output, args.compiler))
 
 

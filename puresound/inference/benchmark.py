@@ -153,6 +153,7 @@ def run_benchmark(
             "execution_graph": metadata.get("execution_graph"),
             "native_ssm": metadata.get("native_ssm"),
             "native_vi_frame": metadata.get("native_vi_frame"),
+            "native_mamba_frame": metadata.get("native_mamba_frame"),
             "intra_op_threads": metadata.get("intra_op_threads"),
             "frame_block_graph": metadata.get("frame_block_graph"),
             "frame_block_size": metadata.get("frame_block_size"),
@@ -270,7 +271,9 @@ def format_table(record: dict[str, Any]) -> str:
     """The results as an aligned text table, one row per artifact."""
     rows = [("model", "variant", "RTF", "cold start", "graph")]
     for item in record["results"]:
-        graph = "native" if item.get("native_ssm") or item.get("native_vi_frame") else "portable"
+        graph = "native" if any(item.get(key) for key in (
+            "native_ssm", "native_vi_frame", "native_mamba_frame",
+        )) else "portable"
         if item.get("frame_block_hops"):
             graph = "frame + block"
         rows.append((item["model_id"], item["variant"], f"{item['rtf']:.4f}",

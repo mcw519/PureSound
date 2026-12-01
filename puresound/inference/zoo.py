@@ -307,9 +307,10 @@ class ModelZoo:
                                         f"match sidecar {sidecar_dry}"
                                     )
                             optimization = manifest.get("cpu_optimization") or {}
-                            vi_digest = optimization.get("vi_frame_sha256")
-                            if vi_digest is not None and verify_hash and _sha256(onnx_path) != vi_digest:
-                                errors.append(f"{prefix}: native VI frame graph SHA256 mismatch")
+                            for kind in ("vi", "mamba"):
+                                frame_digest = optimization.get(f"{kind}_frame_sha256")
+                                if frame_digest is not None and verify_hash and _sha256(onnx_path) != frame_digest:
+                                    errors.append(f"{prefix}: native {kind} frame graph SHA256 mismatch")
                             if "frame_block" in optimization:
                                 from .frame_block import FrameBlockSpec
 
