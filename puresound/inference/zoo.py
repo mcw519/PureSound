@@ -270,6 +270,7 @@ class ModelZoo:
                             f"{prefix}: SHA256 mismatch (catalog {artifact.sha256}, file {digest})"
                         )
                 manifest: dict[str, Any] | None = None
+                block_spec = None
                 if artifact.manifest:
                     manifest_path = self.path_for(artifact.manifest)
                     if not manifest_path.is_file():
@@ -306,6 +307,24 @@ class ModelZoo:
                                         f"match sidecar {sidecar_dry}"
                                     )
                             optimization = manifest.get("cpu_optimization") or {}
+                            vi_digest = optimization.get("vi_frame_sha256")
+                            if vi_digest is not None and verify_hash and _sha256(onnx_path) != vi_digest:
+                                errors.append(f"{prefix}: native VI frame graph SHA256 mismatch")
+                            if "frame_block" in optimization:
+                                from .frame_block import FrameBlockSpec
+
+                                try:
+                                    block_spec = FrameBlockSpec.from_manifest(onnx_path, manifest)
+                                    if block_spec is None:
+                                        raise ValueError("frame block record must be an object")
+                                    if not block_spec.path.is_file():
+                                        errors.append(f"{prefix}: frame block not found: {block_spec.path}")
+                                    elif verify_hash and _sha256(block_spec.path) != block_spec.sha256:
+                                        errors.append(f"{prefix}: frame block SHA256 mismatch")
+                                    if verify_hash and _sha256(onnx_path) != block_spec.frame_sha256:
+                                        errors.append(f"{prefix}: frame block primary graph SHA256 mismatch")
+                                except (ValueError, TypeError) as exc:
+                                    errors.append(f"{prefix}: {exc}")
                             companion = optimization.get("native_graph")
                             if companion:
                                 if not isinstance(companion, str) or Path(companion).name != companion:
@@ -338,6 +357,16 @@ class ModelZoo:
                     session = onnxruntime.InferenceSession(
                         str(onnx_path), providers=["CPUExecutionProvider"]
                     )
+                    if block_spec is not None and block_spec.path.is_file():
+                        try:
+                            options = onnxruntime.SessionOptions()
+                            options.intra_op_num_threads = 1
+                            block = onnxruntime.InferenceSession(
+                                str(block_spec.path), options, providers=["CPUExecutionProvider"]
+                            )
+                            block_spec.validate_ports(session, block)
+                        except Exception as exc:
+                            errors.append(f"{prefix}: frame block graph validation failed: {exc}")
                     session_inputs = list(session.get_inputs())
                     session_outputs = list(session.get_outputs())
                     actual_inputs = [item.name for item in session_inputs]

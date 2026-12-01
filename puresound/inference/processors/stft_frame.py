@@ -207,7 +207,9 @@ class VoiceIsolationRuntime:
         concurrent sessions on one runtime never read each other's buffers.
         """
 
-        return self._make_stream(parameters)
+        stream = self._make_stream(parameters)
+        stream.enable_realtime_pcm()
+        return stream
 
     def infer(
         self,
@@ -240,9 +242,9 @@ class VoiceIsolationRuntime:
         report_progress(progress_callback, 0.02, "loading_model")
         setup_started = time.perf_counter()
         stream = self._build_stream(plan)
-        # The clock starts after the stream exists: the first call on a runtime
-        # also creates the ORT session, and counting that would inflate the
-        # first request's RTF relative to every later one.
+        stream.prepare_frame_block(samples.size)
+        # Keep first-use session setup out of RTF, including the block session
+        # when this request has enough input to use it.
         started = time.perf_counter()
         setup_seconds = started - setup_started
         # The output is the input plus the graph's look-ahead, one hop per frame.
@@ -261,14 +263,15 @@ class VoiceIsolationRuntime:
             )
 
         try:
+            on_frame = frame_complete if progress_callback is not None else None
             enhanced_parts = [
                 stream.process_samples(
                     samples,
-                    frame_callback=frame_complete,
+                    frame_callback=on_frame,
                     cancel_check=cancel_check,
                 ),
                 stream.flush(
-                    frame_callback=frame_complete,
+                    frame_callback=on_frame,
                     cancel_check=cancel_check,
                 ),
             ]
@@ -291,6 +294,7 @@ class VoiceIsolationRuntime:
             # default) -- what a timing has to be read against.
             "execution_graph": stream.execution_path.name,
             "native_ssm": bool(stream.native_ssm_enabled),
+            "native_vi_frame": stream.native_vi_frame_enabled,
             "intra_op_threads": int(stream.session.get_session_options().intra_op_num_threads),
             "sample_rate": sample_rate,
             "input_samples": int(samples.size),
@@ -313,6 +317,14 @@ class VoiceIsolationRuntime:
                 stream.onset_guard.as_manifest() if stream.onset_guard is not None else None
             ),
         }
+        if stream.frame_block_hops:
+            block = stream.frame_block
+            metadata.update(
+                frame_block_graph=block.spec.path.name,
+                frame_block_size=block.spec.hops,
+                frame_block_hops=stream.frame_block_hops,
+                frame_block_intra_op_threads=block.threads,
+            )
         result = InferenceResult(
             model_id=self.model.id,
             task=self.model.task,
@@ -332,7 +344,7 @@ class VoiceIsolationRuntime:
     # buffers can never leak across concurrent sessions.
     def _ensure_stream(self, parameters: Mapping[str, Any] | None = None):
         if self._stream is None:
-            self._stream = self._make_stream(parameters)
+            self._stream = self.open_stream(parameters)
         return self._stream
 
     @property

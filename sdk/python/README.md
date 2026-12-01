@@ -77,6 +77,26 @@ Input must be 16 kHz mono; the SDK does not resample. Its output is verified
 byte-identical to the training repo's own ORT inference path
 (`puresound.streaming.StreamingDpcrnOrt`) for the DPCRN export.
 
+## CPU file and chunk acceleration
+
+Deploy the model `.onnx`, its `.json` manifest and the sibling `.block.onnx`.
+The CPU runtime automatically uses the verified block graph when a full block
+is already available after startup. Released FP32 VI models use 32 hops and
+NS Mamba models use 16 hops. Smaller chunks keep their single-hop schedule.
+Set `PURESOUND_ORT_FRAME_BLOCK=off` before creating the runtime for a per-frame
+comparison. An injected session uses the frame path. If companion verification
+or loading fails, the SDK falls back to the primary graph.
+
+```python
+runtime = PureSoundStreamingRuntime("dpcrn_mamba_v3.onnx", provider="cpu")
+output = np.concatenate([runtime.process_samples(samples), runtime.flush()])
+print(runtime.frame_block_hops)  # frames handled by the companion since reset
+```
+
+Use `samples` as mono 16 kHz float32 PCM. The standalone SDK uses standard ONNX
+operators for both paths. See the [runtime guide](../../docs/usage/streaming/dpcrn_onnx.md#frame-blocks-for-files-and-large-chunks)
+for Apple Silicon native options and model-specific measurements.
+
 ## LiveKit Agent Shape
 
 `examples/livekit_frame_processor.py` is a minimal sketch showing the adapter

@@ -42,6 +42,25 @@ await runtime.dispose();
 預設依賴由 bundler 解析；靜態 Worker 可傳入 `{backend: ort}`，參考
 `puresound/web/static/device/worker.js`。不支援的 processor 或後處理設定會明確拒絕。
 
+### 大 chunk 的 frame block
+
+部署 FP32 DPCRN 時，可將主 graph、manifest 與對應的 `.block.onnx` 一起提供。
+透過 `frameBlock` 傳入 companion 的 URL 或 `Uint8Array` 即可啟用。
+
+```ts
+const runtime = await PureSoundStreamingRuntime.create("/models/dpcrn_mamba_v3.onnx", manifest, {
+  frameBlock: "/models/dpcrn_mamba_v3.block.onnx",
+});
+const output = concat(await runtime.processSamples(samples), await runtime.flush());
+console.log(runtime.frameBlockHops);
+await runtime.dispose();
+```
+
+`samples` 使用 16 kHz、單聲道、float32 PCM。URL 資產請由 HTTPS 或 localhost 提供，讓 Web Crypto
+能驗證 graph 的 SHA256。模型啟動後，只有已有音訊足以跑完整 block 時才載入 companion。
+companion 無法載入或驗證時回到逐幀 graph。單 hop 維持逐包輸出，注入 session 時採用逐幀路徑。
+詳見 [DPCRN runtime 指南](../../docs/usage/streaming/dpcrn_onnx.zh-TW.md#檔案與大-chunk-的-frame-block)。
+
 ## 在網頁介面中：`window.PureSoundDevice`
 
 `puresound/web/static/device/device.js` 在 Worker 中執行 runtime，是網頁介面各畫面在

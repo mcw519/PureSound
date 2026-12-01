@@ -33,6 +33,50 @@ test("FFT inverse", () => {
   fft(re, im, true);
   assert.ok(re.every((v, i) => Math.abs(v - expected[i]) < 1e-10));
 });
+
+for (const stem of ["voice_isolate/pretrained_ckpt/streaming/dpcrn_v8", "noise_suppression/pretrained_ckpt/streaming/dpcrn_mamba_v3"])
+  test(`frame block matches the WASM frame graph: ${stem}`, async () => {
+    const asset = (suffix) => fs.readFileSync(new URL(`../../../egs/${stem}${suffix}`, import.meta.url));
+    const manifest = JSON.parse(asset(".json").toString().replaceAll("-Infinity", "null"));
+    const model = new Uint8Array(asset(".onnx"));
+    const ref = await PureSoundStreamingRuntime.create(model, manifest);
+    const block = await PureSoundStreamingRuntime.create(model, manifest, { frameBlock: new Uint8Array(asset(".block.onnx")) });
+    const audio = Float32Array.from({ length: 13571 }, (_, i) => Math.sin(i * 0.071) * 0.1);
+    try {
+      for (let offset = 0; offset < 1600; offset += 160) {
+        const chunk = audio.subarray(offset, offset + 160);
+        const output = await block.processSamples(chunk);
+        assert.equal(output.length, offset < 480 ? 0 : 160);
+        assert.deepEqual(output, await ref.processSamples(chunk));
+        assert.equal(block.frameBlockHops, 0);
+      }
+      const actual = concat(await block.processSamples(audio.subarray(1600)), await block.flush());
+      const expected = concat(await ref.processSamples(audio.subarray(1600)), await ref.flush());
+      assert.ok(block.frameBlockHops > 0);
+      assert.equal(actual.length, expected.length);
+      assert.ok(actual.every((v, i) => Math.abs(v - expected[i]) <= 2e-6));
+      block.reset();
+      assert.equal(block.frameBlockHops, 0);
+    } finally {
+      await block.dispose();
+      await ref.dispose();
+    }
+  });
+
+test("WASM falls back when the companion checksum differs", async () => {
+  const stem = new URL("../../../egs/voice_isolate/pretrained_ckpt/streaming/dpcrn_v8.onnx", import.meta.url);
+  const manifest = JSON.parse(fs.readFileSync(new URL("dpcrn_v8.json", stem), "utf8"));
+  const runtime = await PureSoundStreamingRuntime.create(new Uint8Array(fs.readFileSync(stem)), manifest, {
+    frameBlock: new Uint8Array([0]),
+  });
+  try {
+    assert.ok((await runtime.processSamples(new Float32Array(7000))).length > 0);
+    assert.equal(runtime.frameBlockHops, 0);
+  } finally {
+    await runtime.dispose();
+  }
+});
+
 const path =
   process.env.PURESOUND_WEB_FIXTURES ?? "/tmp/puresound-web-fixtures";
 for (const fixture of JSON.parse(

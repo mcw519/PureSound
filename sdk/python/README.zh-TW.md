@@ -74,6 +74,23 @@ python examples/enhance_wav_file.py model.onnx input.wav output.wav \
 自身的 ORT 推論路徑（`puresound.streaming.StreamingDpcrnOrt`）在 DPCRN
 匯出模型上逐位元組（byte-identical）一致。
 
+## CPU 檔案與大 chunk 加速
+
+部署時把模型 `.onnx`、manifest `.json` 和同目錄的 `.block.onnx` 一起提供。模型啟動後，CPU
+runtime 會在已有輸入足以跑整個 block 時使用通過驗證的 companion。已發布的 FP32 VI 使用
+32 hops，NS Mamba 使用 16 hops。小 chunk 維持逐 hop 輸出。
+要比較逐幀基準，在建立 runtime 前設定 `PURESOUND_ORT_FRAME_BLOCK=off`。注入 session 時走逐幀路徑，
+companion 驗證或載入失敗時也會回到逐幀 graph。
+
+```python
+runtime = PureSoundStreamingRuntime("dpcrn_mamba_v3.onnx", provider="cpu")
+output = np.concatenate([runtime.process_samples(samples), runtime.flush()])
+print(runtime.frame_block_hops)  # 最近一次 reset 後由 companion 處理的幀數
+```
+
+`samples` 使用 16 kHz、單聲道、float32 PCM。獨立 SDK 採用標準 ONNX 運算子。
+Apple Silicon 原生選項與模型實測請見[串流 runtime 指南](../../docs/usage/streaming/dpcrn_onnx.zh-TW.md#檔案與大-chunk-的-frame-block)。
+
 ## LiveKit Agent 的用法雛形
 
 `examples/livekit_frame_processor.py` 是一個最簡雛形（sketch），展示 LiveKit

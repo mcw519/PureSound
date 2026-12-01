@@ -60,6 +60,82 @@ Judge a new export on real speech (`verify --input_audio`). The default
 white-noise probe is a stress signal: its parity figure tracks how aggressively a
 version modulates its mask, not whether the streaming graph is correct.
 
+## Frame blocks for files and large chunks
+
+Ship the original `.onnx`, its JSON manifest and the sibling `.block.onnx`
+together. On the CPU, the repository runtime and Python SDK use the companion
+once the model has completed startup and the input already covers a whole block.
+VI v8, curriculum-v1 and curriculum-v2 use 32 hops. NS Mamba v1, v2 and v3 use
+16 hops. The NS graphs batch the projections and depthwise convolution and
+advance the Mamba state in time order. Both graph sizes carry the primary
+graph's state ports. The runtime verifies the graph hashes and ports and falls
+back to the frame graph if the companion is unavailable or incompatible.
+
+The first output call, analysis window and look-ahead stay the same. A stream
+that sends one 160-sample hop every 10 ms continues to run one frame at a time.
+The block path serves audio already supplied in a file or a large chunk. On the
+repository runtime, an explicitly enabled NS native SSM session takes precedence.
+`flash` variants use their own per-frame graphs.
+
+```bash
+uv run puresound infer noise-suppression-dpcrn-mamba-v3 \
+    --input audio=input.wav --provider cpu --output audio=output.wav
+```
+
+Set `PURESOUND_ORT_FRAME_BLOCK=off` before loading the Python runtime or SDK to
+compare with per-frame execution. The repository's inference metadata includes
+`frame_block_hops` when a block ran. The [Python SDK](../../../sdk/python/README.md)
+reports the count directly. The [Web SDK](../../../sdk/web/README.md) opts in by
+passing `frameBlock` with the companion URL or bytes.
+
+For compatible custom checkpoints, add `--optimization portable --frame-block-hops 16`
+to `egs/voice_isolate/scripts/streaming_onnx.py export`. Use `32` to match the
+released VI companions. The exporter compares spectra, recurrent state and
+cached tensors against the frame graph before publishing the companion. This
+option requires a fixed-batch FP32 graph with look-ahead and no auxiliary or
+deep-filter outputs.
+
+### Apple M4 measurements
+
+These warmed file measurements include waveform processing and flush. The
+frame graph used one ORT thread and the block graph up to four. VI used 18 s
+and five timed runs. NS used 20 s and four timed runs, alternating backend order.
+
+| FP32 model | Frames per block | Median speedup vs frame graph |
+|---|---:|---:|
+| VI v8 | 32 | 2.32× |
+| VI curriculum-v1 | 32 | 2.42× |
+| VI curriculum-v2 | 32 | 2.42× |
+| NS Mamba v1 | 16 | 2.03× |
+| NS Mamba v2 | 16 | 2.10× |
+| NS Mamba v3 | 16 | 1.83× |
+
+The optional Apple Silicon VI kernel serves live single-hop inference in the
+repository runtime. Build it with the following commands and run a CPU stream
+through `load_model(..., provider="cpu").open_stream()`.
+
+```bash
+uv run python -m puresound.streaming.native.build --vi-frame --output build/libpuresound_vi.dylib
+export PURESOUND_VI_FRAME_LIBRARY="$PWD/build/libpuresound_vi.dylib"
+uv run python model_zoo/benchmark_vi_realtime.py --library build/libpuresound_vi.dylib \
+    --model voice-isolate-dpcrn-curriculum-v2 --repeats 3 --seconds 12
+```
+
+Curriculum-v2 can also run the STFT, model and overlap-add in one native call
+with chunks of up to 160 samples. Requests that use PCS or onset guard and
+requests with larger chunks use the spectral path. The Python and Web SDKs use
+standard ONNX for single-hop inference.
+
+At a 10 ms cadence, the selected curriculum-v2 pipeline measured 1.67–1.80×
+median speedup versus portable ONNX across two Apple M4 campaigns. Compared with
+its previous native PCM version, calls over 10 ms decreased from 5 to 3 across
+5,920 measured hops per path. P99 moved from 3.01/3.15 ms to 3.06/3.21 ms.
+The later FP32 in-place recurrent GEMV trial stayed within waveform tolerance,
+with maximum absolute difference `1.19e-7` against the selected runtime. Across
+9,840 measured hops per path, calls over 10 ms went from 5 to 6 and scheduled
+deadline misses from 17 to 23. The shipped recurrent GEMV remains the selected
+runtime's implementation.
+
 ## CPU optimization for DPCRN and DPCRN-Mamba
 
 `export --optimization portable` fixes batch size to one and keeps the recurrent
