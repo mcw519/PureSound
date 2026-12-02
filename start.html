@@ -193,9 +193,9 @@ standalone Python runtime.</p>
 recipe、評測閘門、串流 ONNX 匯出，以及可從指令列、本機 Web UI 或小型獨立 Python
 runtime 執行的 model zoo。</p>
 </div></div></div>
-<div class="page-actions"><a class="button button-secondary button-small" href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/README.md"><span data-i18n="Source on GitHub">Source on GitHub</span></a></div>
+<div class="page-actions"><a class="button button-secondary button-small" href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/README.md"><span data-i18n="Source on GitHub">Source on GitHub</span></a></div>
 </header>
-<div class="doc"><nav class="toc" aria-label="Contents"><span class="caps"><span data-i18n="Contents">Contents</span></span><div class="lang-en" lang="en"><ul><li class="toc-2"><a href="#install">Install</a></li><li class="toc-2"><a href="#quick-start">Quick start</a></li><li class="toc-2"><a href="#train-a-model">Train a model</a></li><li class="toc-2"><a href="#documentation">Documentation</a></li><li class="toc-2"><a href="#development">Development</a></li><li class="toc-2"><a href="#license">License</a></li></ul></div><div class="lang-zh" lang="zh-TW"><ul><li class="toc-2"><a href="#zh-安裝">安裝</a></li><li class="toc-2"><a href="#zh-快速開始">快速開始</a></li><li class="toc-2"><a href="#zh-訓練模型">訓練模型</a></li><li class="toc-2"><a href="#zh-文件">文件</a></li><li class="toc-2"><a href="#zh-開發">開發</a></li><li class="toc-2"><a href="#zh-授權">授權</a></li></ul></div></nav><article class="prose"><div class="lang-en" lang="en"><h2 id="install">Install</h2>
+<div class="doc"><nav class="toc" aria-label="Contents"><span class="caps"><span data-i18n="Contents">Contents</span></span><div class="lang-en" lang="en"><ul><li class="toc-2"><a href="#install">Install</a></li><li class="toc-2"><a href="#quick-start">Quick start</a></li><li class="toc-2"><a href="#apple-silicon-m-series-macs">Apple Silicon (M-series Macs)</a></li><li class="toc-2"><a href="#train-a-model">Train a model</a></li><li class="toc-2"><a href="#documentation">Documentation</a></li><li class="toc-2"><a href="#development">Development</a></li><li class="toc-2"><a href="#license">License</a></li></ul></div><div class="lang-zh" lang="zh-TW"><ul><li class="toc-2"><a href="#zh-安裝">安裝</a></li><li class="toc-2"><a href="#zh-快速開始">快速開始</a></li><li class="toc-2"><a href="#zh-apple-siliconm-系列-mac">Apple Silicon（M 系列 Mac）</a></li><li class="toc-2"><a href="#zh-訓練模型">訓練模型</a></li><li class="toc-2"><a href="#zh-文件">文件</a></li><li class="toc-2"><a href="#zh-開發">開發</a></li><li class="toc-2"><a href="#zh-授權">授權</a></li></ul></div></nav><article class="prose"><div class="lang-en" lang="en"><h2 id="install">Install</h2>
 <p>Python 3.12 or newer; <a href="https://docs.astral.sh/uv/">uv</a> is the recommended setup.
 Choose one ONNX Runtime backend:</p>
 <pre><code class="language-bash">git clone https://github.com/mcw519/PureSound.git
@@ -236,8 +236,71 @@ model's default and <code>flash</code> artifacts (compare them in the <code>stre
 </code></pre>
 <p>It has no authentication; do not expose it to an untrusted network.</p>
 <p>To embed a released model in another project without installing PureSound, use
-the standalone runtime in <a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/sdk/python/README.md"><code>sdk/python</code></a>: it needs only
+the standalone runtime in <a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/sdk/python/README.md"><code>sdk/python</code></a>: it needs only
 NumPy, ONNX Runtime, the ONNX file and its JSON manifest.</p>
+<h2 id="apple-silicon-m-series-macs">Apple Silicon (M-series Macs)</h2>
+<p>PureSound runs on M1–M4 Macs as arm64 code, without Rosetta. The <code>cpu</code> extra
+installs the arm64 ONNX Runtime, which also includes CoreML:</p>
+<pre><code class="language-bash">uv sync --locked --group dev --extra cpu
+uv run puresound providers   # lists CoreMLExecutionProvider and CPUExecutionProvider
+</code></pre>
+<p>With <code>--provider auto</code>, each model gets the faster backend. The streaming models
+(voice isolation, noise suppression) run on the CPU, because CoreML's per-call
+overhead outweighs a 10 ms frame: on an M4 every DPCRN ran 1.7–4.7× slower
+under CoreML. Speaker verification runs on CoreML. Ask for one explicitly with
+<code>--provider cpu</code> or <code>--provider coreml</code> (<code>mps</code> is an alias for CoreML).</p>
+<p><strong>What &quot;native engine&quot; means.</strong> By default every model runs through ONNX
+Runtime. ONNX Runtime is a general-purpose engine that reads a model's <code>.onnx</code>
+file and runs it on any platform. That generality costs time on every call,
+and a live stream makes a call every 10 ms. The native engine is an optional
+alternative for Apple Silicon: a small C++ library that you compile on your own
+Mac. It does the same computation for each hop (the 10 ms of audio a stream
+advances per call) with kernels written for these models and Apple's Accelerate
+framework.</p>
+<ul>
+<li><strong>No separate model:</strong> it reads the weights from the same <code>.onnx</code> file and
+checks the file's hash.</li>
+<li><strong>Same output:</strong> its waveform matches ONNX Runtime within the parity
+tolerance. On an M4 the largest difference was 3×10⁻⁷.</li>
+<li><strong>Faster:</strong> on an M4 it handled a hop 1.8–3.5× faster than ONNX Runtime.</li>
+<li><strong>Optional:</strong> without it, everything below still runs on the portable ONNX
+graph.</li>
+</ul>
+<p>It needs macOS 14 or newer and the Xcode command line tools
+(<code>xcode-select --install</code>). Build it once, then point PureSound at it:</p>
+<pre><code class="language-bash">uv run python -m puresound.streaming.native.build --dpcrn-frame \
+  --output build/libpuresound_dpcrn.dylib
+export PURESOUND_DPCRN_FRAME_LIBRARY=&quot;$PWD/build/libpuresound_dpcrn.dylib&quot;
+</code></pre>
+<p>It covers the default (float) variants of the released voice-isolation models
+and of noise suppression v1–v3; <code>flash</code> (int8) artifacts always use ONNX
+Runtime. Feed a stream one hop at a time:</p>
+<pre><code class="language-python">import numpy as np
+import soundfile as sf
+from puresound.inference import load_model
+
+runtime = load_model(&quot;voice-isolate-dpcrn-curriculum-v1&quot;, provider=&quot;cpu&quot;)
+stream = runtime.open_stream()
+audio, rate = sf.read(&quot;input.wav&quot;, dtype=&quot;float32&quot;)
+hop = runtime.hop_length  # 160 samples = 10 ms at 16 kHz
+chunks = [stream.process_samples(audio[i:i + hop]) for i in range(0, len(audio), hop)]
+chunks.append(stream.flush())
+sf.write(&quot;output.wav&quot;, np.concatenate(chunks), rate)
+print(&quot;native engine:&quot;, stream.native_vi_frame_enabled or stream.native_mamba_frame_enabled)
+</code></pre>
+<p>Without the variable, or on a Mac it cannot load on, the same code runs the
+portable ONNX graph. <code>puresound infer</code> on a whole file already batches frames,
+so it gains little from the native engine.</p>
+<p>The native engine splits each hop over two cores. Whether the <code>flash</code> (int8)
+variant pays off depends on the chip. On an M4, ONNX Runtime runs float matrix
+products on its matrix unit (SME), so flash is no faster than the default
+variant; on GitHub's M1 runners it has measured faster. Measure on your own Mac
+and compare the <code>stream</code> rows:</p>
+<pre><code class="language-bash">uv run puresound models benchmark --mode stream \
+  --native-frame-library build/libpuresound_dpcrn.dylib
+</code></pre>
+<p>The <a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/usage/streaming/dpcrn_onnx.md#apple-silicon-single-hop-dpcrn">DPCRN streaming notes</a>
+have the measurements and the fused NS path.</p>
 <h2 id="train-a-model">Train a model</h2>
 <p>Each recipe under <code>egs/</code> is run from its own directory, because a recipe's data
 and output paths are relative to it. Point the metafile and folder paths in the
@@ -255,11 +318,11 @@ uv run python main.py config/train_dpcrn.yaml --training
 <tbody>
 <tr>
 <td>Noise suppression</td>
-<td><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/egs/noise_suppression/README.md">egs/noise_suppression</a></td>
+<td><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/egs/noise_suppression/README.md">egs/noise_suppression</a></td>
 </tr>
 <tr>
 <td>Voice isolation</td>
-<td><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/egs/voice_isolate/README.md">egs/voice_isolate</a></td>
+<td><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/egs/voice_isolate/README.md">egs/voice_isolate</a></td>
 </tr>
 <tr>
 <td>Speaker embedding</td>
@@ -267,25 +330,25 @@ uv run python main.py config/train_dpcrn.yaml --training
 </tr>
 <tr>
 <td>Target speaker extraction (frozen legacy)</td>
-<td><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/egs/target_speaker_extraction/README.md">egs/target_speaker_extraction</a></td>
+<td><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/egs/target_speaker_extraction/README.md">egs/target_speaker_extraction</a></td>
 </tr>
 <tr>
 <td>RIR bank generation</td>
-<td><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/egs/rir_generation/README.md">egs/rir_generation</a></td>
+<td><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/egs/rir_generation/README.md">egs/rir_generation</a></td>
 </tr>
 </tbody>
 </table></div>
 <h2 id="documentation">Documentation</h2>
-<p><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/docs/index.md">docs/index.md</a> is the entry point, in three parts:</p>
+<p><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/index.md">docs/index.md</a> is the entry point, in three parts:</p>
 <ul>
-<li><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/docs/architecture/index.md">Architecture</a> — how the packages fit together and
+<li><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/architecture/index.md">Architecture</a> — how the packages fit together and
 how data flows from corpus to deployment</li>
-<li><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/docs/index.md#algorithms">Algorithms</a> — what each model, loss, synthesis stage
+<li><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/index.md#algorithms">Algorithms</a> — what each model, loss, synthesis stage
 and metric computes</li>
-<li><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/docs/index.md#usage">Usage</a> — preparing data, training, evaluating, exporting
+<li><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/index.md#usage">Usage</a> — preparing data, training, evaluating, exporting
 and deploying</li>
 </ul>
-<p>Where a new file belongs: <a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/docs/repository_layout.md">docs/repository_layout.md</a>.</p>
+<p>Where a new file belongs: <a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/repository_layout.md">docs/repository_layout.md</a>.</p>
 <h2 id="development">Development</h2>
 <pre><code class="language-bash">uv run python test/run_repo_checks.py --suite standard   # everyday
 uv run python test/run_repo_checks.py                    # full suite, before a release
@@ -300,10 +363,10 @@ test/        tests and public fixtures
 </code></pre>
 <h2 id="license">License</h2>
 <p>Original PureSound code, SDKs, configuration files, documentation, and models
-trained by Milo Wu or PureSound contributors are licensed under <a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/LICENSE">Apache-2.0</a>,
+trained by Milo Wu or PureSound contributors are licensed under <a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/LICENSE">Apache-2.0</a>,
 including the model zoo's checkpoints and ONNX exports. Others may use, modify,
 use commercially, and redistribute these models under the license's terms.
-See <a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/NOTICE">NOTICE</a> for the scope and exclusions. Third-party material, including
+See <a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/NOTICE">NOTICE</a> for the scope and exclusions. Third-party material, including
 third-party models, retains its own license. Datasets and audio recordings are
 excluded unless explicitly licensed otherwise; check their individual license and
 provenance information before reuse.</p>
@@ -347,8 +410,60 @@ uv run puresound infer speaker-verification-ps-spk-v1-1 \
 </code></pre>
 <p>它沒有驗證機制，請勿開放到不可信任的網路。</p>
 <p>若要在其他專案中嵌入已發布模型而不安裝 PureSound，請用
-<a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/sdk/python/README.zh-TW.md"><code>sdk/python</code></a> 的獨立 runtime：只需要 NumPy、ONNX
+<a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/sdk/python/README.zh-TW.md"><code>sdk/python</code></a> 的獨立 runtime：只需要 NumPy、ONNX
 Runtime、ONNX 檔與它的 JSON manifest。</p>
+<h2 id="zh-apple-siliconm-系列-mac">Apple Silicon（M 系列 Mac）</h2>
+<p>PureSound 可以直接在 M1–M4 的 Mac 上執行。<code>cpu</code> extra 會安裝 arm64 版的 ONNX Runtime，
+裡面已經包含 CoreML：</p>
+<pre><code class="language-bash">uv sync --locked --group dev --extra cpu
+uv run puresound providers   # 會列出 CoreMLExecutionProvider 與 CPUExecutionProvider
+</code></pre>
+<p>用 <code>--provider auto</code> 時，每個模型會自動選比較快的後端。串流模型（人聲分離、雜訊抑制）
+跑在 CPU 上，因為 CoreML 每次呼叫的開銷比 10 ms 一幀的計算還大：在 M4 上每個 DPCRN
+用 CoreML 都慢了 1.7–4.7 倍。語者驗證則跑在 CoreML 上。要指定後端時可以用
+<code>--provider cpu</code> 或 <code>--provider coreml</code>（<code>mps</code> 是 CoreML 的別名）。</p>
+<p><strong>什麼是 native 引擎。</strong> 預設情況下，每個模型都透過 ONNX Runtime 執行。ONNX Runtime 是
+通用的推論引擎，讀進模型的 <code>.onnx</code> 檔後可以在任何平台上執行。但通用也代表每次呼叫都有額外
+開銷，而即時串流每 10 ms 就要呼叫一次。native 引擎是 Apple Silicon 專用的選用替代方案：
+一個在你自己的 Mac 上編譯的小型 C++ 程式庫，用替這些模型手寫的運算核心和 Apple 的 Accelerate
+框架，完成每個 hop（串流每次呼叫往前推進的 10 ms 音訊）的同一套計算。</p>
+<ul>
+<li><strong>不用另外下載模型</strong>：它直接從同一個 <code>.onnx</code> 檔讀權重，並檢查檔案的雜湊值。</li>
+<li><strong>結果一樣</strong>：輸出波形跟 ONNX Runtime 的差距在一致性檢查的容許範圍內；在 M4 上量到的最大差距是 3×10⁻⁷。</li>
+<li><strong>比較快</strong>：在 M4 上處理一個 hop 比 ONNX Runtime 快 1.8–3.5 倍。</li>
+<li><strong>可以不用</strong>：不裝它，下面的範例照樣會用一般的 ONNX 圖執行。</li>
+</ul>
+<p>它需要 macOS 14 以上，以及 Xcode 命令列工具（<code>xcode-select --install</code>）。編譯一次後，
+用環境變數告訴 PureSound：</p>
+<pre><code class="language-bash">uv run python -m puresound.streaming.native.build --dpcrn-frame \
+  --output build/libpuresound_dpcrn.dylib
+export PURESOUND_DPCRN_FRAME_LIBRARY=&quot;$PWD/build/libpuresound_dpcrn.dylib&quot;
+</code></pre>
+<p>它支援已發布的人聲分離模型與雜訊抑制 v1–v3 的預設（浮點）版本；<code>flash</code>（int8）版本一律
+使用 ONNX Runtime。串流時每次送一個 hop：</p>
+<pre><code class="language-python">import numpy as np
+import soundfile as sf
+from puresound.inference import load_model
+
+runtime = load_model(&quot;voice-isolate-dpcrn-curriculum-v1&quot;, provider=&quot;cpu&quot;)
+stream = runtime.open_stream()
+audio, rate = sf.read(&quot;input.wav&quot;, dtype=&quot;float32&quot;)
+hop = runtime.hop_length  # 160 個取樣點 = 16 kHz 下的 10 ms
+chunks = [stream.process_samples(audio[i:i + hop]) for i in range(0, len(audio), hop)]
+chunks.append(stream.flush())
+sf.write(&quot;output.wav&quot;, np.concatenate(chunks), rate)
+print(&quot;native engine:&quot;, stream.native_vi_frame_enabled or stream.native_mamba_frame_enabled)
+</code></pre>
+<p>沒有設環境變數，或這台 Mac 載入不了引擎時，同一段程式會改跑一般的 ONNX 圖。
+<code>puresound infer</code> 處理整個檔案時本來就會把多幀合併計算，用 native 引擎幫助不大。</p>
+<p>native 引擎會把每個 hop 拆給兩顆核心同時算。<code>flash</code>（int8）版本划不划算要看晶片：
+M4 上 ONNX Runtime 會把浮點矩陣運算交給矩陣運算單元（SME），所以 flash 不會比預設版快；
+在 GitHub 的 M1 機器上，flash 則量到比較快。請在自己的 Mac 上量，並比較 <code>stream</code> 那幾列：</p>
+<pre><code class="language-bash">uv run puresound models benchmark --mode stream \
+  --native-frame-library build/libpuresound_dpcrn.dylib
+</code></pre>
+<p>量測數據與 NS 的整合路徑見
+<a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/usage/streaming/dpcrn_onnx.zh-TW.md#apple-silicon-%E5%8E%9F%E7%94%9F-dpcrn-%E5%96%AE-hop">DPCRN 串流說明</a>。</p>
 <h2 id="zh-訓練模型">訓練模型</h2>
 <p><code>egs/</code> 下的每個 recipe 都要在自己的目錄裡執行，因為 recipe 裡的資料與輸出路徑
 是相對於該目錄。請先把 recipe 裡的 metafile 與資料夾路徑指向你的資料。</p>
@@ -365,11 +480,11 @@ uv run python main.py config/train_dpcrn.yaml --training
 <tbody>
 <tr>
 <td>降噪</td>
-<td><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/egs/noise_suppression/README.zh-TW.md">egs/noise_suppression</a></td>
+<td><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/egs/noise_suppression/README.zh-TW.md">egs/noise_suppression</a></td>
 </tr>
 <tr>
 <td>人聲分離</td>
-<td><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/egs/voice_isolate/README.zh-TW.md">egs/voice_isolate</a></td>
+<td><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/egs/voice_isolate/README.zh-TW.md">egs/voice_isolate</a></td>
 </tr>
 <tr>
 <td>語者 embedding</td>
@@ -377,23 +492,23 @@ uv run python main.py config/train_dpcrn.yaml --training
 </tr>
 <tr>
 <td>目標語者萃取（凍結的 legacy）</td>
-<td><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/egs/target_speaker_extraction/README.zh-TW.md">egs/target_speaker_extraction</a></td>
+<td><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/egs/target_speaker_extraction/README.zh-TW.md">egs/target_speaker_extraction</a></td>
 </tr>
 <tr>
 <td>RIR bank 生成</td>
-<td><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/egs/rir_generation/README.zh-TW.md">egs/rir_generation</a></td>
+<td><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/egs/rir_generation/README.zh-TW.md">egs/rir_generation</a></td>
 </tr>
 </tbody>
 </table></div>
 <h2 id="zh-文件">文件</h2>
-<p>入口是 <a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/docs/index.zh-TW.md">docs/index.zh-TW.md</a>，分成三部分：</p>
+<p>入口是 <a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/index.zh-TW.md">docs/index.zh-TW.md</a>，分成三部分：</p>
 <ul>
-<li><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/docs/architecture/index.zh-TW.md">架構</a>——各 package 如何組合，以及資料如何從
+<li><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/architecture/index.zh-TW.md">架構</a>——各 package 如何組合，以及資料如何從
 語料流到部署</li>
-<li><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/docs/index.zh-TW.md#%E6%BC%94%E7%AE%97%E6%B3%95">演算法</a>——每個模型、loss、合成階段與指標計算什麼</li>
-<li><a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/docs/index.zh-TW.md#%E4%BD%BF%E7%94%A8%E6%96%B9%E5%BC%8F">使用方式</a>——準備資料、訓練、評測、匯出與部署</li>
+<li><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/index.zh-TW.md#%E6%BC%94%E7%AE%97%E6%B3%95">演算法</a>——每個模型、loss、合成階段與指標計算什麼</li>
+<li><a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/index.zh-TW.md#%E4%BD%BF%E7%94%A8%E6%96%B9%E5%BC%8F">使用方式</a>——準備資料、訓練、評測、匯出與部署</li>
 </ul>
-<p>新檔案該放哪：<a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/docs/repository_layout.zh-TW.md">docs/repository_layout.zh-TW.md</a>。</p>
+<p>新檔案該放哪：<a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/docs/repository_layout.zh-TW.md">docs/repository_layout.zh-TW.md</a>。</p>
 <h2 id="zh-開發">開發</h2>
 <pre><code class="language-bash">uv run python test/run_repo_checks.py --suite standard   # 日常檢查
 uv run python test/run_repo_checks.py                    # 完整測試，release 前執行
@@ -408,13 +523,13 @@ test/        測試與公開 test fixtures
 </code></pre>
 <h2 id="zh-授權">授權</h2>
 <p>PureSound 自有程式碼、SDK、設定檔、文件，以及 Milo Wu 或 PureSound 貢獻者自行
-訓練的模型均採用 <a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/LICENSE">Apache-2.0</a>，包含 model zoo 發布的 checkpoint 與
+訓練的模型均採用 <a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/LICENSE">Apache-2.0</a>，包含 model zoo 發布的 checkpoint 與
 ONNX 匯出。其他人可以依授權條款使用、修改、商用與再散佈這些模型。
-適用範圍與排除項目請見 <a href="https://github.com/mcw519/PureSound/blob/199c4c3e90fe1c9efea95c95cf8129f0118443bc/NOTICE">NOTICE</a>。第三方內容（包含第三方模型）保留
+適用範圍與排除項目請見 <a href="https://github.com/mcw519/PureSound/blob/91a258a585574ad75973d1ed99ad355ee2537b03/NOTICE">NOTICE</a>。第三方內容（包含第三方模型）保留
 各自的授權。資料集與音訊錄音除非另有明確授權，均不包含在此次 Apache-2.0
 授權中；使用前請查閱各項目的授權與來源資訊。</p>
 </div></article></div>
-<footer class="site-footer"><span data-i18n="Built from">Built from</span> <a href="https://github.com/mcw519/PureSound/tree/199c4c3e90fe1c9efea95c95cf8129f0118443bc"><code>199c4c3e90fe</code></a> · Apache-2.0</footer>
+<footer class="site-footer"><span data-i18n="Built from">Built from</span> <a href="https://github.com/mcw519/PureSound/tree/91a258a585574ad75973d1ed99ad355ee2537b03"><code>91a258a58557</code></a> · Apache-2.0</footer>
 </main>
 <script>
 (() => {
