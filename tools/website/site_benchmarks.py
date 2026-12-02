@@ -58,11 +58,13 @@ INTRO = ("Real-time factor of every streaming model in the zoo, measured on GitH
          "how a live session runs: one 10 ms hop per call. Whole clip hands the file over at once, so "
          "float models can batch hops into one graph call. Native rows use an optional compiled engine. Shared runners move these numbers by tens of "
          "percent, so read the trend, not a single point.")
-CLIP_NOTE = ("Whole clip, one thread: a float model's multi-frame companion batches hops, and that alone "
-             "makes default faster. Flash (int8) has no companion and runs frame by frame, so it trails "
-             "here; compare the weights themselves under Frame by frame. The reference rows are what "
+CLIP_NOTE = ("Whole clip, one thread: a float model's multi-frame companion batches hops, so default "
+             "gains here and flash (int8), which has no companion and runs frame by frame, does not; "
+             "compare the weights themselves under Frame by frame. The reference rows are what "
              "infer() gives an application, with the companion on its own threads (up to 4); they are "
              "not charted. Hover a run to see whether it predates the one-thread rule.")
+NATIVE_FRAME_NOTE = ("Native frame runs the two halves of each hop's recurrent layers on two workers, so its "
+                     "CPU time (hover a value) exceeds its RTF: it is not one thread.")
 LEGACY_NOTE = ("Recorded before whole clips were held to one thread: a multi-frame companion, "
                "where the model had one, ran on up to 4.")
 
@@ -73,11 +75,13 @@ ZH_TW = {
            "所有數字都是單執行緒，版本和平台之間才比得了。「整句推論」一次交出整段音檔，浮點模型可以把多幀合併成一次計算。"
            "native 列使用選用的編譯版引擎。"
            "共用機器的數字會浮動數十個百分點，請看趨勢，不要只看單一點。",
-    CLIP_NOTE: "整句推論、單執行緒：浮點模型的多幀合併圖會把多幀一起算，光這點就讓 default 比較快。"
-               "flash（int8）沒有多幀合併圖、逐幀處理，所以在這裡落後；要比較權重本身請看「逐幀串流」。"
+    CLIP_NOTE: "整句推論、單執行緒：浮點模型的多幀合併圖會把多幀一起算，所以 default 在這裡會變快；"
+               "flash（int8）沒有多幀合併圖、仍然逐幀處理，不會變快。要比較權重本身請看「逐幀串流」。"
                "「參考」列是應用程式呼叫 infer() 實際得到的速度，多幀合併圖用它自己的執行緒數（最多 4 個），不畫進圖表。"
                "把游標移到某次量測上，可以看它是不是在改成單執行緒以前量的。",
     LEGACY_NOTE: "這次量測在整句推論改成單執行緒以前：模型若有多幀合併圖，最多用了 4 個執行緒。",
+    NATIVE_FRAME_NOTE: "native frame 會把每個 hop 的遞迴層拆成兩半、交給兩個 worker 同時算，"
+                       "所以它的 CPU 時間（游標移到數值上可看）會高於 RTF，不是單執行緒。",
     "reference": "參考", "up to": "最多", "threads": "執行緒",
     "Platforms": "平台", "Variants": "版本", "Engines": "引擎", "Mode": "推論方式",
     "Frame by frame": "逐幀串流", "Whole clip": "整句推論",
@@ -238,11 +242,12 @@ def _legacy(run: dict) -> bool:
 
 
 def _parallel_item(run: dict | None, model: str, variant: str, platform: str, engine: str) -> dict | None:
+    """The whole-clip reference row: the companion on its own threads."""
     if run is None:
         return None
     return next((item for item in run["platforms"].get(platform, {}).get("results", [])
                  if item["model_id"] == model and item["variant"] == variant and item.get("parallel")
-                 and _engine(item) == engine), None)
+                 and _mode(item) == "clip" and _engine(item) == engine), None)
 
 
 def headline_item(run: dict | None, model: str, platform: str) -> dict | None:
@@ -398,8 +403,9 @@ def _mode_view(model: str, mode: str, runs: list[dict], platforms: list[str]) ->
         + "".join(_rtf_cell(_latest_item(latest, model, v, p, mode, e), v, p) for p in platforms) + "</tr>"
         for v, e in configs
     )
-    # What infer() gives an application: the companion on its own threads. Shown, not charted.
-    for v, e in configs:
+    # What infer() gives an application: the companion on its own threads. Shown, not charted,
+    # and only beside the whole-clip rows it belongs to.
+    for v, e in configs if mode == "clip" else ():
         items = {p: _parallel_item(latest, model, v, p, e) for p in platforms}
         threads = max((item.get("frame_block_intra_op_threads") or 0 for item in items.values() if item), default=0)
         if not threads:
@@ -713,6 +719,7 @@ def render(history: dict, links: Links) -> str:
 <div class="model-grid bench" id="grid">{cards or f'<div class="empty-state">{t("No runs yet.")}</div>'}
 <div class="empty-state" id="no-match" hidden>{t("No models match these filters.")}</div></div>
 {summary}
-<p class="footnote">{t("Measured by")} <code>puresound models benchmark</code> · <span class="swatch dash" aria-hidden="true"></span> {t("flash dashed")} · <span class="swatch dot" aria-hidden="true"></span> {t("native dotted")}</p>"""
+<p class="footnote">{t("Measured by")} <code>puresound models benchmark</code> · <span class="swatch dash" aria-hidden="true"></span> {t("flash dashed")} · <span class="swatch dot" aria-hidden="true"></span> {t("native dotted")}</p>
+<p class="footnote">{t(NATIVE_FRAME_NOTE)}</p>"""
     return page(title="Benchmarks", active="benchmarks.html", body=body, repository=links.repository,
                 extra_css=CSS + variant_rules, extra_js=FILTER_SCRIPT + TOGGLES, zh=ZH_TW)

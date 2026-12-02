@@ -21,7 +21,9 @@ Each is measured with the portable ONNX graphs (``engine: portable``) and,
 when its library is given, with an optional native engine: ``native-ssm`` (the
 custom-op SSM companion, Linux and macOS) or ``native-frame`` (the single-hop
 DPCRN kernels, Apple Silicon). A native row is kept only when the engine was
-actually engaged. The RTF is the facade's own -- STFT, graph, overlap-add --
+actually engaged; native frame is a single-hop engine, so a whole clip that the
+multi-frame companion runs has no native-frame row. Native frame also splits
+each hop's recurrent layers across two workers, so it is not one thread. The RTF is the facade's own -- STFT, graph, overlap-add --
 over the clip divided by its length; creating the ONNX Runtime session is
 reported on its own, as the cold-start time.
 
@@ -173,7 +175,10 @@ def _engaged(engine: str, details: dict[str, Any]) -> bool:
     if engine == "native-ssm":
         return bool(details.get("native_ssm"))
     if engine == "native-frame":
-        return bool(details.get("native_vi_frame") or details.get("native_mamba_frame"))
+        # On a whole clip the multi-frame companion takes every hop past the
+        # look-ahead, so the single-hop kernels barely run: not this engine's figure.
+        return bool(details.get("native_vi_frame") or details.get("native_mamba_frame")) and not details.get(
+            "frame_block_hops")
     return True
 
 
