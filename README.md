@@ -99,8 +99,8 @@ NumPy, ONNX Runtime, the ONNX file and its JSON manifest.
 
 ## Apple Silicon (M-series Macs)
 
-PureSound runs natively on M1–M4 Macs. The `cpu` extra installs the arm64
-ONNX Runtime, which also includes CoreML:
+PureSound runs on M1–M4 Macs as arm64 code, without Rosetta. The `cpu` extra
+installs the arm64 ONNX Runtime, which also includes CoreML:
 
 ```bash
 uv sync --locked --group dev --extra cpu
@@ -113,8 +113,24 @@ overhead outweighs a 10 ms frame: on an M4 every DPCRN ran 1.7–4.7× slower
 under CoreML. Speaker verification runs on CoreML. Ask for one explicitly with
 `--provider cpu` or `--provider coreml` (`mps` is an alias for CoreML).
 
-For live, frame-by-frame audio there is an optional native engine for Apple
-Silicon. It needs macOS 14 or newer and the Xcode command line tools
+**What "native engine" means.** By default every model runs through ONNX
+Runtime. ONNX Runtime is a general-purpose engine that reads a model's `.onnx`
+file and runs it on any platform. That generality costs time on every call,
+and a live stream makes a call every 10 ms. The native engine is an optional
+alternative for Apple Silicon: a small C++ library that you compile on your own
+Mac. It does the same computation for each hop (the 10 ms of audio a stream
+advances per call) with kernels written for these models and Apple's Accelerate
+framework.
+
+- **No separate model:** it reads the weights from the same `.onnx` file and
+  checks the file's hash.
+- **Same output:** its waveform matches ONNX Runtime within the parity
+  tolerance. On an M4 the largest difference was 3×10⁻⁷.
+- **Faster:** on an M4 it handled a hop 1.8–3.5× faster than ONNX Runtime.
+- **Optional:** without it, everything below still runs on the portable ONNX
+  graph.
+
+It needs macOS 14 or newer and the Xcode command line tools
 (`xcode-select --install`). Build it once, then point PureSound at it:
 
 ```bash
@@ -123,9 +139,9 @@ uv run python -m puresound.streaming.native.build --dpcrn-frame \
 export PURESOUND_DPCRN_FRAME_LIBRARY="$PWD/build/libpuresound_dpcrn.dylib"
 ```
 
-It covers the released float voice-isolation models and noise suppression
-v1–v3. It runs each 10 ms hop in one native call instead of an ONNX Runtime
-session. Feed a stream one hop at a time:
+It covers the default (float) variants of the released voice-isolation models
+and of noise suppression v1–v3; `flash` (int8) artifacts always use ONNX
+Runtime. Feed a stream one hop at a time:
 
 ```python
 import numpy as np

@@ -110,8 +110,19 @@ uv run puresound providers   # 會列出 CoreMLExecutionProvider 與 CPUExecutio
 用 CoreML 都慢了 1.7–4.7 倍。語者驗證則跑在 CoreML 上。要指定後端時可以用
 `--provider cpu` 或 `--provider coreml`（`mps` 是 CoreML 的別名）。
 
-即時、逐幀處理的音訊，可以用 Apple Silicon 專用的選用 native 引擎。它需要 macOS 14 以上，
-以及 Xcode 命令列工具（`xcode-select --install`）。編譯一次後，用環境變數告訴 PureSound：
+**什麼是 native 引擎。** 預設情況下，每個模型都透過 ONNX Runtime 執行。ONNX Runtime 是
+通用的推論引擎，讀進模型的 `.onnx` 檔後可以在任何平台上執行。但通用也代表每次呼叫都有額外
+開銷，而即時串流每 10 ms 就要呼叫一次。native 引擎是 Apple Silicon 專用的選用替代方案：
+一個在你自己的 Mac 上編譯的小型 C++ 程式庫，用替這些模型手寫的運算核心和 Apple 的 Accelerate
+框架，完成每個 hop（串流每次呼叫往前推進的 10 ms 音訊）的同一套計算。
+
+- **不用另外下載模型**：它直接從同一個 `.onnx` 檔讀權重，並檢查檔案的雜湊值。
+- **結果一樣**：輸出波形跟 ONNX Runtime 的差距在一致性檢查的容許範圍內；在 M4 上量到的最大差距是 3×10⁻⁷。
+- **比較快**：在 M4 上處理一個 hop 比 ONNX Runtime 快 1.8–3.5 倍。
+- **可以不用**：不裝它，下面的範例照樣會用一般的 ONNX 圖執行。
+
+它需要 macOS 14 以上，以及 Xcode 命令列工具（`xcode-select --install`）。編譯一次後，
+用環境變數告訴 PureSound：
 
 ```bash
 uv run python -m puresound.streaming.native.build --dpcrn-frame \
@@ -119,8 +130,8 @@ uv run python -m puresound.streaming.native.build --dpcrn-frame \
 export PURESOUND_DPCRN_FRAME_LIBRARY="$PWD/build/libpuresound_dpcrn.dylib"
 ```
 
-它支援已發布的浮點人聲分離模型與雜訊抑制 v1–v3。每 10 ms 一個 hop 用一次 native 呼叫
-算完，不經過 ONNX Runtime session。串流時每次送一個 hop：
+它支援已發布的人聲分離模型與雜訊抑制 v1–v3 的預設（浮點）版本；`flash`（int8）版本一律
+使用 ONNX Runtime。串流時每次送一個 hop：
 
 ```python
 import numpy as np
