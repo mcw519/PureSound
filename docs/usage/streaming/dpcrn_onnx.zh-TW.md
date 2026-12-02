@@ -55,242 +55,154 @@ uv run python egs/voice_isolate/scripts/streaming_onnx.py export \
 判斷新的匯出要用真實語音（`verify --input_audio`）。預設的白噪音探針是壓力訊號：它的
 一致性數字反映的是某版本調變遮罩有多激進，而不是串流 graph 是否正確。
 
-## 檔案與大 chunk 的 frame block
+## 在 CPU 上跑得更快
 
-部署時將原始 `.onnx`、manifest JSON 和同目錄的 `.block.onnx` 一起提供給 runtime。
-repository runtime 與 Python SDK 在 CPU 上會等模型完成啟動，再於**本次已到的樣本**足以涵蓋整個
-block 時使用 companion。VI v8、curriculum-v1、curriculum-v2 每個 block 為 32 hops，NS
-Mamba v1、v2、v3 為 16 hops。NS 將 projection 和 depthwise convolution 一起運算，再按時間順序
-推進 Mamba state。runtime 驗證兩張圖的 SHA256 和 ports，companion 不可用時沿用逐幀 graph。
+每個已發布模型直接就能用：一個 `.onnx` 檔，由 ONNX Runtime 每次處理一個 10 ms 的 hop，
+任何平台都能跑。在這之上還有四種選用的加速方式，都不會改變模型聽到的內容或回應的延遲：
 
-分析窗、look-ahead 與逐包輸出時機維持原值。每 10 ms 送 160 samples 的串流會走單 hop，
-無需累積更多音訊。repository runtime 若已選到 NS 原生 SSM session，會優先使用該路徑。
-`flash` variant 使用各自的逐幀 graph。
+| 加速方式 | 是什麼 | 適合 | 平台 | 怎麼用 |
+|---|---|---|---|---|
+| [frame block](#檔案與大-chunk-的-frame-block) | 一次算 16–32 個 hop 的第二張圖 | 整個檔案、大段音訊 | 任何 CPU | 模型旁放著 `.block.onnx` 就會自動使用 |
+| [`flash`](#flashint8-權重) | 權重改成 int8 的同一個模型 | 大多數 x86 CPU 上的即時串流 | 任何 CPU | `--variant flash` |
+| [native SSM](#native-ssm雜訊抑制) | 替 Mamba 層編譯的運算核心 | 雜訊抑制 | Linux、macOS | 編譯程式庫，設定 `PURESOUND_ORT_SSM_LIBRARY` |
+| [native frame](#apple-silicon-原生-dpcrn-單-hop) | 一次算完整個 hop 的編譯程式庫 | 即時串流 | Apple Silicon、macOS 14 以上 | 編譯程式庫，設定 `PURESOUND_DPCRN_FRAME_LIBRARY` |
+
+哪一種在某台機器上最快，實際量最準。`stream` 列是即時串流，`clip` 列是整個檔案：
 
 ```bash
-uv run puresound infer noise-suppression-dpcrn-mamba-v3 \
-    --input audio=input.wav --provider cpu --output audio=output.wav
+uv run puresound models benchmark
 ```
 
-要比較逐幀基準，在載入 Python runtime 或 SDK 前設定 `PURESOUND_ORT_FRAME_BLOCK=off`。
-repository runtime 在實際跑過 block 時會回報 `frame_block_hops`。[Python SDK](../../../sdk/python/README.zh-TW.md)
-也公開這個計數。[Web SDK](../../../sdk/web/README.zh-TW.md) 透過 `frameBlock` 明確傳入 companion 的 URL 或 bytes。
+### 檔案與大 chunk 的 frame block
 
-自訂 checkpoint 可以在 `egs/voice_isolate/scripts/streaming_onnx.py export` 加上
-`--optimization portable --frame-block-hops 16`，VI 的已發布設定則是 `32`。
-匯出器會先比對頻譜、recurrent state 和快取，再發布 companion。這個選項需要固定 batch 的 FP32
-look-ahead graph，且沒有 auxiliary 或 deep-filter outputs。
+輸入已經全部到齊時（例如處理檔案），就不必一個 hop 一個 hop 等。六個預設（浮點）DPCRN
+模型各附一張 `<model>.block.onnx`，一次呼叫就算完一整塊 hop：人聲分離 32 個、雜訊抑制 16 個。
+結果跟逐個 hop 計算相同（只差浮點捨入）。repository runtime 與 Python SDK 在 CPU 上只要等著的
+輸入夠一整塊就會使用它。開頭、短的 chunk 和結尾仍逐 hop 計算，所以每次送 10 ms 的即時串流不受影響。
+附屬圖缺少或跟模型不符時，runtime 會改用逐幀圖。
 
-### Apple M4 實測
+在 Apple M4、單執行緒下，處理檔案快了 1.8–2.4 倍：
 
-音檔測試包含 waveform processing 與 flush，已排除 session 建立。逐幀 graph 用 1 個 ORT thread，
-block graph 最多用 4 個。VI 用 18 秒音訊計時 5 輪，NS 用 20 秒音訊計時 4 輪，交替後端順序。
-
-| FP32 模型 | Block 大小 | 相對逐幀的中位加速 |
+| 模型 | 每塊 hop 數 | 加速 |
 |---|---:|---:|
-| VI v8 | 32 hops | 2.32× |
-| VI curriculum-v1 | 32 hops | 2.42× |
-| VI curriculum-v2 | 32 hops | 2.42× |
-| NS Mamba v1 | 16 hops | 2.03× |
-| NS Mamba v2 | 16 hops | 2.10× |
-| NS Mamba v3 | 16 hops | 1.83× |
+| VI v8 / curriculum-v1 / curriculum-v2 | 32 | 2.32× / 2.42× / 2.42× |
+| NS Mamba v1 / v2 / v3 | 16 | 2.03× / 2.10× / 1.83× |
 
-## Apple Silicon 原生 DPCRN 單 hop
+- **部署**：`.onnx`、它的 `.json` manifest 與 `.block.onnx` 要一起提供。Web SDK 只有在你傳入時
+  才會使用（`frameBlock`，見 [Web SDK](../../../sdk/web/README.zh-TW.md)）。
+- **比較**：載入模型前設定 `PURESOUND_ORT_FRAME_BLOCK=off`，就會每個 hop 分開算。結果的
+  metadata 裡 `frame_block_hops` 是由 block 處理的 hop 數。
+- `flash` 版本沒有 block 圖。
 
-repository runtime 在 macOS 14 以上可從同一個函式庫載入 VI FP32 或 NS DPCRN-Mamba
-v1–v3 的原生單幀算子。建置後設定 `PURESOUND_DPCRN_FRAME_LIBRARY`，再透過
-`load_model(..., provider="cpu").open_stream()` 開啟串流。
+### `flash`：int8 權重
+
+每個 DPCRN 模型另附一個 `flash` 版本：同一個模型，但 LSTM 與矩陣權重存成 8 位元整數。
+輸出跟浮點版差千分之幾，辨識出的字詞沒有可量測的差別，下載檔小 40–50%。
+
+快不快要看 CPU：
+
+- **大多數 x86 CPU**：即時串流比較快。在 GitHub 的機器上依 CPU 型號快 5–27%。
+- **Apple M4**：不會比較快。ONNX Runtime 會把浮點矩陣運算交給 M4 的矩陣運算單元，int8 用不到它。
+- **整個檔案**：常常比預設版慢，因為 `flash` 沒有 frame block。
+
+### native SSM（雜訊抑制）
+
+雜訊抑制模型裡有一層 Mamba。每個模型旁的 `.native.onnx` 把這一層換成單一的融合運算子，
+由你自己編譯的小型 C++ 程式庫提供。在 Apple M4 上省下 7–11% 的時間；在 Linux x86 機器上，
+即時串流快了約 11%。需要 C++17 編譯器（Linux 用 `g++`、macOS 用 `clang++`），不會下載任何東西：
+
+```bash
+uv run python -m puresound.streaming.native.build --output build/libpuresound_ssm.so
+export PURESOUND_ORT_SSM_LIBRARY="$PWD/build/libpuresound_ssm.so"
+```
+
+同一份編譯結果可以用在任何 C 函式庫相容的 x86-64 Linux 主機上，載入時才選 AVX2 或 AVX-512；
+在 arm64 上使用 NEON。
+
+- **對輸出的影響**：融合運算子的浮點加總順序不同，會有極小的數值差異。
+- **一定要用它**：程式庫載入失敗時要直接報錯、不要退回一般圖，就明確要求：
+  `StreamingOrt(onnx, provider="cpu", native_library=..., native_ssm="required")`。
+
+### Apple Silicon 原生 DPCRN 單 hop
+
+在 Apple Silicon 上，即時串流可以完全不經過 ONNX Runtime。這個程式庫一次呼叫就算完浮點 VI 與
+NS 模型的一整個 10 ms hop。它用替這些模型手寫的運算核心和 Apple 的 Accelerate 框架，並從同一個
+`.onnx` 檔讀權重。需要 macOS 14 以上和 Xcode 命令列工具：
 
 ```bash
 uv run python -m puresound.streaming.native.build --dpcrn-frame --output build/libpuresound_dpcrn.dylib
 export PURESOUND_DPCRN_FRAME_LIBRARY="$PWD/build/libpuresound_dpcrn.dylib"
 ```
 
-VI 仍可用既有 `--vi-frame`、`PURESOUND_VI_FRAME_LIBRARY` 與 `benchmark_vi_realtime.py`。
-啟用新路徑時，若同時指定 `PURESOUND_ORT_SSM_LIBRARY` 且既有 native SSM 載入成功，NS 會優先用它。
-取消設定該變數即可使用新路徑。
+接著用 `load_model(..., provider="cpu").open_stream()` 開串流，每次送一個 hop；完整範例在
+[README](../../../README.zh-TW.md#apple-siliconm-系列-mac)。輸出跟 ONNX Runtime 的差距在一致性檢查的
+容許範圍內，量到的最大差距是 3×10⁻⁷。它會把每個 hop 拆給兩顆核心同時算。
 
-NS v1–v3 和 curriculum-v2 在每次最多 160 samples 時，可在一次原生呼叫中完成 STFT、模型和
-overlap-add。兩個 task 共用 CNN、intra LSTM、FFT 和狀態管理；NS 的 Mamba 算子融合 projection、
-depthwise convolution、FP32 state update 與 readout。開啟 PCS、onset guard 或送入大 chunk 時，
-沿用頻譜路徑。原生函式庫不可用時由標準 ONNX 處理，獨立 Python 和 Web SDK 也使用標準 ONNX。
+Apple M4 上每個 hop 的處理時間（中位數，ms；ONNX Runtime 用單執行緒）：
 
-以下指令以 10 ms 固定節拍比較 NS 原生整幀、既有 native SSM 和標準 ONNX。
+| 模型 | ONNX，浮點 | ONNX，`flash` | native frame |
+|---|---:|---:|---:|
+| NS Mamba v1 | 2.60 | 2.71 | 1.08 |
+| NS Mamba v2 | 2.66 | 2.76 | 0.98 |
+| NS Mamba v3 | 3.75 | 3.61 | 1.38 |
+| VI v8 | 2.81 | 2.35 | 1.29 |
+| VI curriculum-v1 | 2.12 | 2.35 | 1.42 |
+| VI curriculum-v2 | 3.23 | 3.19 | 1.19 |
+
+重現方式（VI 的數據改用 `--task voice_isolation`）：
 
 ```bash
-uv run python -m puresound.streaming.native.build --output build/libpuresound_ssm.dylib
 uv run python model_zoo/benchmark_dpcrn_realtime.py --task noise_suppression \
-    --library build/libpuresound_dpcrn.dylib --reference-library build/libpuresound_ssm.dylib \
-    --repeats 3 --seconds 12
+    --library build/libpuresound_dpcrn.dylib --int8 --repeats 3 --seconds 6
 ```
 
-### NS 與 VI 的 PyTorch、ONNX、原生版比較
+要注意的地方：
 
-Apple M4 上使用 PyTorch 2.14.0 和 ONNX Runtime 1.26.0，各模型跑三輪、每輪 6 秒。
-以 16 kHz 單聲道 FP32 每 10 ms 送 160 samples，
-同一模型的三條路徑共用音訊和發布設定，輪替執行順序。計時涵蓋 STFT、模型、overlap-add
-和後處理，排除載入、flush、等待送包和每輪前 40 hops。每個模型、每條路徑計時 1,680 hops。
+- 獨立的 Python 與 Web SDK 不會用這個程式庫。
+- 開啟 PCS、onset guard，或每次送超過 160 個取樣點時，程式庫只算模型，前後的 STFT 由 Python 處理。
+- `--vi-frame` 與 `PURESOUND_VI_FRAME_LIBRARY` 是同一個程式庫的舊名稱。
 
-- **PyTorch** 從相同 checkpoint 載入 eager FP32 單幀模型，使用與 ONNX 相同的音訊串流處理。
-- **標準 ONNX** 使用發布的 FP32 逐幀 graph。PyTorch 與 ONNX 都設定 1 個 intra-op thread。
-- **原生優化** 使用 Apple Silicon DPCRN frame。NS 三款和 VI curriculum-v2 走原生 PCM，
-  VI v8 和 curriculum-v1 走原生頻譜算子。
+### 實際會用哪一種
 
-原生版和標準 ONNX 的波形必須通過 `atol=2e-6`、`rtol=2e-5` 的容差檢查。
-PyTorch 另記錄最大波形差和超出這個容差的樣本數。
+同時設定多個程式庫時，CPU session 只會選一條路徑：
 
-三個後端欄位均為中位數 / P99，單位為 ms。
+1. **native SSM**：設定了 `PURESOUND_ORT_SSM_LIBRARY`，而且模型有 `.native.onnx`（也就是雜訊抑制模型）。
+   這時 frame block 和 native frame 都不會用到。雜訊抑制要用 native frame，請取消這個變數。
+2. **否則就是逐幀圖**，有兩種形式：
+   - 在 Apple Silicon 上設定了 `PURESOUND_DPCRN_FRAME_LIBRARY`，單一 hop 用 native frame；
+   - 否則用 ONNX Runtime，一次一個 hop。
 
-| 模型 | PyTorch | 標準 ONNX | 原生優化 | 原生相對 PyTorch | 原生相對 ONNX |
-|---|---:|---:|---:|---:|---: |
-| NS Mamba v1 | 4.61 / 9.46 | 3.51 / 5.22 | 1.00 / 1.99 | 4.61× | 3.51× |
-| NS Mamba v2 | 5.03 / 7.62 | 2.71 / 4.65 | 1.11 / 1.93 | 4.54× | 2.44× |
-| NS Mamba v3 | 5.58 / 9.11 | 3.42 / 5.57 | 1.51 / 2.78 | 3.70× | 2.27× |
-| VI v8 | 4.61 / 7.30 | 2.50 / 4.28 | 1.41 / 2.78 | 3.26× | 1.77× |
-| VI curriculum-v1 | 4.21 / 7.33 | 2.99 / 4.18 | 1.57 / 2.48 | 2.68× | 1.90× |
-| VI curriculum-v2 | 5.24 / 8.99 | 3.00 / 4.78 | 1.20 / 2.80 | 4.36× | 2.50× |
+   兩種情況下，等著的輸入夠一整塊時都會由 frame block 接手。
 
-全部路徑都在第 4 包輸出第一個 hop，維持 480 samples 的 look-ahead。六款原生版與 ONNX 的波形
-都在容差內，最大絕對差為 `2.98e-7`。VI v8 的 PyTorch 波形與 ONNX 最大絕對差為 `1.03e-5`，
-每輪 96,480 個輸出樣本（含 flush）中有 154 個超出容差。其他五款的 PyTorch 波形都在容差內。
+沒有設定任何程式庫時，`load_model` 一律跑一般的 `.onnx`（加上 frame block），所以使用模型不需要編譯任何東西。
 
-```bash
-for dpcrn_task in noise_suppression voice_isolation; do
-    uv run python model_zoo/benchmark_dpcrn_realtime.py --task "$dpcrn_task" \
-        --library build/libpuresound_dpcrn.dylib --pytorch --repeats 3 --seconds 6
-done
-```
+### 用這些選項匯出自己的 checkpoint
 
-### INT8 即時串流對照
+已發布的檔案就是用下列 `export` 旗標產生的，相容的自訂 checkpoint 也可以照用：
 
-使用 Model Zoo 發布的 `flash` 動態 INT8 ONNX graph。Apple M4 和 ONNX Runtime 1.26.0
-以每 10 ms 送 160 samples 的方式，比較標準 FP32 ONNX、`flash` INT8 ONNX 和原生 FP32。
-同一模型使用相同音訊、輪替三種後端，每條路徑跑三輪各 6 秒，扣除暖機後計時 1,680 hops。
-兩個 ONNX graph 都用 1 個 intra-op thread。
-
-延遲欄位為中位數 / P99，單位為 ms。加速比以中位數計算。
-
-| 模型 | 標準 FP32 ONNX | `flash` INT8 ONNX | 原生 FP32 | 原生相對 INT8 |
-|---|---:|---:|---:|---:|
-| NS Mamba v1 | 2.60 / 4.55 | 2.71 / 4.91 | 1.08 / 1.94 | 2.51× |
-| NS Mamba v2 | 2.66 / 4.66 | 2.76 / 4.88 | 0.98 / 1.92 | 2.80× |
-| NS Mamba v3 | 3.75 / 5.60 | 3.61 / 5.72 | 1.38 / 2.75 | 2.62× |
-| VI v8 | 2.81 / 4.05 | 2.35 / 4.35 | 1.29 / 2.43 | 1.82× |
-| VI curriculum-v1 | 2.12 / 3.88 | 2.35 / 4.47 | 1.42 / 2.43 | 1.66× |
-| VI curriculum-v2 | 3.23 / 5.68 | 3.19 / 5.32 | 1.19 / 2.66 | 2.67× |
-
-三種路徑都在第 4 包輸出第一個 hop，維持 480 samples look-ahead。各模型的 INT8 波形
-相對標準 FP32 ONNX 的最大絕對差介於 `2.12e-3` 和 `1.28e-2`。
+| 旗標 | 產生 |
+|---|---|
+| `--optimization portable` | 適合 CPU 的逐幀圖（batch 固定為 1），只用標準 ONNX 運算子 |
+| `--optimization cpu --native-library <lib>` | 同上，再加上 `.native.onnx`（只適用 Mamba 模型） |
+| `--frame-block-hops 16`（或 `32`） | `.block.onnx`（需要有 look-ahead 的浮點圖，且沒有輔助頭或 deep-filter 輸出） |
+| `--quantize int8` / `int8-per-channel` | `flash` 的 int8 圖；per-channel 讓每個輸出通道有自己的 scale，寬的 VI 模型需要它 |
 
 ```bash
-for dpcrn_task in noise_suppression voice_isolation; do
-    uv run python model_zoo/benchmark_dpcrn_realtime.py --task "$dpcrn_task" \
-        --library build/libpuresound_dpcrn.dylib --int8 --repeats 3 --seconds 6
-done
-```
-
-### NS 單 hop 實測
-
-Apple M4、ONNX Runtime 1.26.0，三輪各 12 秒。每 10 ms 送 160 個 samples，輪替三種後端的先後順序，
-排除啟動和每輪前 40 個 hop。每個模型、每條路徑各計時 3,480 個 hop。下表的延遲
-比較既有 native SSM 與新原生 PCM。
-
-| NS 模型 | 中位數 ms | 相對既有 SSM 的加速 | 相對標準 ONNX 的加速 | P99 ms |
-|---|---:|---:|---:|---: |
-| Mamba v1 | 2.22 → 0.92 | 2.42× | 2.89× | 4.07 → 1.89 |
-| Mamba v2 | 2.42 → 1.05 | 2.31× | 2.68× | 4.16 → 1.95 |
-| Mamba v3 | 3.22 → 1.43 | 2.25× | 2.46× | 5.04 → 2.71 |
-
-三輪分開算時，相對既有 SSM 的中位加速範圍為 v1 1.50–2.59×、v2 2.23–2.63×、v3 1.94–2.39×。
-各後端都在第 4 包輸出第一個 hop、維持 480 samples 的 look-ahead，
-對照標準 ONNX 或既有 SSM 的最大波形絕對差為 `1.79e-7`。
-
-v3 另跑三輪各 12 秒，與原有 native SSM 和另一種 worker 交接方式輪替。沿用的原生 PCM
-中位數快 2.34×，單輪為 2.20–2.40×，P99 由 4.97 ms 降至 2.81 ms。交接試驗允許呼叫端接手
-尚未開始的工作，P99 為 2.76 ms。runtime 沿用原有 worker 交接。
-
-### VI 既有量測
-
-選用的 curriculum-v2 原生路徑在兩組 Apple M4 的 10 ms 長測中，相對 portable ONNX 的中位加速為
-1.67–1.80×。相對上一版 Native PCM，每條路徑計時 5,920 個 hop，P99 由 3.01／3.15 ms 變為
-3.06／3.21 ms。後續的 FP32 recurrent GEMV 原地累加試驗每條路徑計時 9,840 個 hop，
-與選用版本的最大波形絕對差為 `1.19e-7`。runtime 沿用原有 recurrent GEMV。
-
-## DPCRN 與 DPCRN-Mamba 的 CPU 優化
-
-匯出時加上 `--optimization portable`，固定 batch=1，讓兩個 recurrent block
-沿用 frequency-major 排列，整張圖仍使用標準 ONNX 運算子。`cpu` 會再匯出旁邊的
-`model.native.onnx`，使用融合 FP32 Mamba state update／readout 的運算子。
-兩條路徑沿用 checkpoint 與 state ports，不增加時間緩衝。標準主圖支援 intra LSTM
-搭配單層 inter LSTM、`mamba` 或 `mamba_context`。單幀 inter LSTM 將所有頻率位置
-一起計算，合併 input／hidden projection 並使用標準 ONNX gate 運算；intra 的
-雙向頻率 recurrence 沿用原本訓練公式。native companion 選項適用於 Mamba inter。
-
-在 Linux 或 macOS 上編譯 library，再匯出：
-
-```bash
-uv run python -m puresound.streaming.native.build \
-    --output /path/to/libpuresound_ssm.so
 uv run python egs/voice_isolate/scripts/streaming_onnx.py export \
     egs/noise_suppression/config/infer_dpcrn_mamba_wide.yaml \
     egs/noise_suppression/pretrained_ckpt/dpcrn_mamba_v3.ckpt \
     /path/to/v3.onnx --dry-blend 1.0 --optimization cpu \
-    --native-library /path/to/libpuresound_ssm.so
-uv run python egs/voice_isolate/scripts/streaming_onnx.py benchmark \
-    /path/to/v3.onnx --provider cpu --native-ssm required \
-    --native-library /path/to/libpuresound_ssm.so \
-    --input_audio puresound/web/static/samples/noisy-speech.wav \
-    --warmup 2 --repeats 3
+    --native-library build/libpuresound_ssm.so --frame-block-hops 16
 ```
 
-編譯需要 C++17 compiler（`CXX`，未設定時 Linux 用 `g++`、macOS 用 `clang++`），不下載
-依賴。在 x86-64 上以基線指令集編譯，載入時才依 CPU 選用 AVX2 或 AVX-512 kernel，同一份
-build 可用於任何 C library 相容的 x86-64 Linux 主機。在 arm64（Apple Silicon 或 aarch64
-Linux）上以 NEON 為基線；在 Apple M4 上跑 NS v1–v3，native companion 的端到端時間比
-標準主圖少 7–11%。重新編譯以原子替換寫入，執行中的 session 仍使用原本載入的檔案。融合 kernel 會重排 FP32 加總，因此允許微小數值差異。
-主 ONNX 不需要 compiler 或 custom library；瀏覽器／WASM 使用主圖，manifest
-透過既有 web asset builder 準備。
-
-```python
-from puresound.streaming import StreamingOrt
-
-runtime = StreamingOrt("/path/to/v3.onnx", provider="cpu",
-                       native_library="/path/to/libpuresound_ssm.so",
-                       native_ssm="required")
-print(runtime.execution_path, runtime.native_ssm_enabled)
-```
-
-`native_ssm="auto"`（預設）在 CPU session 指定 library 後選用 native companion，
-`off` 跳過這個 companion，`required` 則在無法使用時拋錯。未另外啟用 Apple Silicon 整幀路徑時，
-載入失敗或關閉 native SSM 就由標準主圖處理。
-也可透過 `PURESOUND_ORT_SSM_LIBRARY` 指定 library，供 Python facade／web server 使用。
-推論不會觸發編譯。部署時一起放置主 ONNX、JSON 與旁邊的 native ONNX；manifest
-不記錄機器專屬的 library 絕對路徑。CPU 優化 manifest 建議單執行緒，可用
-`intra_op_num_threads` 或 CLI `--threads` 覆寫。
-
-benchmark 會列出實際 graph、native 狀態、執行緒數、中位 RTF 與各輪結果。
-計時包含 STFT、模型、overlap-add 與 flush，排除模型載入與暖機。v3 的算法延遲仍為
-52–62 ms。model zoo 的六個 DPCRN 串流發布模型都預設使用標準 ONNX 優化圖，三個 NS
-Mamba 模型另外附有 native companion。`load_model` 未指定 library 時使用主圖，
-透過 `PURESOUND_ORT_SSM_LIBRARY` 指向本機編譯產物後，CPU session 可選用 native。
-
-重新匯出並驗證整個 catalog，同步更新 SHA256：
+匯出時會先拿每張附屬圖跟逐幀圖比對，才寫出檔案。int8 只檢查輸出是有限值、且在寬鬆的範圍內，
+並把量到的誤差寫進 manifest。這個範圍跟品質無關，所以 int8 匯出在發布前要重新評分。
+要重新匯出並驗證整個 catalog（同時更新 SHA256）：
 
 ```bash
-uv run python model_zoo/reexport.py --native-library /path/to/libpuresound_ssm.so
+uv run python model_zoo/reexport.py --native-library build/libpuresound_ssm.so
 uv run python sdk/web/tools/build_assets.py
 ```
-
-### int8 量化
-
-`export --quantize int8`（需搭配 `--optimization portable` 或 `cpu`）會把主圖與 native
-companion 中 LSTM 與矩陣乘法的權重存成 int8，activation 在執行時才量化。匯出仍先嚴格驗證
-浮點圖；int8 圖只檢查輸出有限且在合理範圍內，量到的誤差寫進 manifest 的 `quantization`。
-這個範圍不代表品質：int8 輸出會隨圖或 kernel 的任何變動而改變，所以每次 int8 匯出都要
-重跑閘門。`--quantize int8-per-channel` 讓權重的每個輸出通道有自己的 scale：運算子與大小相同，擬合更細；
-寬的 voice-isolation 圖需要它才能留在界線內。catalog 裡每個 DPCRN 模型都以 `flash` variant
-發布 int8 圖（`--variant flash`）。int8 的速度取決於 CPU 和模型。Apple M4 的逐 hop 結果
-列於 [INT8 即時串流對照](#int8-即時串流對照)。
 
 ## 支援的設定
 
@@ -487,8 +399,3 @@ tail = runtime.flush()
 
 它帶有 dry blend 與 onset guard 的 NumPy 版本；`test/streaming/test_sdk_runtime.py`
 把它與函式庫的 runtime 釘成逐位元相同。
-
-## 附註
-
-- ONNX 模型只處理特徵幀；音訊的 STFT 與 iSTFT 刻意放在 graph 之外。
-- runtime 的波形串流只支援 batch size 1。

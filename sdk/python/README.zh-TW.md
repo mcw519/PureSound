@@ -88,8 +88,9 @@ output = np.concatenate([runtime.process_samples(samples), runtime.flush()])
 print(runtime.frame_block_hops)  # 最近一次 reset 後由 companion 處理的幀數
 ```
 
-`samples` 使用 16 kHz、單聲道、float32 PCM。獨立 SDK 採用標準 ONNX 運算子。
-Apple Silicon 原生選項與模型實測請見[串流 runtime 指南](../../docs/usage/streaming/dpcrn_onnx.zh-TW.md#檔案與大-chunk-的-frame-block)。
+`samples` 使用 16 kHz、單聲道、float32 PCM。獨立 SDK 只跑標準 ONNX；需要編譯的加速方式
+（native SSM、Apple Silicon native frame）要用完整的 `puresound` 套件，比較見
+[串流 runtime 指南](../../docs/usage/streaming/dpcrn_onnx.zh-TW.md#在-cpu-上跑得更快)。
 
 ## LiveKit Agent 的用法雛形
 

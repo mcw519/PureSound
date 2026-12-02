@@ -5,71 +5,7 @@ ship with this repository.  It contains eight logical models and fourteen artifa
 weights stay in their existing `egs/` directories.  Every artifact has a
 processor contract, sidecar (where required), and SHA256 digest.
 
-All eight default ONNX artifacts have been re-exported from their source
-checkpoints. The twelve DPCRN streaming artifacts (six defaults and their six
-`flash` variants) use fixed batch=1 and frequency-major layout. Voice-isolation
-DPCRN also uses a vectorized single-time LSTM update; NS DPCRN-Mamba additionally
-ships six optional `.native.onnx` companions, one per NS artifact. Companion filenames and SHA256 values live in each sidecar's
-`cpu_optimization` section and are checked by catalog validation. The two speaker
-embedding exports retain dynamic waveform length and batch size.
-
-The six default DPCRN artifacts ship verified FP32 frame-block companions.
-Voice isolation uses 32-hop blocks and noise suppression uses 16-hop blocks.
-The repository runtime and Python SDK select them for CPU input that already
-covers a block. Web SDK callers can provide the companion explicitly for WASM.
-The frame graph handles startup, short chunks and the remaining tail.
-
-The [DPCRN runtime guide](../docs/usage/streaming/dpcrn_onnx.md#frame-blocks-for-files-and-large-chunks)
-covers deployment, SDK options, use with native libraries and Apple M4 measurements.
-
-Every DPCRN model (voice isolation v8, curriculum-v1, curriculum-v2; noise
-suppression v1, v2, v3) also ships a `flash` variant: the same weights with int8
-LSTM and matrix-product weights, 11-21% less single-thread CPU time on an x86
-Xeon, quality changes of a few thousandths and no resolvable change in words.
-Select it with `--variant flash` (or `variant="flash"` in `load_model`); the
-default variant is unchanged. Each model card has its paired measurements.
-Browser/WASM assets keep the float graphs. The saving depends on the CPU: on an
-Apple M4 with ONNX Runtime 1.26, which runs float matrix products on the SME
-unit, flash is no faster than the default and 9-12% slower for the wide models
-(curriculum-v2, NS v3), so keep the default there
-([measurements](benchmarks/apple_m4_ort_20261020.json)). `puresound models
-benchmark` measures both variants on the machine at hand.
-
-NS v3 also takes a `pcs` request parameter (perceptual contrast stretching of the
-enhanced spectrum, off by default): a higher PESQ and sharper formants, paid for
-in DNSMOS signal quality and inserted words on hard noise. Both sides are on the
-[model card](../egs/noise_suppression/pretrained_ckpt/README.md), from the
-records `ns_dpcrn-mamba_v3dm_mg_ep3_ort` (pcs off) and `..._ort_pcs` (on).
-
-The default ONNX graphs use standard operators and run without a custom library.
-For native CPU SSM execution, build locally and set `PURESOUND_ORT_SSM_LIBRARY`:
-
-```bash
-uv run python -m puresound.streaming.native.build --output /path/libpuresound_ssm.so
-export PURESOUND_ORT_SSM_LIBRARY=/path/libpuresound_ssm.so
-```
-
-Reproduce all exports, state/audio parity checks, and streaming CPU measurements:
-
-```bash
-uv run python model_zoo/reexport.py --native-library /path/libpuresound_ssm.so
-uv run python sdk/web/tools/build_assets.py
-```
-
-The [re-export report](benchmarks/onnx_reexport_20261004.json) records original and
-new hashes, unchanged checkpoint hashes, per-model timing repeats, long streaming
-checks, and dynamic-length embedding parity. The native library builds on
-Linux and macOS. On x86-64 Linux it selects its AVX2 or AVX-512 kernel at load
-time, and deployment hosts need a compatible C library; on arm64 it uses NEON. Browser/WASM uses the standard primary graphs and the
-generated web payload.
-
-Validate the checkout on CPU with:
-
-```bash
-puresound models validate
-```
-
-The same catalog powers the public facade and the demos:
+Use a model from Python, or check the whole catalog against its hashes:
 
 ```python
 from puresound.inference import ModelZoo, load_model
@@ -79,8 +15,61 @@ runtime = load_model("voice-isolate-dpcrn-curriculum-v1", provider="auto")
 result = runtime.infer({"audio": "input.wav"})
 ```
 
-`target_speaker_extraction` remains a valid task value for future artifacts,
-but is intentionally absent from the runnable catalog.
+```bash
+puresound models validate
+```
+
+## Files that ship with each model
+
+Every streaming model (voice isolation v8, curriculum-v1, curriculum-v2; noise
+suppression v1, v2, v3) comes as a set of files beside each other:
+
+| File | What it is | Needed? |
+|---|---|---|
+| `<model>.onnx` + `<model>.json` | the model and its manifest (sample rate, state, post-processing) | always |
+| `<model>_flash.onnx` + `.json` | the `flash` variant: the same model with int8 weights, 40–50% smaller | only with `--variant flash` |
+| `<model>.block.onnx` | runs 16–32 hops per call, about 2× faster on whole files | optional, used automatically |
+| `<model>.native.onnx` (noise suppression only) | uses a compiled Mamba kernel | optional, needs a local build |
+
+The plain `.onnx` runs everywhere with no extra library; the rest are speed-ups.
+The [runtime guide](../docs/usage/streaming/dpcrn_onnx.md#running-faster-on-the-cpu)
+explains when each one helps and how to turn it on. Each companion's filename
+and SHA256 are in the manifest's `cpu_optimization` section, and
+`puresound models validate` checks them. The two speaker-embedding models are
+single files that take any length of audio.
+
+**Which variant is faster depends on the CPU.** `flash` lowered the CPU time on
+x86 machines (5–27% on GitHub's runners, depending on the CPU model). It is not
+faster on an Apple M4, where ONNX Runtime runs float math on the matrix unit.
+Measure on the machine you deploy to:
+
+```bash
+puresound models benchmark
+```
+
+Each model card has the quality measurements of both variants: the change is a
+few thousandths in quality scores and no measurable change in recognised words.
+Browser and WASM builds use the float graphs.
+
+NS v3 also takes a `pcs` request parameter (perceptual contrast stretching, off
+by default). It gives a higher PESQ and sharper formants, at the cost of DNSMOS
+signal quality and inserted words on hard noise. Both sides are on the
+[model card](../egs/noise_suppression/pretrained_ckpt/README.md).
+
+## Re-exporting the catalog
+
+Rebuild every export from its checkpoint, rerun the parity checks and update
+the SHA256 values in place:
+
+```bash
+uv run python -m puresound.streaming.native.build --output build/libpuresound_ssm.so
+uv run python model_zoo/reexport.py --native-library build/libpuresound_ssm.so
+uv run python sdk/web/tools/build_assets.py
+```
+
+The [re-export report](benchmarks/onnx_reexport_20261004.json) records the old
+and new hashes and the parity and timing checks. `target_speaker_extraction`
+is a valid task value for future artifacts but has no runnable model yet.
 
 ## License
 

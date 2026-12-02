@@ -60,291 +60,184 @@ Judge a new export on real speech (`verify --input_audio`). The default
 white-noise probe is a stress signal: its parity figure tracks how aggressively a
 version modulates its mask, not whether the streaming graph is correct.
 
-## Frame blocks for files and large chunks
+## Running faster on the CPU
 
-Ship the original `.onnx`, its JSON manifest and the sibling `.block.onnx`
-together. On the CPU, the repository runtime and Python SDK use the companion
-once the model has completed startup and the input already covers a whole block.
-VI v8, curriculum-v1 and curriculum-v2 use 32 hops. NS Mamba v1, v2 and v3 use
-16 hops. The NS graphs batch the projections and depthwise convolution and
-advance the Mamba state in time order. Both graph sizes carry the primary
-graph's state ports. The runtime verifies the graph hashes and ports and falls
-back to the frame graph if the companion is unavailable or incompatible.
+Every released model works as it ships: one `.onnx` file that ONNX Runtime
+runs one 10 ms hop at a time, on any platform. Four optional speed-ups sit on
+top of that. None changes what the model hears or how late it answers:
 
-The first output call, analysis window and look-ahead stay the same. A stream
-that sends one 160-sample hop every 10 ms continues to run one frame at a time.
-The block path serves audio already supplied in a file or a large chunk. On the
-repository runtime, an explicitly enabled NS native SSM session takes precedence.
-`flash` variants use their own per-frame graphs.
+| Speed-up | What it is | Helps | Where | How to use it |
+|---|---|---|---|---|
+| [Frame block](#frame-blocks-for-files-and-large-chunks) | a second graph that runs 16–32 hops in one call | whole files, large chunks | any CPU | automatic when the `.block.onnx` ships beside the model |
+| [`flash`](#flash-int8-weights) | the same model with int8 weights | live streams on most x86 CPUs | any CPU | `--variant flash` |
+| [Native SSM](#native-ssm-noise-suppression) | a compiled kernel for the Mamba layer | noise suppression | Linux, macOS | build a library, set `PURESOUND_ORT_SSM_LIBRARY` |
+| [Native frame](#apple-silicon-single-hop-dpcrn) | a compiled library that runs a whole hop | live streams | Apple Silicon, macOS 14+ | build a library, set `PURESOUND_DPCRN_FRAME_LIBRARY` |
+
+To find out what is fastest on a given machine, measure it. The `stream` rows
+are live streaming; the `clip` rows are whole files:
 
 ```bash
-uv run puresound infer noise-suppression-dpcrn-mamba-v3 \
-    --input audio=input.wav --provider cpu --output audio=output.wav
+uv run puresound models benchmark
 ```
 
-Set `PURESOUND_ORT_FRAME_BLOCK=off` before loading the Python runtime or SDK to
-compare with per-frame execution. The repository's inference metadata includes
-`frame_block_hops` when a block ran. The [Python SDK](../../../sdk/python/README.md)
-reports the count directly. The [Web SDK](../../../sdk/web/README.md) opts in by
-passing `frameBlock` with the companion URL or bytes.
+### Frame blocks for files and large chunks
 
-For compatible custom checkpoints, add `--optimization portable --frame-block-hops 16`
-to `egs/voice_isolate/scripts/streaming_onnx.py export`. Use `32` to match the
-released VI companions. The exporter compares spectra, recurrent state and
-cached tensors against the frame graph before publishing the companion. This
-option requires a fixed-batch FP32 graph with look-ahead and no auxiliary or
-deep-filter outputs.
+When the whole input is already there, as with a file, there is no need to wait
+for each hop. The six default (float) DPCRN models ship a second graph,
+`<model>.block.onnx`, that runs a block of hops in one call: 32 for voice
+isolation, 16 for noise suppression. Its output is the same as running the hops
+one by one, up to float rounding. The repository runtime and the Python SDK use it on the CPU as soon
+as a full block of input is waiting. Startup, short chunks and the tail still
+run hop by hop, so a live stream fed 10 ms at a time is unaffected. If the
+companion is missing or does not match the model, the runtime falls back to
+the frame graph.
 
-### Apple M4 measurements
+On an Apple M4, one thread, a file ran 1.8–2.4× faster:
 
-These warmed file measurements include waveform processing and flush. The
-frame graph used one ORT thread and the block graph up to four. VI used 18 s
-and five timed runs. NS used 20 s and four timed runs, alternating backend order.
-
-| FP32 model | Frames per block | Median speedup vs frame graph |
+| Model | Hops per block | Speed-up |
 |---|---:|---:|
-| VI v8 | 32 | 2.32× |
-| VI curriculum-v1 | 32 | 2.42× |
-| VI curriculum-v2 | 32 | 2.42× |
-| NS Mamba v1 | 16 | 2.03× |
-| NS Mamba v2 | 16 | 2.10× |
-| NS Mamba v3 | 16 | 1.83× |
+| VI v8 / curriculum-v1 / curriculum-v2 | 32 | 2.32× / 2.42× / 2.42× |
+| NS Mamba v1 / v2 / v3 | 16 | 2.03× / 2.10× / 1.83× |
 
-## Apple Silicon single-hop DPCRN
+- **Deploying:** ship the `.onnx`, its `.json` manifest and the `.block.onnx`
+  together. The Web SDK uses the block only when you pass it in (`frameBlock`,
+  see the [Web SDK](../../../sdk/web/README.md)).
+- **Comparing:** set `PURESOUND_ORT_FRAME_BLOCK=off` before loading a model to
+  run every hop separately. The result's metadata reports `frame_block_hops`,
+  the number of hops the block ran.
+- `flash` variants have no block graph.
 
-The repository runtime can load one library for the released FP32 VI models and
-NS DPCRN-Mamba v1–v3 on macOS 14 or newer. Build it, set the library path, and
-start a CPU stream with `load_model(..., provider="cpu").open_stream()`.
+### `flash`: int8 weights
+
+Each DPCRN model also ships a `flash` variant: the same model with its LSTM and
+matrix weights stored as 8-bit integers. Its output differs from the float
+model by a few thousandths, with no measurable change in recognised words. Its
+download is 40–50% smaller.
+
+Whether it is faster depends on the CPU:
+
+- **Most x86 CPUs:** faster on a live stream. On GitHub's runners it measured
+  5–27% faster, depending on the CPU model.
+- **Apple M4:** no faster. ONNX Runtime runs float matrix products on the M4's
+  matrix unit, and int8 cannot use it.
+- **Whole files:** often slower than the default model, because `flash` has no
+  frame block.
+
+### Native SSM (noise suppression)
+
+The noise-suppression models use a Mamba layer. The `.native.onnx` file beside
+each one replaces that layer with a single fused operator, supplied by a small
+C++ library you build yourself. On an Apple M4 it cut the time by 7–11%. On a
+Linux x86 runner a live stream ran about 11% faster. It needs a C++17 compiler
+(`g++` on Linux, `clang++` on macOS) and downloads nothing:
+
+```bash
+uv run python -m puresound.streaming.native.build --output build/libpuresound_ssm.so
+export PURESOUND_ORT_SSM_LIBRARY="$PWD/build/libpuresound_ssm.so"
+```
+
+One build runs on any x86-64 Linux host with a compatible C library. It picks
+AVX2 or AVX-512 when it loads. On arm64 it uses NEON.
+
+- **Effect on the output:** the fused kernel adds floating-point rounding in a
+  different order, so expect tiny numerical differences.
+- **Requiring it:** to fail instead of falling back when the library cannot
+  load, ask for it explicitly:
+  `StreamingOrt(onnx, provider="cpu", native_library=..., native_ssm="required")`.
+
+### Apple Silicon single-hop DPCRN
+
+On Apple Silicon, a live stream can skip ONNX Runtime altogether. This library
+runs a whole 10 ms hop of the float VI and NS models in one call. It uses
+kernels written for these models and Apple's Accelerate framework, and reads
+the weights from the same `.onnx` file. It needs macOS 14 or newer and the
+Xcode command line tools:
 
 ```bash
 uv run python -m puresound.streaming.native.build --dpcrn-frame --output build/libpuresound_dpcrn.dylib
 export PURESOUND_DPCRN_FRAME_LIBRARY="$PWD/build/libpuresound_dpcrn.dylib"
 ```
 
-Existing VI deployments can still use `--vi-frame`, `PURESOUND_VI_FRAME_LIBRARY`,
-and `benchmark_vi_realtime.py`. For NS, a successfully loaded native SSM session
-takes precedence when `PURESOUND_ORT_SSM_LIBRARY` is set. Unset it to select the
-full-frame path.
+Then open a stream with `load_model(..., provider="cpu").open_stream()` and feed
+it one hop at a time. The [README](../../../README.md#apple-silicon-m-series-macs)
+has a full example. Its output matches ONNX Runtime within the parity
+tolerance; the largest difference measured was 3×10⁻⁷. It splits each hop over
+two cores.
 
-The three NS models and VI curriculum-v2 can run STFT, model and overlap-add in
-one native call on chunks of up to 160 samples. Both tasks share the CNN, intra
-LSTM, FFT and stream state. The NS kernel fuses Mamba projections, depthwise
-convolution, and FP32 state update and readout. PCS, onset guard, and larger
-chunks use the spectral path. Standard ONNX handles fallback and remains the
-single-hop path in the standalone Python and Web SDKs.
+Time per hop on an Apple M4, median in ms, with one thread for ONNX Runtime:
 
-The following commands compare the full frame with the existing native SSM and
-standard ONNX at 10 ms intervals.
+| Model | ONNX, float | ONNX, `flash` | Native frame |
+|---|---:|---:|---:|
+| NS Mamba v1 | 2.60 | 2.71 | 1.08 |
+| NS Mamba v2 | 2.66 | 2.76 | 0.98 |
+| NS Mamba v3 | 3.75 | 3.61 | 1.38 |
+| VI v8 | 2.81 | 2.35 | 1.29 |
+| VI curriculum-v1 | 2.12 | 2.35 | 1.42 |
+| VI curriculum-v2 | 3.23 | 3.19 | 1.19 |
+
+Reproduce it with:
 
 ```bash
-uv run python -m puresound.streaming.native.build --output build/libpuresound_ssm.dylib
 uv run python model_zoo/benchmark_dpcrn_realtime.py --task noise_suppression \
-    --library build/libpuresound_dpcrn.dylib --reference-library build/libpuresound_ssm.dylib \
-    --repeats 3 --seconds 12
+    --library build/libpuresound_dpcrn.dylib --int8 --repeats 3 --seconds 6
 ```
 
-### PyTorch, ONNX, and native results for NS and VI
+Use `--task voice_isolation` for the VI rows. Things to know:
 
-On Apple M4 with PyTorch 2.14.0 and ONNX Runtime 1.26.0, each model ran three
-six-second rounds. The benchmark released
-160 mono FP32 samples at 16 kHz every 10 ms. All backends for a model used the
-same audio and release settings, with rotated backend order. Timings include
-STFT, model, overlap-add, and post-processing. They exclude model loading,
-flush, the wait before each release, and the first 40 hops of each round.
-Each model and backend had 1,680 timed hops.
+- The standalone Python and Web SDKs do not use this library.
+- With PCS, the onset guard, or chunks over 160 samples, the library runs only
+  the model and Python does the STFT around it.
+- `--vi-frame` and `PURESOUND_VI_FRAME_LIBRARY` are older names for the same
+  library.
 
-- **PyTorch** runs the eager FP32 frame model from the same checkpoint through
-  the same audio streaming loop as ONNX.
-- **Standard ONNX** runs the released FP32 frame graph. Both PyTorch and ONNX
-  use one intra-op thread.
-- **Native** uses the Apple Silicon DPCRN frame library. All three NS models
-  and VI curriculum-v2 use native PCM. VI v8 and curriculum-v1 use the native
-  spectral operator.
+### Which one runs
 
-The native waveform must match standard ONNX within `atol=2e-6` and
-`rtol=2e-5`. The benchmark reports the PyTorch waveform's maximum error and
-the number of samples outside that tolerance.
+With several libraries set, a CPU session picks one path:
 
-Latency columns show median / P99 in ms.
+1. **Native SSM:** if `PURESOUND_ORT_SSM_LIBRARY` is set and the model has a
+   `.native.onnx`, i.e. a noise-suppression model. Neither frame blocks nor
+   native frame run then. Unset the variable to use native frame for noise
+   suppression.
+2. **Otherwise the frame graph,** in one of two forms:
+   - when `PURESOUND_DPCRN_FRAME_LIBRARY` is set on Apple Silicon, native frame
+     for single hops;
+   - otherwise ONNX Runtime, one hop at a time.
 
-| Model | PyTorch | Standard ONNX | Native | Native vs PyTorch | Native vs ONNX |
-|---|---:|---:|---:|---:|---: |
-| NS Mamba v1 | 4.61 / 9.46 | 3.51 / 5.22 | 1.00 / 1.99 | 4.61× | 3.51× |
-| NS Mamba v2 | 5.03 / 7.62 | 2.71 / 4.65 | 1.11 / 1.93 | 4.54× | 2.44× |
-| NS Mamba v3 | 5.58 / 9.11 | 3.42 / 5.57 | 1.51 / 2.78 | 3.70× | 2.27× |
-| VI v8 | 4.61 / 7.30 | 2.50 / 4.28 | 1.41 / 2.78 | 3.26× | 1.77× |
-| VI curriculum-v1 | 4.21 / 7.33 | 2.99 / 4.18 | 1.57 / 2.48 | 2.68× | 1.90× |
-| VI curriculum-v2 | 5.24 / 8.99 | 3.00 / 4.78 | 1.20 / 2.80 | 4.36× | 2.50× |
+   In both cases, frame blocks take over whole blocks of waiting input.
 
-All paths emitted their first hop at packet four and kept 480 samples of
-look-ahead. Every native output matched ONNX within tolerance, with a maximum
-absolute error of `2.98e-7`. The VI v8 PyTorch waveform differed from ONNX by
-up to `1.03e-5`, with 154 of 96,480 output samples per round (including flush)
-outside tolerance. The other five PyTorch outputs passed the tolerance check.
+`load_model` with no library set always runs the plain `.onnx` (plus frame
+blocks), so nothing has to be compiled to use the models.
 
-```bash
-for dpcrn_task in noise_suppression voice_isolation; do
-    uv run python model_zoo/benchmark_dpcrn_realtime.py --task "$dpcrn_task" \
-        --library build/libpuresound_dpcrn.dylib --pytorch --repeats 3 --seconds 6
-done
-```
+### Exporting your own checkpoint with these options
 
-### INT8 live streaming comparison
+The released files were made with these `export` flags. Use them for a
+compatible custom checkpoint:
 
-This run compared the released Model Zoo `flash` dynamic INT8 ONNX graph with
-standard FP32 ONNX and native FP32. It used an Apple M4 with ONNX Runtime 1.26.0,
-releasing 160 samples every 10 ms. Each model used the same audio across three
-six-second rounds with rotated backend order, yielding 1,680 timed hops per
-backend after warm-up. Both ONNX graphs used one intra-op thread.
-
-Latency columns show median / P99 in ms. Speedups use the median.
-
-| Model | Standard FP32 ONNX | `flash` INT8 ONNX | Native FP32 | Native vs INT8 |
-|---|---:|---:|---:|---:|
-| NS Mamba v1 | 2.60 / 4.55 | 2.71 / 4.91 | 1.08 / 1.94 | 2.51× |
-| NS Mamba v2 | 2.66 / 4.66 | 2.76 / 4.88 | 0.98 / 1.92 | 2.80× |
-| NS Mamba v3 | 3.75 / 5.60 | 3.61 / 5.72 | 1.38 / 2.75 | 2.62× |
-| VI v8 | 2.81 / 4.05 | 2.35 / 4.35 | 1.29 / 2.43 | 1.82× |
-| VI curriculum-v1 | 2.12 / 3.88 | 2.35 / 4.47 | 1.42 / 2.43 | 1.66× |
-| VI curriculum-v2 | 3.23 / 5.68 | 3.19 / 5.32 | 1.19 / 2.66 | 2.67× |
-
-All paths emitted their first hop at packet four with 480 samples of
-look-ahead. The maximum absolute waveform error of each INT8 model versus
-standard FP32 ONNX ranged from `2.12e-3` to `1.28e-2`.
+| Flag | Produces |
+|---|---|
+| `--optimization portable` | the CPU-friendly frame graph (fixed batch of one), standard ONNX operators only |
+| `--optimization cpu --native-library <lib>` | the same, plus the `.native.onnx` companion (Mamba models only) |
+| `--frame-block-hops 16` (or `32`) | the `.block.onnx` companion (float graphs with look-ahead, no auxiliary or deep-filter outputs) |
+| `--quantize int8` / `int8-per-channel` | the `flash` int8 graph; per-channel gives each output channel its own scale, which the wide VI model needs |
 
 ```bash
-for dpcrn_task in noise_suppression voice_isolation; do
-    uv run python model_zoo/benchmark_dpcrn_realtime.py --task "$dpcrn_task" \
-        --library build/libpuresound_dpcrn.dylib --int8 --repeats 3 --seconds 6
-done
-```
-
-### NS single-hop measurements
-
-The Apple M4 run used ONNX Runtime 1.26.0 and three 12-second rounds, with 160
-samples per 10 ms release and rotated backend order. After excluding startup
-and the first 40 hops of each round, each model and backend had 3,480 timed
-hops. The latency columns compare the original native SSM with native PCM.
-
-| NS model | Median ms | Speedup vs native SSM | Speedup vs standard ONNX | P99 ms |
-|---|---:|---:|---:|---: |
-| Mamba v1 | 2.22 → 0.92 | 2.42× | 2.89× | 4.07 → 1.89 |
-| Mamba v2 | 2.42 → 1.05 | 2.31× | 2.68× | 4.16 → 1.95 |
-| Mamba v3 | 3.22 → 1.43 | 2.25× | 2.46× | 5.04 → 2.71 |
-
-Per-round median speedups over native SSM ranged from 1.50–2.59× for v1,
-2.23–2.63× for v2 and 1.94–2.39× for v3.
-All paths emitted their first hop at packet four with 480 samples of look-ahead.
-The maximum absolute waveform error versus either reference was `1.79e-7`.
-
-A second v3 campaign rotated native SSM, native PCM, and an alternate worker
-handoff across three more 12-second rounds. The selected PCM path ran 2.34×
-faster than native SSM at the median, with per-round speedups of 2.20–2.40×.
-P99 fell from 4.97 to 2.81 ms. The alternate handoff let the caller claim work
-the helper had yet to start and recorded a P99 of 2.76 ms. The runtime retains
-the original handoff.
-
-### Prior VI measurements
-
-At a 10 ms cadence, the selected curriculum-v2 pipeline measured 1.67–1.80×
-median speedup versus portable ONNX across two Apple M4 campaigns. Compared with
-its previous native PCM version, P99 moved from 3.01/3.15 ms to 3.06/3.21 ms
-across 5,920 measured hops per path.
-The later FP32 in-place recurrent GEMV trial stayed within waveform tolerance,
-with a maximum absolute difference of `1.19e-7` against the selected runtime
-across 9,840 measured hops per path. The runtime retains its original recurrent
-GEMV implementation.
-
-## CPU optimization for DPCRN and DPCRN-Mamba
-
-`export --optimization portable` fixes batch size to one and keeps the recurrent
-blocks in frequency-major layout, using standard ONNX operators. `cpu` also
-exports a sibling `model.native.onnx` with a fused FP32 Mamba state-update/readout
-operator. Both reuse the checkpoint and state ports and add no buffering delay.
-The portable path supports an intra LSTM with either a one-layer inter LSTM,
-Mamba, or Mamba-context. The inter LSTM advances all frequency positions together
-with one combined input/hidden projection and standard ONNX gate operations;
-the intra frequency LSTM retains its trained bidirectional recurrence.
-The native companion option requires a Mamba inter path.
-
-Build the optional library on Linux or macOS, then export:
-
-```bash
-uv run python -m puresound.streaming.native.build \
-    --output /path/to/libpuresound_ssm.so
 uv run python egs/voice_isolate/scripts/streaming_onnx.py export \
     egs/noise_suppression/config/infer_dpcrn_mamba_wide.yaml \
     egs/noise_suppression/pretrained_ckpt/dpcrn_mamba_v3.ckpt \
     /path/to/v3.onnx --dry-blend 1.0 --optimization cpu \
-    --native-library /path/to/libpuresound_ssm.so
-uv run python egs/voice_isolate/scripts/streaming_onnx.py benchmark \
-    /path/to/v3.onnx --provider cpu --native-ssm required \
-    --native-library /path/to/libpuresound_ssm.so \
-    --input_audio puresound/web/static/samples/noisy-speech.wav \
-    --warmup 2 --repeats 3
+    --native-library build/libpuresound_ssm.so --frame-block-hops 16
 ```
 
-The build requires a C++17 compiler (`CXX`, else `g++` on Linux and `clang++`
-on macOS) and performs no downloads. On x86-64 it is compiled for the baseline
-ISA and picks its AVX2 or AVX-512 kernel when loaded, so one build runs on any
-x86-64 Linux host with a compatible C library. On arm64 (Apple Silicon, or
-aarch64 Linux) NEON is the baseline; on an Apple M4 the native companion took
-7-11% less time end to end than the portable graph for NS v1-v3. Rebuilding replaces the file atomically, so running sessions keep the
-copy they loaded.
-Only the fused kernel uses reassociated FP32 arithmetic, so small numerical
-differences are expected. The primary ONNX is portable and needs no compiler or
-custom library. Browser/WASM deployments use that primary graph; use the normal
-web asset builder to prepare its manifest.
-
-```python
-from puresound.streaming import StreamingOrt
-
-runtime = StreamingOrt("/path/to/v3.onnx", provider="cpu",
-                       native_library="/path/to/libpuresound_ssm.so",
-                       native_ssm="required")
-print(runtime.execution_path, runtime.native_ssm_enabled)
-```
-
-`native_ssm="auto"` (default) uses the companion for a CPU session with a
-specified library. `off` skips this companion, and `required` raises if native
-SSM cannot load. The standard ONNX handles fallback when the Apple Silicon
-full-frame path is unavailable or disabled.
-`PURESOUND_ORT_SSM_LIBRARY` supplies the library to Python facade/web-server
-sessions as well. There is no compilation during inference. Deploy the primary
-ONNX, its JSON, and its sibling native ONNX together; the manifest records no
-machine-specific library path. Optimized CPU manifests recommend one intra-op
-thread, overridable with `intra_op_num_threads` or CLI `--threads`.
-
-The benchmark reports the actual selected graph, native status, thread count,
-median RTF and repeat values. It measures STFT, model, overlap-add and flush,
-excluding session load and warmup. Algorithmic latency remains 52–62 ms for v3.
-All six DPCRN streaming model-zoo releases use the portable optimization by
-default. The three NS Mamba releases also include native companions. `load_model`
-uses the portable graph without a library, and selects native CPU execution when
-`PURESOUND_ORT_SSM_LIBRARY` points to a compatible local build.
-
-Re-export and validate the entire catalog, updating its SHA256 values in place:
+Export checks every companion against the frame graph before writing it. For
+int8 it only checks that the output stays finite and within a loose bound, and
+records the measured error in the manifest. That bound says nothing about
+quality, so score an int8 export again before shipping it. To re-export and
+re-validate the whole catalog, updating its SHA256 values:
 
 ```bash
-uv run python model_zoo/reexport.py --native-library /path/to/libpuresound_ssm.so
+uv run python model_zoo/reexport.py --native-library build/libpuresound_ssm.so
 uv run python sdk/web/tools/build_assets.py
 ```
-
-### int8 quantization
-
-`export --quantize int8` (with `--optimization portable` or `cpu`) stores the
-LSTM and matrix-product weights as int8 and quantizes their activations at run
-time, in both the primary graph and the native companion. Export still validates
-the float graph strictly first. It then checks only that the int8 graph is finite
-and within a sanity bound, and records the measured error in the manifest's
-`quantization` section. That bound does not decide quality: int8 output shifts
-with any change to the graph or kernel, so gate every int8 export again.
-`--quantize int8-per-channel` gives each output channel of a weight its own scale:
-the same operators and size, a finer fit; the wide voice-isolation graph needs
-it to stay inside the bound. Every DPCRN model in the catalog ships its int8 graph
-as the `flash` variant (`--variant flash`). INT8 speed depends on the CPU and
-model. The [live streaming comparison](#int8-live-streaming-comparison) gives
-the per-hop results for Apple M4.
 
 ## Supported configuration
 
@@ -575,9 +468,3 @@ tail = runtime.flush()
 It carries a NumPy transcription of the dry blend and the onset guard;
 `test/streaming/test_sdk_runtime.py` pins it bit-identical to the library
 runtime.
-
-## Notes
-
-- The ONNX model is feature-frame only; audio STFT and iSTFT are intentionally
-  outside the graph.
-- The runtime supports waveform streaming with batch size 1.
