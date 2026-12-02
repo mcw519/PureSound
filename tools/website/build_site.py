@@ -29,7 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from site_benchmarks import SCHEMA_VERSION, merge  # noqa: E402
+from site_benchmarks import SCHEMA_VERSION, fill_titles, merge  # noqa: E402
 from site_benchmarks import render as benchmarks  # noqa: E402
 from site_chrome import REPO_ROOT, STATIC, copy_assets  # noqa: E402
 from site_markdown import Links  # noqa: E402
@@ -126,6 +126,8 @@ def main() -> None:
     history = (json.loads(history_path.read_text(encoding="utf-8")) if history_path.is_file()
                else {"schema_version": SCHEMA_VERSION, "runs": []})
     history = merge(history, [json.loads(path.read_text(encoding="utf-8")) for path in args.add], args.keep)
+    # Runs recorded before records carried a title get one from the history, where it is checked out.
+    history = fill_titles(history, lambda *args: _git("log", *args))
     build(args.out, history, repository=args.repository or history.get("repository") or repository(),
           revision=args.revision or revision(), device=args.device)
     print(f"{len(history['runs'])} benchmark runs -> {args.out}")

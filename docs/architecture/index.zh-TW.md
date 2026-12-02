@@ -209,9 +209,15 @@ SHA-256。權重與 ONNX 檔留在各 recipe 的 `pretrained_ckpt/`。catalog �
 - **驗證** —— `puresound models validate` 檢查每個路徑、hash、manifest 與 ONNX
   輸入/輸出名稱；測試套件也以同樣方式驗證儲存庫內的 catalog。
 - **效能量測** —— `puresound models benchmark`（`puresound.inference.benchmark`）
-  以單執行緒、透過 `load_model(...).infer()` 執行每個串流 artifact，回報即時率、冷啟動
-  時間與實際執行的圖。CI 在每次合併進 `main` 後與每週一次，於 Linux、macOS、Windows
-  上執行它，並把趨勢加進專案網站。
+  用兩種方式量每個串流 artifact，全部限定 ONNX Runtime 單執行緒，版本與機器之間才比得了：
+  逐幀（`stream`：每次 `open_stream()` 呼叫送一個 10 ms hop，即時通話的跑法）與整句
+  （`clip`：`load_model(...).infer()`，浮點模型的多幀合併圖會把多個 hop 一起算）。有多幀
+  合併圖的整句量測另外附一列 `parallel` 參考值，也就是多幀合併圖用它自己的執行緒數
+  （最多 4 個）時的速度，即應用程式呼叫 `infer()` 實際得到的。它回報即時率、每秒音訊
+  的 CPU 時間、冷啟動時間與實際執行的圖；除了可攜圖，也會量有提供程式庫的 native 引擎
+  （`--native-ssm-library`、`--native-frame-library`）。CI 在每次合併進 `main` 後與
+  每週一次，於 Linux、macOS、Windows 上執行它，並編譯各平台支援的 native 引擎，把趨勢
+  加進專案網站。
 - **專案網站** —— `tools/website/build_site.py` 從這個儲存庫產生網站，由 CI 發佈到
   `gh-pages` 分支：首頁有可在瀏覽器裡比較處理前後的播放器，README 成為入門指南，
   catalog 成為可篩選、可下載的模型列表，每張模型卡都有中英兩種語言，試用頁以

@@ -33,8 +33,9 @@ def markdown(site):
     return sys.modules["site_markdown"]
 
 
-def _record(revision, system, created_at, rtf, *, description="A model."):
-    return {
+def _record(revision, system, created_at, rtf, *, description="A model.", stream=None):
+    """A benchmark record; with ``stream``, also frame-by-frame rows and a native one, as now."""
+    record = {
         "schema_version": 1,
         "created_at": created_at,
         "revision": revision,
@@ -56,6 +57,25 @@ def _record(revision, system, created_at, rtf, *, description="A model."):
              "int8_relative_error": 0.0123 if system == "Linux" else 0.31},
         ],
     }
+    if stream is not None:
+        record.update(schema_version=2, title="#9 perf: faster frames <fast>", trigger="push")
+        for item in record["results"]:
+            item.update(mode="clip", engine="portable", parallel=False, cpu_per_audio=item["rtf"],
+                        frame_block_hops=32 if item["variant"] == "default" else 0,
+                        frame_block_intra_op_threads=1)
+        record["results"] += [
+            {"model_id": "ns-model", "variant": "default", "engine": "portable", "mode": "clip", "parallel": True,
+             "rtf": rtf / 2, "cpu_per_audio": rtf * 1.5, "intra_op_threads": 1, "frame_block_hops": 32,
+             "frame_block_intra_op_threads": 4, "latency_ms": 30.0},
+            {"model_id": "ns-model", "variant": "default", "engine": "portable", "mode": "stream", "parallel": False,
+             "rtf": stream, "cpu_per_audio": stream, "intra_op_threads": 1, "latency_ms": 30.0},
+            {"model_id": "ns-model", "variant": "flash", "engine": "portable", "mode": "stream", "parallel": False,
+             "rtf": stream * 0.8, "cpu_per_audio": stream * 0.8, "intra_op_threads": 1, "latency_ms": 30.0,
+             "int8_relative_error": 0.0123},
+            {"model_id": "ns-model", "variant": "default", "engine": "native-frame", "mode": "stream",
+             "parallel": False, "rtf": stream / 3, "cpu_per_audio": stream / 2, "intra_op_threads": 1, "latency_ms": 30.0},
+        ]
+    return record
 
 
 @pytest.fixture(scope="module")
@@ -65,8 +85,12 @@ def built(site, bench, tmp_path_factory):
     payload = tmp_path_factory.mktemp("device")
     (payload / "catalog.json").write_text(json.dumps({"version": "x", "files": {}, "models": [
         {"id": "noise-suppression-dpcrn-mamba-v2", "manifest": "assets/ns.json", "model": "assets/ns.onnx"}]}))
+    # An older run from before modes were measured, then a run with both modes and a native engine.
     history = bench.merge({}, [_record("abc1234def", "Linux", "2026-10-01T00:00:00+00:00", 0.62),
-                               _record("abc1234def", "Windows", "2026-10-01T00:00:00+00:00", 0.31)], keep=10)
+                               _record("abc1234def", "Windows", "2026-10-01T00:00:00+00:00", 0.31),
+                               _record("bcd2345efa", "Linux", "2026-10-08T00:00:00+00:00", 0.62, stream=0.2),
+                               _record("bcd2345efa", "Windows", "2026-10-08T00:00:00+00:00", 0.31, stream=0.25)],
+                          keep=10)
     site.build(out, history, repository=REPOSITORY, revision="abc1234def", device=payload)
     return out
 
@@ -98,6 +122,51 @@ def test_the_oldest_runs_drop_off_and_the_newest_cards_win(bench):
     assert [run["revision"] for run in history["runs"]] == ["rev2", "rev3", "rev4"]
     assert history["models"]["ns-model"]["description"] == "as of day 4"
     assert history["repository"] == REPOSITORY
+
+
+def test_a_run_keeps_its_title_and_trigger_and_old_results_read_as_whole_clip(bench):
+    history = bench.merge({}, [_record("old", "Linux", "2026-10-01T00:00:00+00:00", 0.3),
+                               _record("new", "Linux", "2026-10-02T00:00:00+00:00", 0.3, stream=0.2)], keep=10)
+    old, new = history["runs"]
+    assert {(i["mode"], i["engine"]) for i in old["platforms"]["linux"]["results"]} == {("clip", "portable")}
+    assert new["title"] == "#9 perf: faster frames <fast>" and new["trigger"] == "push"
+    assert ("stream", "native-frame") in {(i["mode"], i["engine"]) for i in new["platforms"]["linux"]["results"]}
+    assert "title" not in old
+
+
+@pytest.mark.parametrize("message, head, title", [
+    ("Merge pull request #27 from me/branch\n\nperf: the PR title\n", None, "#27 perf: the PR title"),
+    # GitHub leaves the body empty when the PR has no description: its first commit names it.
+    ("Merge pull request #27 from me/branch\n", "perf: first commit\nfix: second\n", "#27 perf: first commit"),
+    ("fix(ci): a direct commit\n\nbody", None, "fix(ci): a direct commit"),
+    ("", None, None),
+])
+def test_a_revision_title_names_the_pull_request(bench, message, head, title):
+    from puresound.inference.benchmark import revision_title
+
+    assert bench.revision_title(message, head) == revision_title(message, head) == title
+
+
+def test_runs_without_a_title_get_one_from_git(bench):
+    history = bench.merge({}, [_record("abc", "Linux", "2026-10-01T00:00:00+00:00", 0.3)], keep=10)
+    logs = {("-1", "--format=%B", "abc"): "Merge pull request #5 from me/x\n",
+            ("--reverse", "--format=%s", "abc^1..abc^2"): "feat: five\n"}
+    bench.fill_titles(history, lambda *args: logs.get(args))
+    assert history["runs"][0]["title"] == "#5 feat: five"
+
+
+def test_a_chart_draws_the_first_run_and_the_latest_six(bench, markdown):
+    records = [_record(f"r{day:02d}cafe0000", "Linux", f"2026-10-{day:02d}T00:00:00+00:00", 0.1 * day, stream=0.01 * day)
+               for day in range(1, 11)]
+    history = bench.merge({}, records, keep=200)
+    assert len(history["runs"]) == 10  # the history keeps every run; only the chart is trimmed
+    page = bench.render(history, markdown.Links(repository=REPOSITORY, revision="main"))
+    stream = page.split('id="ns-model"', 1)[1].split('class="mode-view m-clip"', 1)[0]
+    assert stream.count('class="hit"') == bench.CHART_RUNS == 7
+    labels = [f"r{day:02d}cafe" for day in (1, 5, 6, 7, 8, 9, 10)]
+    assert all(f">{label}</text>" in stream for label in labels)
+    assert ">r02cafe</text>" not in stream and ">r04cafe</text>" not in stream
+    assert 'class="axis gap-mark"' in stream and "gap-link" in stream
 
 
 def test_the_int8_bound_is_the_exports(bench):
@@ -221,13 +290,67 @@ def test_benchmarks_carry_cards_filters_and_flags(built):
     assert page.count('class="model-card bench-card is-default"') == 1
     assert 'data-filter="task"' in page and 'data-toggle="p-linux"' in page and 'data-toggle="v-flash"' in page
     # A default artifact over the budget is flagged; the flash one is not held to it.
-    assert '<td class="num p-linux is-over">0.620</td>' in page
-    assert '<td class="num p-linux">0.558</td>' in page
+    assert '<td class="num p-linux is-over" title="CPU time / audio 0.620 · 1 thread">0.620</td>' in page
+    assert '<td class="num p-linux" title="CPU time / audio 0.558 · 1 thread">0.558</td>' in page
     # The flash graph's distance from its float graph, per platform; a broken one is flagged.
     assert '<td class="num p-linux quiet">0.012</td>' in page
     assert '<td class="num p-windows quiet is-over">0.310</td>' in page
     assert 'href="cards/noise-suppression.html"' in page
-    assert json.loads((built / "history.json").read_text())["runs"][0]["revision"] == "abc1234def"
+    assert [run["revision"] for run in json.loads((built / "history.json").read_text())["runs"]] == [
+        "abc1234def", "bcd2345efa"]
+
+
+def test_benchmarks_split_frame_by_frame_from_whole_clip(built):
+    page = _page(built, "benchmarks.html")
+    # Frame by frame is offered first: it is how a live session runs.
+    assert page.index('data-mode="stream"') < page.index('data-mode="clip"')
+    card = page.split('id="ns-model"', 1)[1].split("</article>", 1)[0]
+    stream = card.split('class="mode-view m-stream"', 1)[1].split('class="mode-view m-clip"', 1)[0]
+    clip = card.split('class="mode-view m-clip"', 1)[1]
+    assert '<td class="num p-linux" title="CPU time / audio 0.200 · 1 thread">0.200</td>' in stream
+    assert "0.620" in clip and "0.620" not in stream
+    # The whole-clip view says why flash trails there.
+    assert 'class="mode-note m-clip"' in page and "Flash (int8) has no companion" in page
+
+
+def test_whole_clip_charts_one_thread_and_shows_the_parallel_figure_as_a_reference(built):
+    page = _page(built, "benchmarks.html")
+    clip = page.split('id="ns-model"', 1)[1].split('class="mode-view m-clip"', 1)[1].split("</article>", 1)[0]
+    # The parallel row (0.310 on Linux) is a quiet reference, never held to the budget or charted.
+    reference = clip.split("reference-row", 1)[1].split("</tr>", 1)[0]
+    assert 'up to</span> 4 <span data-i18n="threads">' in reference
+    assert '<td class="num p-linux" title="CPU time / audio 0.930 · 4 threads">0.310</td>' in reference
+    assert "RTF 0.310" not in clip and ",0.310" not in clip
+    chart = clip.split("</svg>", 1)[0]
+    hits = chart.split('class="hit"')[1:]
+    # The older run predates the one-thread rule, and its hover says so; the newer one does not.
+    assert "before whole clips were held to one thread" in hits[0]
+    assert "before whole clips were held to one thread" not in hits[1]
+
+
+def test_benchmarks_list_native_engines_as_their_own_rows(built):
+    page = _page(built, "benchmarks.html")
+    assert 'data-toggle="e-portable"' in page and 'data-toggle="e-native-frame"' in page
+    assert 'data-toggle="e-native-ssm"' not in page
+    stream = page.split('id="ns-model"', 1)[1].split('class="mode-view m-clip"', 1)[0]
+    assert '<tr class="v-default e-native-frame"><td>default · <span data-i18n="native frame">' in stream
+    assert 'class="line c-linux native p-linux v-default e-native-frame"' in stream
+
+
+def test_benchmark_chart_runs_carry_revision_title_and_values_on_hover(built):
+    page = _page(built, "benchmarks.html")
+    stream = page.split('id="ns-model"', 1)[1].split('class="mode-view m-clip"', 1)[0]
+    hits = stream.split('class="hit"')[1:]
+    assert len(hits) == 2
+    older, newer = hits
+    # The tip is markup in an attribute: the title is escaped twice, never live.
+    assert "bcd2345" in newer and "2026-10-08" in newer and "&amp;lt;fast&amp;gt;" in newer
+    assert "merge to main" in newer and "0.200" in newer
+    # The older run predates frame-by-frame rows: its band says so instead of showing nothing.
+    assert "not measured in this run" in older
+    # Without the script, the SVG title is the tooltip.
+    assert "<title>bcd2345\n2026-10-08\n#9 perf: faster frames &lt;fast&gt;" in newer
+    assert "abc1234" in stream and "bcd2345" in stream  # axis labels under the points
 
 
 def test_pages_use_the_playground_assets_under_any_base_path(site, built):
