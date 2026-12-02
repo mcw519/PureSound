@@ -169,6 +169,23 @@ def test_a_chart_draws_the_first_run_and_the_latest_six(bench, markdown):
     assert 'class="axis gap-mark"' in stream and "gap-link" in stream
 
 
+def test_a_point_on_another_cpu_is_ringed_and_its_hover_names_the_cpus(bench, markdown):
+    first = _record("aaa1111", "Linux", "2026-10-01T00:00:00+00:00", 0.3, stream=0.2)
+    second = _record("bbb2222", "Linux", "2026-10-02T00:00:00+00:00", 0.3, stream=0.15)
+    third = _record("ccc3333", "Linux", "2026-10-03T00:00:00+00:00", 0.3, stream=0.15)
+    second["machine"]["cpu"] = third["machine"]["cpu"] = "Intel Xeon <new>"
+    history = bench.merge({}, [first, second, third], keep=10)
+    page = bench.render(history, markdown.Links(repository=REPOSITORY, revision="main"))
+    stream = page.split('id="ns-model"', 1)[1].split('class="mode-view m-clip"', 1)[0]
+    # Only the point where the CPU changed is ringed, once per line on that platform.
+    assert stream.count('class="dot moved c-linux') == 3
+    hits = stream.split('class="hit"')[1:]
+    assert "Linux cpu" in hits[0] and "CPU changed" not in hits[0]
+    assert "Intel Xeon &amp;lt;new&amp;gt;" in hits[1] and "CPU changed" in hits[1]
+    assert "CPU changed" not in hits[2]
+    assert "Linux CPU: Intel Xeon &lt;new&gt; (changed)" in hits[1]
+
+
 def test_the_int8_bound_is_the_exports(bench):
     from puresound.streaming.quantization import INT8_MAX_RELATIVE_ERROR
 

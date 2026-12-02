@@ -63,6 +63,7 @@ CLIP_NOTE = ("Whole clip, one thread: a float model's multi-frame companion batc
              "compare the weights themselves under Frame by frame. The reference rows are what "
              "infer() gives an application, with the companion on its own threads (up to 4); they are "
              "not charted. Hover a run to see whether it predates the one-thread rule.")
+MOVED_NOTE = "the runner had another CPU than at the point before; not comparable across the step"
 NATIVE_FRAME_NOTE = ("Native frame runs the two halves of each hop's recurrent layers on two workers, so its "
                      "CPU time (hover a value) exceeds its RTF: it is not one thread.")
 LEGACY_NOTE = ("Recorded before whole clips were held to one thread: a multi-frame companion, "
@@ -82,6 +83,8 @@ ZH_TW = {
     LEGACY_NOTE: "這次量測在整句推論改成單執行緒以前：模型若有多幀合併圖，最多用了 4 個執行緒。",
     NATIVE_FRAME_NOTE: "native frame 會把每個 hop 的遞迴層拆成兩半、交給兩個 worker 同時算，"
                        "所以它的 CPU 時間（游標移到數值上可看）會高於 RTF，不是單執行緒。",
+    MOVED_NOTE: "空心圈：這次分到的 CPU 跟前一個點不同，前後不能直接比較",
+    "CPU changed": "換了 CPU",
     "reference": "參考", "up to": "最多", "threads": "執行緒",
     "Platforms": "平台", "Variants": "版本", "Engines": "引擎", "Mode": "推論方式",
     "Frame by frame": "逐幀串流", "Whole clip": "整句推論",
@@ -269,9 +272,23 @@ def _line_class(variant: str, engine: str) -> str:
     return ((" alt" if variant != "default" else "") + (" native" if engine != "portable" else ""))
 
 
-def _run_tip(run: dict, model: str, mode: str,
-             configs: list[tuple[str, str]], platforms: list[str]) -> tuple[str, str]:
-    """One run's hover card, as markup and as plain text for the no-script tooltip."""
+def _cpu(run: dict | None, platform: str) -> str | None:
+    return ((run or {}).get("platforms", {}).get(platform) or {}).get("machine", {}).get("cpu")
+
+
+def _moved(run: dict, previous: dict | None, platform: str) -> bool:
+    """Whether this platform's runner has a different CPU than at the point before it."""
+    now, before = _cpu(run, platform), _cpu(previous, platform)
+    return bool(now and before and now != before)
+
+
+def _run_tip(run: dict, model: str, mode: str, configs: list[tuple[str, str]], platforms: list[str],
+             previous: dict | None = None) -> tuple[str, str]:
+    """One run's hover card, as markup and as plain text for the no-script tooltip.
+
+    It names each platform's CPU: hosted runners are drawn from several CPU
+    models, and a point on another CPU is not comparable with the one before.
+    """
     trigger = TRIGGERS.get(run.get("trigger") or "")
     head = f'<div class="tip-head"><b class="mono">{esc(run["revision"][:7])}</b> · {esc(run["created_at"][:10])}'
     head += f" · {t(trigger)}</div>" if trigger else "</div>"
@@ -289,6 +306,18 @@ def _run_tip(run: dict, model: str, mode: str,
                          f"{'' if engine == 'portable' else ' ' + engine}: {float(item['rtf']):.3f}")
     body = (f'<table>{"".join(rows)}</table>' if rows
             else f'<p class="quiet">{t("not measured in this run")}</p>')
+    machines = []
+    for platform in platforms:
+        cpu = _cpu(run, platform)
+        if not cpu:
+            continue
+        moved = _moved(run, previous, platform)
+        flag = f' <b class="tip-moved">{t("CPU changed")}</b>' if moved else ""
+        machines.append(f'<li class="p-{platform}"><i class="swatch c-{platform}" aria-hidden="true"></i>'
+                        f'{esc(cpu)}{flag}</li>')
+        plain.append(f"{LABELS.get(platform, platform)} CPU: {cpu}" + (" (changed)" if moved else ""))
+    if machines:
+        body += f'<ul class="tip-machines">{"".join(machines)}</ul>'
     if mode == "clip" and rows and _legacy(run):
         body += f'<p class="quiet">{t(LEGACY_NOTE)}</p>'
         plain.append(LEGACY_NOTE)
@@ -353,11 +382,17 @@ def _chart(runs: list[dict], model: str, mode: str, configs: list[tuple[str, str
             path = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in points_drawn)
             parts.append(f'<polyline class="{line}" points="{path}"/>')
             for i, v in points:
-                parts.append(f'<circle class="dot c-{platform} {tags}" cx="{x(i):.1f}" cy="{y(v):.1f}" r="2.75"/>')
+                # A ring where this platform's runner came with another CPU than the point before.
+                if i > 0 and _moved(runs[i], runs[i - 1], platform):
+                    parts.append(f'<circle class="dot moved c-{platform} {tags}" cx="{x(i):.1f}" '
+                                 f'cy="{y(v):.1f}" r="4"/>')
+                else:
+                    parts.append(f'<circle class="dot c-{platform} {tags}" cx="{x(i):.1f}" '
+                                 f'cy="{y(v):.1f}" r="2.75"/>')
     # One hover band per run, over the whole plot height: its revision, date, title and values.
     band = plot / max(1, len(runs)) if len(runs) > 1 else plot
     for i, run in enumerate(runs):
-        markup, plain = _run_tip(run, model, mode, configs, platforms)
+        markup, plain = _run_tip(run, model, mode, configs, platforms, runs[i - 1] if i else None)
         x0 = max(left, x(i) - band / 2)
         x1 = min(width - right, x(i) + band / 2)
         parts.append(f'<rect class="hit" x="{x0:.1f}" y="{top}" width="{x1 - x0:.1f}" height="{base - top}" '
@@ -524,6 +559,14 @@ CSS = """
 .chart .line.alt.native { stroke-dasharray: 7 3 1.5 3; }
 .chart .tick { stroke: var(--line-strong); stroke-width: 1; }
 .chart .gap-mark { font-size: 13px; }
+/* Two classes beyond .dot.c-*, so the hollow fill wins wherever the rules sit. */
+.chart .dot.moved.c-linux { fill: var(--canvas); stroke: var(--linux); stroke-width: 1.75; }
+.chart .dot.moved.c-macos { fill: var(--canvas); stroke: var(--macos); stroke-width: 1.75; }
+.chart .dot.moved.c-windows { fill: var(--canvas); stroke: var(--windows); stroke-width: 1.75; }
+.chart-tip .tip-machines { margin: 6px 0 0; padding: 6px 0 0; list-style: none; border-top: 1px solid var(--line);
+  color: var(--ink-2); }
+.chart-tip .tip-moved { color: var(--bad); font-weight: 500; }
+.swatch.ring { width: 8px; height: 8px; border: 1.75px solid var(--ink-2); border-radius: 50%; background: none; }
 .chart .axis-caption { fill: var(--ink-3); font-size: 10.5px; }
 .chart .hit { fill: transparent; cursor: crosshair; }
 .chart .hit:hover { fill: var(--ink); fill-opacity: 0.06; }
@@ -719,7 +762,7 @@ def render(history: dict, links: Links) -> str:
 <div class="model-grid bench" id="grid">{cards or f'<div class="empty-state">{t("No runs yet.")}</div>'}
 <div class="empty-state" id="no-match" hidden>{t("No models match these filters.")}</div></div>
 {summary}
-<p class="footnote">{t("Measured by")} <code>puresound models benchmark</code> · <span class="swatch dash" aria-hidden="true"></span> {t("flash dashed")} · <span class="swatch dot" aria-hidden="true"></span> {t("native dotted")}</p>
+<p class="footnote">{t("Measured by")} <code>puresound models benchmark</code> · <span class="swatch dash" aria-hidden="true"></span> {t("flash dashed")} · <span class="swatch dot" aria-hidden="true"></span> {t("native dotted")} · <span class="swatch ring" aria-hidden="true"></span> {t(MOVED_NOTE)}</p>
 <p class="footnote">{t(NATIVE_FRAME_NOTE)}</p>"""
     return page(title="Benchmarks", active="benchmarks.html", body=body, repository=links.repository,
                 extra_css=CSS + variant_rules, extra_js=FILTER_SCRIPT + TOGGLES, zh=ZH_TW)
