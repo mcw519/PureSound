@@ -97,6 +97,85 @@ To embed a released model in another project without installing PureSound, use
 the standalone runtime in [`sdk/python`](sdk/python/README.md): it needs only
 NumPy, ONNX Runtime, the ONNX file and its JSON manifest.
 
+## Apple Silicon (M-series Macs)
+
+PureSound runs on M1–M4 Macs as arm64 code, without Rosetta. The `cpu` extra
+installs the arm64 ONNX Runtime, which also includes CoreML:
+
+```bash
+uv sync --locked --group dev --extra cpu
+uv run puresound providers   # lists CoreMLExecutionProvider and CPUExecutionProvider
+```
+
+With `--provider auto`, each model gets the faster backend. The streaming models
+(voice isolation, noise suppression) run on the CPU, because CoreML's per-call
+overhead outweighs a 10 ms frame: on an M4 every DPCRN ran 1.7–4.7× slower
+under CoreML. Speaker verification runs on CoreML. Ask for one explicitly with
+`--provider cpu` or `--provider coreml` (`mps` is an alias for CoreML).
+
+**What "native engine" means.** By default every model runs through ONNX
+Runtime. ONNX Runtime is a general-purpose engine that reads a model's `.onnx`
+file and runs it on any platform. That generality costs time on every call,
+and a live stream makes a call every 10 ms. The native engine is an optional
+alternative for Apple Silicon: a small C++ library that you compile on your own
+Mac. It does the same computation for each hop (the 10 ms of audio a stream
+advances per call) with kernels written for these models and Apple's Accelerate
+framework.
+
+- **No separate model:** it reads the weights from the same `.onnx` file and
+  checks the file's hash.
+- **Same output:** its waveform matches ONNX Runtime within the parity
+  tolerance. On an M4 the largest difference was 3×10⁻⁷.
+- **Faster:** on an M4 it handled a hop 1.8–3.5× faster than ONNX Runtime.
+- **Optional:** without it, everything below still runs on the portable ONNX
+  graph.
+
+It needs macOS 14 or newer and the Xcode command line tools
+(`xcode-select --install`). Build it once, then point PureSound at it:
+
+```bash
+uv run python -m puresound.streaming.native.build --dpcrn-frame \
+  --output build/libpuresound_dpcrn.dylib
+export PURESOUND_DPCRN_FRAME_LIBRARY="$PWD/build/libpuresound_dpcrn.dylib"
+```
+
+It covers the default (float) variants of the released voice-isolation models
+and of noise suppression v1–v3; `flash` (int8) artifacts always use ONNX
+Runtime. Feed a stream one hop at a time:
+
+```python
+import numpy as np
+import soundfile as sf
+from puresound.inference import load_model
+
+runtime = load_model("voice-isolate-dpcrn-curriculum-v1", provider="cpu")
+stream = runtime.open_stream()
+audio, rate = sf.read("input.wav", dtype="float32")
+hop = runtime.hop_length  # 160 samples = 10 ms at 16 kHz
+chunks = [stream.process_samples(audio[i:i + hop]) for i in range(0, len(audio), hop)]
+chunks.append(stream.flush())
+sf.write("output.wav", np.concatenate(chunks), rate)
+print("native engine:", stream.native_vi_frame_enabled or stream.native_mamba_frame_enabled)
+```
+
+Without the variable, or on a Mac it cannot load on, the same code runs the
+portable ONNX graph. `puresound infer` on a whole file already batches frames,
+so it gains little from the native engine.
+
+The native engine splits each hop over two cores. Whether the `flash` (int8)
+variant pays off depends on the chip. On an M4, ONNX Runtime runs float matrix
+products on its matrix unit (SME), so flash is no faster than the default
+variant; on GitHub's M1 runners it has measured faster. Measure on your own Mac
+and compare the `stream` rows:
+
+```bash
+uv run puresound models benchmark --mode stream \
+  --native-frame-library build/libpuresound_dpcrn.dylib
+```
+
+The [DPCRN streaming notes](docs/usage/streaming/dpcrn_onnx.md#apple-silicon-single-hop-dpcrn)
+have the measurements and the fused NS path.
+
 ## Train a model
 
 Each recipe under `egs/` is run from its own directory, because a recipe's data

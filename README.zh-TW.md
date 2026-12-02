@@ -95,6 +95,74 @@ uv run puresound web
 [`sdk/python`](sdk/python/README.zh-TW.md) 的獨立 runtime：只需要 NumPy、ONNX
 Runtime、ONNX 檔與它的 JSON manifest。
 
+## Apple Silicon（M 系列 Mac）
+
+PureSound 可以直接在 M1–M4 的 Mac 上執行。`cpu` extra 會安裝 arm64 版的 ONNX Runtime，
+裡面已經包含 CoreML：
+
+```bash
+uv sync --locked --group dev --extra cpu
+uv run puresound providers   # 會列出 CoreMLExecutionProvider 與 CPUExecutionProvider
+```
+
+用 `--provider auto` 時，每個模型會自動選比較快的後端。串流模型（人聲分離、雜訊抑制）
+跑在 CPU 上，因為 CoreML 每次呼叫的開銷比 10 ms 一幀的計算還大：在 M4 上每個 DPCRN
+用 CoreML 都慢了 1.7–4.7 倍。語者驗證則跑在 CoreML 上。要指定後端時可以用
+`--provider cpu` 或 `--provider coreml`（`mps` 是 CoreML 的別名）。
+
+**什麼是 native 引擎。** 預設情況下，每個模型都透過 ONNX Runtime 執行。ONNX Runtime 是
+通用的推論引擎，讀進模型的 `.onnx` 檔後可以在任何平台上執行。但通用也代表每次呼叫都有額外
+開銷，而即時串流每 10 ms 就要呼叫一次。native 引擎是 Apple Silicon 專用的選用替代方案：
+一個在你自己的 Mac 上編譯的小型 C++ 程式庫，用替這些模型手寫的運算核心和 Apple 的 Accelerate
+框架，完成每個 hop（串流每次呼叫往前推進的 10 ms 音訊）的同一套計算。
+
+- **不用另外下載模型**：它直接從同一個 `.onnx` 檔讀權重，並檢查檔案的雜湊值。
+- **結果一樣**：輸出波形跟 ONNX Runtime 的差距在一致性檢查的容許範圍內；在 M4 上量到的最大差距是 3×10⁻⁷。
+- **比較快**：在 M4 上處理一個 hop 比 ONNX Runtime 快 1.8–3.5 倍。
+- **可以不用**：不裝它，下面的範例照樣會用一般的 ONNX 圖執行。
+
+它需要 macOS 14 以上，以及 Xcode 命令列工具（`xcode-select --install`）。編譯一次後，
+用環境變數告訴 PureSound：
+
+```bash
+uv run python -m puresound.streaming.native.build --dpcrn-frame \
+  --output build/libpuresound_dpcrn.dylib
+export PURESOUND_DPCRN_FRAME_LIBRARY="$PWD/build/libpuresound_dpcrn.dylib"
+```
+
+它支援已發布的人聲分離模型與雜訊抑制 v1–v3 的預設（浮點）版本；`flash`（int8）版本一律
+使用 ONNX Runtime。串流時每次送一個 hop：
+
+```python
+import numpy as np
+import soundfile as sf
+from puresound.inference import load_model
+
+runtime = load_model("voice-isolate-dpcrn-curriculum-v1", provider="cpu")
+stream = runtime.open_stream()
+audio, rate = sf.read("input.wav", dtype="float32")
+hop = runtime.hop_length  # 160 個取樣點 = 16 kHz 下的 10 ms
+chunks = [stream.process_samples(audio[i:i + hop]) for i in range(0, len(audio), hop)]
+chunks.append(stream.flush())
+sf.write("output.wav", np.concatenate(chunks), rate)
+print("native engine:", stream.native_vi_frame_enabled or stream.native_mamba_frame_enabled)
+```
+
+沒有設環境變數，或這台 Mac 載入不了引擎時，同一段程式會改跑一般的 ONNX 圖。
+`puresound infer` 處理整個檔案時本來就會把多幀合併計算，用 native 引擎幫助不大。
+
+native 引擎會把每個 hop 拆給兩顆核心同時算。`flash`（int8）版本划不划算要看晶片：
+M4 上 ONNX Runtime 會把浮點矩陣運算交給矩陣運算單元（SME），所以 flash 不會比預設版快；
+在 GitHub 的 M1 機器上，flash 則量到比較快。請在自己的 Mac 上量，並比較 `stream` 那幾列：
+
+```bash
+uv run puresound models benchmark --mode stream \
+  --native-frame-library build/libpuresound_dpcrn.dylib
+```
+
+量測數據與 NS 的整合路徑見
+[DPCRN 串流說明](docs/usage/streaming/dpcrn_onnx.zh-TW.md#apple-silicon-原生-dpcrn-單-hop)。
+
 ## 訓練模型
 
 `egs/` 下的每個 recipe 都要在自己的目錄裡執行，因為 recipe 裡的資料與輸出路徑

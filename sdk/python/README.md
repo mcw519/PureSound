@@ -93,9 +93,10 @@ output = np.concatenate([runtime.process_samples(samples), runtime.flush()])
 print(runtime.frame_block_hops)  # frames handled by the companion since reset
 ```
 
-Use `samples` as mono 16 kHz float32 PCM. The standalone SDK uses standard ONNX
-operators for both paths. See the [runtime guide](../../docs/usage/streaming/dpcrn_onnx.md#frame-blocks-for-files-and-large-chunks)
-for Apple Silicon native options and model-specific measurements.
+Use `samples` as mono 16 kHz float32 PCM. The standalone SDK runs standard ONNX
+only. The compiled speed-ups (native SSM, the Apple Silicon native frame) need
+the full `puresound` package; the [runtime guide](../../docs/usage/streaming/dpcrn_onnx.md#running-faster-on-the-cpu)
+compares them.
 
 ## LiveKit Agent Shape
 
