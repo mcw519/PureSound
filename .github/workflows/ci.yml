@@ -104,10 +104,31 @@ jobs:
 
       # Outside pull requests, each platform adds one point to the project
       # site's benchmarks: same machine and install as the tests, measured after them.
+      # Every artifact is timed frame by frame (stream) and as a whole clip, with
+      # the portable graphs and with each native engine this runner can build:
+      # the SSM custom op on Linux and macOS, the single-hop frame kernels on
+      # Apple Silicon. A library that fails to build only drops its rows.
+      - name: Native engines
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && runner.os != 'Windows' }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/native"
+          uv run --no-sync python -m puresound.streaming.native.build \
+            --output "$RUNNER_TEMP/native/libpuresound_ssm.so" || true
+          if [ "$RUNNER_OS" = macOS ]; then
+            uv run --no-sync python -m puresound.streaming.native.build --dpcrn-frame \
+              --output "$RUNNER_TEMP/native/libpuresound_dpcrn_frame.dylib" || true
+          fi
       - name: Benchmark
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         shell: bash
-        run: uv run --no-sync puresound models benchmark --json "bench/$RUNNER_OS.json"
+        run: |
+          args=()
+          ssm="$RUNNER_TEMP/native/libpuresound_ssm.so"
+          frame="$RUNNER_TEMP/native/libpuresound_dpcrn_frame.dylib"
+          [ -f "$ssm" ] && args+=(--native-ssm-library "$ssm")
+          [ -f "$frame" ] && args+=(--native-frame-library "$frame")
+          uv run --no-sync puresound models benchmark "${args[@]}" --json "bench/$RUNNER_OS.json"
       - name: Upload benchmark
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         uses: actions/upload-artifact@v7
@@ -129,6 +150,10 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@v7
+        with:
+          # The whole history, so runs recorded before records carried a
+          # title still get their commit's title on the benchmark chart.
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0; publishes no major-version tag
       - uses: actions/setup-node@v7
         with:

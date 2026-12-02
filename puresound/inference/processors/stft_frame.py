@@ -89,6 +89,11 @@ class VoiceIsolationRuntime:
         self._stream = None
         self._session = None
         self._session_lock = threading.Lock()
+        #: ONNX Runtime threads for the frame graph and its multi-frame companion,
+        #: or None for the manifest's (the companion then takes up to its own
+        #: count). Set it before the first ``infer``/``open_stream``: the session
+        #: is created once and shared, so a later change has no effect.
+        self.intra_op_num_threads: int | None = None
 
     @property
     def model_id(self) -> str:
@@ -192,6 +197,7 @@ class VoiceIsolationRuntime:
                 postprocess_overrides=plan.postprocess,
                 onset_guard_overrides=plan.onset_guard,
                 session=self._session,
+                intra_op_num_threads=self.intra_op_num_threads if self._session is None else None,
             )
             if self._session is None:
                 self._session = stream.selection

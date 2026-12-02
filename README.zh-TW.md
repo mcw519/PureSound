@@ -76,8 +76,8 @@ uv run puresound infer speaker-verification-ps-spk-v1-1 \
 
 語者驗證會輸出 cosine similarity 與判定結果。
 
-在這台機器上量串流模型的速度。哪個版本比較快取決於 CPU，要在預設版與 `flash` 版之間
-選擇時就用這個：
+在這台機器上量串流模型的速度，分逐幀與整句兩種方式。哪個版本比較快取決於 CPU，要在預設版
+與 `flash` 版之間選擇時就用這個（請比較 `stream` 那幾列）：
 
 ```bash
 uv run puresound models benchmark

@@ -132,6 +132,15 @@ def build_parser() -> argparse.ArgumentParser:
     bench.add_argument("--seconds", type=float, default=10.0, help="clip length per run (default: 10)")
     bench.add_argument("--repeats", type=int, default=3,
                        help="timed runs per artifact after a warm-up run; the median is reported (default: 3)")
+    bench.add_argument("--mode", dest="modes", action="append", choices=("stream", "clip"),
+                       help="stream: one 10 ms hop per call, as a live session; clip: the whole clip "
+                       "through infer(), which may batch hops on several threads (repeatable; default: both)")
+    bench.add_argument("--native-ssm-library", type=Path, metavar="PATH",
+                       help="also measure the native SSM engine with this library "
+                       "(default: PURESOUND_ORT_SSM_LIBRARY)")
+    bench.add_argument("--native-frame-library", type=Path, metavar="PATH",
+                       help="also measure the Apple Silicon native frame engine with this library "
+                       "(default: PURESOUND_DPCRN_FRAME_LIBRARY)")
     bench.add_argument("--json", type=Path, metavar="PATH", help="also write the full record as JSON")
 
     infer = subparsers.add_parser("infer", help="run a catalog model")
@@ -226,10 +235,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(_json_dump(_model_payload(zoo.get(args.model_id), zoo)))
                 return 0
             if args.models_command == "benchmark":
-                from puresound.inference.benchmark import format_table, run_benchmark
+                from puresound.inference.benchmark import (
+                    MODES, format_table, native_libraries, run_benchmark,
+                )
 
                 record = run_benchmark(
                     zoo, models=args.models, variants=args.variants, provider=args.provider,
+                    modes=args.modes or MODES,
+                    native=native_libraries(args.native_ssm_library, args.native_frame_library),
                     seconds=args.seconds, repeats=args.repeats,
                     progress=lambda label: print(f"measuring {label}", file=sys.stderr, flush=True),
                 )

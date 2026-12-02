@@ -239,10 +239,18 @@ recipe's `pretrained_ckpt/`. The catalog is validated by
   and ONNX input/output name; the test suite validates the checked-in
   catalog the same way.
 - **Benchmark** — `puresound models benchmark` (`puresound.inference.benchmark`)
-  runs every streaming artifact through `load_model(...).infer()` on one thread
-  and reports its real-time factor, cold start and the graph it ran. CI runs it
-  on Linux, macOS and Windows after each merge to `main` and weekly, and adds
-  the trend to the project site.
+  times every streaming artifact two ways, all on one ONNX Runtime thread so
+  variants and machines compare: frame by frame (`stream`: one 10 ms hop per
+  `open_stream()` call, as a live session runs) and as a whole clip (`clip`:
+  `load_model(...).infer()`, where a float model's multi-frame companion
+  batches hops). A whole clip with a companion also gets a `parallel`
+  reference row, the companion on its own thread count (up to 4), which is
+  what `infer()` gives an application. It reports the real-time factor, CPU
+  time per audio second, cold start and the graph it ran,
+  with the portable graphs and with each native engine whose library it is
+  given (`--native-ssm-library`, `--native-frame-library`). CI runs it on
+  Linux, macOS and Windows after each merge to `main` and weekly, building the
+  native engines each runner supports, and adds the trend to the project site.
 - **Project site** — `tools/website/build_site.py` builds it from this
   repository and CI publishes it to the `gh-pages` branch: a home page with an
   in-browser before/after player, the README as a guide, the catalog as a

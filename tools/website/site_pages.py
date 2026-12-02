@@ -374,7 +374,7 @@ def _inline(text: str, source: str, links: Links) -> str:
 
 
 def _speed(site: Site, history: dict) -> str:
-    from site_benchmarks import LABELS, _latest_item
+    from site_benchmarks import LABELS, headline_item
 
     runs = history.get("runs") or []
     if not runs:
@@ -390,7 +390,7 @@ def _speed(site: Site, history: dict) -> str:
         model = models[0]
         cells = []
         for platform in platforms:
-            item = _latest_item(latest, model["id"], "default", platform)
+            item = headline_item(latest, model["id"], platform)
             cells.append(f'<td class="num">{float(item["rtf"]):.2f}</td>' if item else '<td class="num quiet">—</td>')
         latency = lookahead_ms(model)
         rows.append(f'<tr><td class="model"><strong>{t(TASKS[task])}</strong><span>{esc(model["id"])}</span></td>'

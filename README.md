@@ -77,8 +77,9 @@ uv run puresound infer speaker-verification-ps-spk-v1-1 \
 
 The speaker-verification call prints the cosine similarity and the verdict.
 
-Measure the streaming models on this machine. Which variant is faster depends on
-the CPU, so this is how to choose between a model's default and `flash` artifacts:
+Measure the streaming models on this machine, frame by frame and as whole clips.
+Which variant is faster depends on the CPU, so this is how to choose between a
+model's default and `flash` artifacts (compare them in the `stream` rows):
 
 ```bash
 uv run puresound models benchmark
