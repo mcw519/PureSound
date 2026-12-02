@@ -132,3 +132,18 @@ def test_the_command_prints_a_table_and_writes_the_record(tmp_path, capsys):
         ("voice-isolate-dpcrn-v8", "flash", "portable", "stream")
     ]
     assert 0 < record["results"][0]["int8_relative_error"] < 0.1
+
+
+@pytest.mark.parametrize("engine, details, engaged", [
+    ("portable", {}, True),
+    ("native-ssm", {"native_ssm": True}, True),
+    ("native-ssm", {"native_ssm": False}, False),
+    ("native-frame", {"native_vi_frame": True}, True),
+    # A whole clip the multi-frame companion ran is not the single-hop engine's figure.
+    ("native-frame", {"native_mamba_frame": True, "frame_block_hops": 992}, False),
+    ("native-frame", {}, False),
+])
+def test_a_native_row_needs_its_engine_to_have_done_the_work(engine, details, engaged):
+    from puresound.inference.benchmark import _engaged
+
+    assert _engaged(engine, details) is engaged

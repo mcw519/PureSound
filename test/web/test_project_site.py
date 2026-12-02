@@ -310,7 +310,7 @@ def test_benchmarks_split_frame_by_frame_from_whole_clip(built):
     assert '<td class="num p-linux" title="CPU time / audio 0.200 · 1 thread">0.200</td>' in stream
     assert "0.620" in clip and "0.620" not in stream
     # The whole-clip view says why flash trails there.
-    assert 'class="mode-note m-clip"' in page and "Flash (int8) has no companion" in page
+    assert 'class="mode-note m-clip"' in page and "flash (int8), which has no companion" in page
 
 
 def test_whole_clip_charts_one_thread_and_shows_the_parallel_figure_as_a_reference(built):
@@ -321,6 +321,9 @@ def test_whole_clip_charts_one_thread_and_shows_the_parallel_figure_as_a_referen
     assert 'up to</span> 4 <span data-i18n="threads">' in reference
     assert '<td class="num p-linux" title="CPU time / audio 0.930 · 4 threads">0.310</td>' in reference
     assert "RTF 0.310" not in clip and ",0.310" not in clip
+    # The reference belongs to whole clips: the frame-by-frame view has none.
+    stream = page.split('id="ns-model"', 1)[1].split('class="mode-view m-clip"', 1)[0]
+    assert "reference-row" not in stream
     chart = clip.split("</svg>", 1)[0]
     hits = chart.split('class="hit"')[1:]
     # The older run predates the one-thread rule, and its hover says so; the newer one does not.
