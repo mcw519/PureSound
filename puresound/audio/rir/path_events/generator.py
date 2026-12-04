@@ -8,8 +8,9 @@ material-first scene.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
+from typing import Any
 
 import numpy as np
 
@@ -20,7 +21,10 @@ from puresound.audio.rir.path_events.directivity import (
     directivity_pressure_gain,
 )
 from puresound.audio.rir.path_events.geometry import (
+    _batch_shoebox_image_paths,
     _ordered_shoebox_image_path,
+    _shoebox_image_position,
+    _shoebox_reflection_orders,
     _validate_shoebox_position,
     apply_scene_object_visibility,
     shoebox_first_image_above_order_distance,
@@ -62,6 +66,7 @@ def generate_shoebox_path_events(
     source_directivity_gain: float = 1.0,
     receiver_directivity_gain: float = 1.0,
     max_order: int = 1,
+    maximum_distance_m: float | None = None,
     edge_corner_policy: str = "exclude",
     boundary_admittance_models: (
         Mapping[str, NormalizedAdmittanceModel] | None
@@ -74,8 +79,12 @@ def generate_shoebox_path_events(
         200.0,
         240.0,
     ),
+    _path_directivity: Callable[[list[float], list[float]], dict[str, Any]] | None = None,
+    _cache_reflections: bool = False,
+    _keep_reflection: Callable[[list[np.ndarray], np.ndarray], bool] | None = None,
+    _use_boundary_filters: bool = False,
 ) -> PathEventSet:
-    """Generate exact ordered shoebox image-source events through ``max_order``."""
+    """Generate ordered shoebox images through an order and optional distance bound."""
     dimensions = np.asarray(
         _finite_float_list("shoebox dimension", dimensions_m), dtype=np.float64
     )
@@ -148,8 +157,30 @@ def generate_shoebox_path_events(
         "diffraction_model": "none",
         "scattering_model": "specular",
     }
+    # This cache is local to one lattice and its fixed frequency grid.
+    reflection_cache = (
+        {} if _cache_reflections and all(
+            type(model) is FirstOrderRelaxationAdmittance for model in admittance_models.values()
+        ) else None
+    )
+    use_boundary_filters = _use_boundary_filters and reflection_cache is not None and (
+        set(admittance_models) == set(SHOEBOX_BOUNDARIES)
+    )
+
+    def make_event(departure_direction_unit, arrival_direction_unit, **fields):
+        directivity = (
+            _path_directivity(departure_direction_unit, arrival_direction_unit)
+            if _path_directivity is not None else {}
+        )
+        return PathEvent(
+            departure_direction_unit=departure_direction_unit,
+            arrival_direction_unit=arrival_direction_unit,
+            **fields,
+            **(shared | directivity),
+        )
+
     events = [
-        PathEvent(
+        make_event(
             event_id=f"{source_id}->{receiver_id}:direct",
             path_type="direct",
             distance_m=direct_distance,
@@ -168,41 +199,47 @@ def generate_shoebox_path_events(
                 admittance_models=[],
             ),
             image_order_xyz=[0, 0, 0],
-            **shared,
         )
     ]
     excluded_degenerate_orders: list[list[int]] = []
     included_edge_or_corner_orders: list[list[int]] = []
-    reflection_orders = sorted(
-        (
-            (nx, ny, nz)
-            for nx in range(-int(max_order), int(max_order) + 1)
-            for ny in range(-int(max_order), int(max_order) + 1)
-            for nz in range(-int(max_order), int(max_order) + 1)
-            if 0 < abs(nx) + abs(ny) + abs(nz) <= int(max_order)
-        ),
-        key=lambda order: (
-            abs(order[0]) + abs(order[1]) + abs(order[2]),
-            order,
-        ),
-    )
-    for image_order in reflection_orders:
-        path = _ordered_shoebox_image_path(
-            source_position_m=source,
-            receiver_position_m=receiver,
-            dimensions_m=dimensions,
-            image_order_xyz=image_order,
-            edge_corner_policy=edge_corner_policy,
+    reflection_orders = _shoebox_reflection_orders(int(max_order))
+    if maximum_distance_m is not None:
+        if not math.isfinite(maximum_distance_m) or maximum_distance_m <= 0.0:
+            raise ValueError("maximum_distance_m must be finite and positive")
+        orders = np.asarray(reflection_orders, dtype=np.int64).reshape(-1, 3)
+        images = _shoebox_image_position(source, dimensions, orders)
+        in_range = np.linalg.norm(images - receiver, axis=1) <= maximum_distance_m
+        reflection_orders = tuple(
+            order for order, keep in zip(reflection_orders, in_range) if keep
         )
+    if _use_boundary_filters and edge_corner_policy == "exclude" and len(reflection_orders) >= 32:
+        paths = _batch_shoebox_image_paths(source, receiver, dimensions, reflection_orders)
+    else:
+        paths = (
+            (order, _ordered_shoebox_image_path(
+                source_position_m=source,
+                receiver_position_m=receiver,
+                dimensions_m=dimensions,
+                image_order_xyz=order,
+                edge_corner_policy=edge_corner_policy,
+            ))
+            for order in reflection_orders
+        )
+    for image_order, path in paths:
         if path is None:
             excluded_degenerate_orders.append(list(image_order))
             continue
         if path["has_edge_or_corner_hit"]:
             included_edge_or_corner_orders.append(list(image_order))
+        if _keep_reflection is not None and not _keep_reflection(
+            path["interaction_points_m"], receiver,
+        ):
+            continue
         boundaries = path["boundaries"]
         distance = float(path["distance_m"])
         events.append(
-            PathEvent(
+            make_event(
                 event_id=(
                     f"{source_id}->{receiver_id}:image:"
                     f"{image_order[0]:+d},{image_order[1]:+d},"
@@ -228,7 +265,7 @@ def generate_shoebox_path_events(
                     for point in path["interaction_points_m"]
                 ],
                 incidence_cosines=path["incidence_cosines"],
-                gain_spectrum=_gain_spectrum(
+                gain_spectrum=None if use_boundary_filters else _gain_spectrum(
                     distance_m=distance,
                     incidence_cosines=path["incidence_cosines"],
                     frequencies_hz=frequencies,
@@ -236,9 +273,9 @@ def generate_shoebox_path_events(
                         admittance_models.get(boundary)
                         for boundary in boundaries
                     ],
+                    reflection_cache=reflection_cache,
                 ),
                 image_order_xyz=list(image_order),
-                **shared,
             )
         )
 
@@ -273,6 +310,7 @@ def generate_scene_shoebox_path_events(
     source_index: int = 0,
     receiver_index: int = 0,
     max_order: int = 1,
+    maximum_distance_m: float | None = None,
     edge_corner_policy: str = "exclude",
     resolve_object_visibility: bool = True,
     object_visibility_tolerance_m: float = 1e-10,
@@ -290,6 +328,8 @@ def generate_scene_shoebox_path_events(
         200.0,
         240.0,
     ),
+    _for_render: bool = False,
+    _support_footprint: SceneObject | None = None,
 ) -> PathEventSet:
     """Adapt a :class:`RoomSceneV2` channel to exact shoebox path events.
 
@@ -297,9 +337,12 @@ def generate_scene_shoebox_path_events(
     object (when ``resolve_object_visibility``); ``"fresnel_kirchhoff"``
     keeps them and attaches a continuous band insertion loss instead
     (``path_events.occlusion``).  A ``speech_human`` source attaches its
-    frequency-dependent directivity as a band gain.
+    frequency-dependent directivity as a band gain. The distance bound, when
+    supplied, only filters shoebox reflections. Direct-path interactions are
+    still evaluated, and support images use the same bound on their own length.
     """
     validate_rir_algorithm(rir_algorithm)
+    render_only = _for_render and rir_algorithm == "v2"
     reflection_frequencies_hz = tuple(reflection_frequencies_hz)
     if occlusion_model not in {"visibility", "fresnel_kirchhoff"}:
         raise ValueError("occlusion_model must be visibility or fresnel_kirchhoff")
@@ -342,6 +385,35 @@ def generate_scene_shoebox_path_events(
     boundary_surface_ids = {
         surface.boundary: surface.surface_id for surface in scene.surfaces
     }
+    banded = source.directivity_id in FREQUENCY_DEPENDENT_DIRECTIVITIES
+    directional = (
+        source.directivity_id != "omnidirectional"
+        or receiver.directivity_id != "omnidirectional"
+    )
+
+    def path_directivity(departure, arrival):
+        return {
+            "source_directivity_gain": (
+                1.0 if banded else directivity_pressure_gain(
+                    source.directivity_id, source.pose.orientation_ypr_deg, departure,
+                )
+            ),
+            "band_gain": (
+                directivity_band_gain(
+                    source.directivity_id, source.pose.orientation_ypr_deg, departure,
+                )
+                if banded else None
+            ),
+            "receiver_directivity_gain": (
+                1.0 if receiver.directivity_id == "omnidirectional"
+                else directivity_pressure_gain(
+                    receiver.directivity_id,
+                    receiver.pose.orientation_ypr_deg,
+                    -np.asarray(arrival, dtype=np.float64),
+                )
+            ),
+        }
+
     event_set = generate_shoebox_path_events(
         dimensions_m=scene.dimensions_m,
         source_position_m=source.pose.position_m,
@@ -354,53 +426,21 @@ def generate_scene_shoebox_path_events(
         source_directivity_id=source.directivity_id,
         receiver_directivity_id=receiver.directivity_id,
         max_order=max_order,
+        maximum_distance_m=maximum_distance_m,
         edge_corner_policy=edge_corner_policy,
         boundary_admittance_models=boundary_admittance_models,
         reflection_frequencies_hz=reflection_frequencies_hz,
+        _path_directivity=path_directivity if directional else None,
+        _cache_reflections=rir_algorithm == "v2",
+        _use_boundary_filters=render_only,
+        _keep_reflection=(
+            (lambda points, target: _support_hit(points[-1], target, _support_footprint) is not None)
+            if render_only and _support_footprint is not None else None
+        ),
     )
-    if (
-        source.directivity_id != "omnidirectional"
-        or receiver.directivity_id != "omnidirectional"
-    ):
-        banded = source.directivity_id in FREQUENCY_DEPENDENT_DIRECTIVITIES
+    if directional:
         event_set = replace(
             event_set,
-            events=[
-                replace(
-                    event,
-                    source_directivity_gain=(
-                        1.0
-                        if banded
-                        else float(
-                            directivity_pressure_gain(
-                                source.directivity_id,
-                                source.pose.orientation_ypr_deg,
-                                event.departure_direction_unit,
-                            )
-                        )
-                    ),
-                    band_gain=(
-                        directivity_band_gain(
-                            source.directivity_id,
-                            source.pose.orientation_ypr_deg,
-                            event.departure_direction_unit,
-                        ).times(event.band_gain)
-                        if banded
-                        else event.band_gain
-                    ),
-                    receiver_directivity_gain=float(
-                        directivity_pressure_gain(
-                            receiver.directivity_id,
-                            receiver.pose.orientation_ypr_deg,
-                            -np.asarray(
-                                event.arrival_direction_unit,
-                                dtype=np.float64,
-                            ),
-                        )
-                    ),
-                )
-                for event in event_set.events
-            ],
             metadata={
                 **event_set.metadata,
                 "source_directivity_model": (
@@ -430,6 +470,7 @@ def generate_scene_shoebox_path_events(
             event_set,
             scene.objects,
             tolerance_m=object_visibility_tolerance_m,
+            _for_render=render_only,
         )
     if include_scene_interactions:
         surface_models = {
@@ -498,6 +539,7 @@ def generate_scene_shoebox_path_events(
         source_index=source_index,
         receiver_index=receiver_index,
         max_order=max_order,
+        maximum_distance_m=maximum_distance_m,
         edge_corner_policy=edge_corner_policy,
         resolve_object_visibility=resolve_object_visibility,
         object_visibility_tolerance_m=object_visibility_tolerance_m,
@@ -506,6 +548,13 @@ def generate_scene_shoebox_path_events(
         rir_algorithm=rir_algorithm,
         boundary_admittance_models=boundary_admittance_models,
         reflection_frequencies_hz=reflection_frequencies_hz,
+        _for_render=render_only,
+        # Nested reflections have a different final leg. The early test can
+        # only use the final leg of the shoebox path at the innermost mirror.
+        _support_footprint=(
+            obstacle if render_only and receiver_support_reflector(mirrored, receiver_list_index) is None
+            else None
+        ),
     )
     specular = 1.0 - float(obstacle.scattering)
     bounced: list[PathEvent] = []
@@ -516,22 +565,30 @@ def generate_scene_shoebox_path_events(
             dtype=np.float64,
         )
         target = np.asarray(event.receiver_position_m, dtype=np.float64)
-        if last[2] <= obstacle.z_max:
-            continue
-        hit = last + (target - last) * (last[2] - obstacle.z_max) / (last[2] - target[2])
-        if not obstacle.contains_xy(hit[:2]):
+        hit = _support_hit(last, target, obstacle)
+        if hit is None:
             continue
         arrival = [
             event.arrival_direction_unit[0],
             event.arrival_direction_unit[1],
             -event.arrival_direction_unit[2],
         ]
-        gain = np.asarray(event.gain_spectrum.values) * math.sqrt(specular) * np.array([
-            locally_reacting_reflection_coefficient(
-                model.normalized_admittance(frequency), abs(arrival[2])
+        spectrum = event.gain_spectrum
+        if spectrum is not None:
+            gain = spectrum.values * math.sqrt(specular) * np.array([
+                locally_reacting_reflection_coefficient(
+                    model.normalized_admittance(frequency), abs(arrival[2])
+                )
+                for frequency in spectrum.frequencies_hz
+            ])
+            spectrum = ComplexPathGainSpectrum(
+                frequencies_hz=list(spectrum.frequencies_hz),
+                real=gain.real.tolist(),
+                imag=gain.imag.tolist(),
+                provenance=f"{spectrum.provenance}; support reflection",
+                quantity=spectrum.quantity,
+                interpolation=spectrum.interpolation,
             )
-            for frequency in event.gain_spectrum.frequencies_hz
-        ])
         bounced.append(
             replace(
                 event,
@@ -554,14 +611,7 @@ def generate_scene_shoebox_path_events(
                     [float(hit[0]), float(hit[1]), float(obstacle.z_max) + 1e-6],
                 ],
                 incidence_cosines=[*event.incidence_cosines, abs(arrival[2])],
-                gain_spectrum=ComplexPathGainSpectrum(
-                    frequencies_hz=list(event.gain_spectrum.frequencies_hz),
-                    real=gain.real.tolist(),
-                    imag=gain.imag.tolist(),
-                    provenance=f"{event.gain_spectrum.provenance}; support reflection",
-                    quantity=event.gain_spectrum.quantity,
-                    interpolation=event.gain_spectrum.interpolation,
-                ),
+                gain_spectrum=spectrum,
                 receiver_directivity_gain=float(
                     directivity_pressure_gain(
                         receiver.directivity_id,
@@ -578,6 +628,7 @@ def generate_scene_shoebox_path_events(
     bounced = apply_scene_object_visibility(
         replace(reflected, events=bounced), [obstacle],
         tolerance_m=object_visibility_tolerance_m,
+        _for_render=render_only,
     ).events
     return replace(
         event_set,
@@ -596,6 +647,13 @@ def generate_scene_shoebox_path_events(
             },
         },
     )
+
+
+def _support_hit(last: np.ndarray, target: np.ndarray, obstacle: SceneObject) -> np.ndarray | None:
+    if last[2] <= obstacle.z_max:
+        return None
+    hit = last + (target - last) * (last[2] - obstacle.z_max) / (last[2] - target[2])
+    return hit if obstacle.contains_xy(hit[:2]) else None
 
 
 #: A receiver this close above an object top rests on it, acoustically.

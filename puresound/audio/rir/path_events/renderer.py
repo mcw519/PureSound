@@ -13,15 +13,19 @@ from collections.abc import Iterable, Mapping
 from typing import Any, Callable
 
 import numpy as np
+from scipy.signal import lfilter
 
 from puresound.audio.rir.physics.impedance.admittance import (
+    FirstOrderRelaxationAdmittance,
     digital_locally_reacting_reflection_filter,
+    first_order_reflection_polynomials,
 )
 from puresound.audio.rir.path_events.band_filter import minimum_phase_band_filter
 from puresound.audio.rir.path_events.fractional_delay import (
     WINDOWED_SINC_HALF_WIDTH,
     causal_wideband_kernel,
     windowed_sinc_kernel,
+    windowed_sinc_taps,
 )
 from puresound.audio.rir.path_events.schema import (
     NormalizedAdmittanceModel,
@@ -135,18 +139,15 @@ def render_path_events(
     # is common on a shoebox.  The models are frozen value-equal
     # dataclasses, so caching on the value is safe.  Scoped to this call so
     # nothing accumulates across scenes.
-    boundary_filters: dict[tuple[Any, float, float], Any] = {}
+    boundary_filters: dict[tuple[Any, float], tuple[np.ndarray, np.ndarray]] = {}
     analog_reflections: dict[tuple[Any, float, tuple[float, ...]], tuple[complex, ...]] = {}
 
     def boundary_filter_for(model, incidence_cosine: float):
-        key = (model, float(incidence_cosine), sample_rate)
+        key = (model, float(incidence_cosine))
         cached = boundary_filters.get(key)
         if cached is None:
-            cached = digital_locally_reacting_reflection_filter(
-                model,
-                incidence_cosine,
-                sample_rate,
-            )
+            response = digital_locally_reacting_reflection_filter(model, incidence_cosine, sample_rate)
+            cached = np.asarray(response.numerator), np.asarray(response.denominator)
             boundary_filters[key] = cached
         return cached
 
@@ -168,16 +169,41 @@ def render_path_events(
         if direct_sample is None:
             raise ValueError("arrival_safe_sinc requires a geometric direct event")
 
-    for event in events:
+    sinc_kernels = {}
+    if direct_sample is not None:
+        sinc_paths = []
+        incidence_by_model: dict[FirstOrderRelaxationAdmittance, set[float]] = {}
+        for index, event in enumerate(events):
+            if not event.visible or event.path_type == "direct":
+                continue
+            delay = event.delay_s * sample_rate
+            whole = math.floor(delay)
+            if whole - direct_sample >= WINDOWED_SINC_HALF_WIDTH:
+                sinc_paths.append((index, whole, delay - whole))
+            if event.gain_spectrum is None:
+                for surface, cosine in zip(event.surface_ids, event.incidence_cosines):
+                    model = admittance_models.get(surface)
+                    if type(model) is FirstOrderRelaxationAdmittance:
+                        incidence_by_model.setdefault(model, set()).add(cosine)
+        for model, angles in incidence_by_model.items():
+            angles = tuple(angles)
+            b, a = first_order_reflection_polynomials(model, np.asarray(angles), sample_rate)
+            boundary_filters.update(((model, angle), (num, den)) for angle, num, den in zip(angles, b, a))
+        if sinc_paths:
+            indices, whole_samples, fractions = zip(*sinc_paths)
+            offsets, kernels = windowed_sinc_taps(np.asarray(fractions))
+            sinc_kernels = {
+                index: (whole + int(offsets[0]), kernel)
+                for index, whole, kernel in zip(indices, whole_samples, kernels)
+            }
+
+    for index, event in enumerate(events):
         if not event.visible:
             continue
         delay = event.delay_s * sample_rate
-        use_safe_sinc = (
-            direct_sample is not None
-            and event.path_type != "direct"
-            and math.floor(delay) - direct_sample >= WINDOWED_SINC_HALF_WIDTH
-        )
-        if include_propagation_delay and (fractional_delay == "windowed_sinc" or use_safe_sinc):
+        if index in sinc_kernels:
+            start, kernel = sinc_kernels[index]
+        elif include_propagation_delay and fractional_delay == "windowed_sinc":
             start, kernel = windowed_sinc_kernel(delay)
             if start < 0:
                 kernel, start = kernel[-start:], 0
@@ -221,38 +247,39 @@ def render_path_events(
                     "every reflection surface in a filtered path requires "
                     "an admittance model"
                 )
-            frequencies = tuple(event.gain_spectrum.frequencies_hz)
-            products = [complex(1.0, 0.0)] * len(frequencies)
-            for model, incidence_cosine in zip(interaction_models, event.incidence_cosines):
-                key = (model, incidence_cosine, frequencies)
-                coefficients = analog_reflections.get(key) if direct_sample is not None else None
-                if coefficients is None:
-                    coefficients = tuple(
-                        locally_reacting_reflection_coefficient(
-                            model.normalized_admittance(frequency), incidence_cosine,
+            if event.gain_spectrum is not None:
+                frequencies = tuple(event.gain_spectrum.frequencies_hz)
+                products = [complex(1.0, 0.0)] * len(frequencies)
+                for model, incidence_cosine in zip(interaction_models, event.incidence_cosines):
+                    key = (model, incidence_cosine, frequencies)
+                    coefficients = analog_reflections.get(key) if direct_sample is not None else None
+                    if coefficients is None:
+                        coefficients = tuple(
+                            locally_reacting_reflection_coefficient(
+                                model.normalized_admittance(frequency), incidence_cosine,
+                            )
+                            for frequency in frequencies
                         )
-                        for frequency in frequencies
-                    )
-                    if direct_sample is not None:
-                        analog_reflections[key] = coefficients
-                products = [product * coefficient for product, coefficient in zip(products, coefficients)]
-            expected_gain = [
-                math.sqrt(event.energy_partition_fraction) * product / float(event.distance_m)
-                for product in products
-            ]
-            maximum_gain_error = float(
-                np.max(
-                    np.abs(
-                        event.gain_spectrum.values
-                        - np.asarray(expected_gain, dtype=np.complex128)
+                        if direct_sample is not None:
+                            analog_reflections[key] = coefficients
+                    products = [product * coefficient for product, coefficient in zip(products, coefficients)]
+                expected_gain = [
+                    math.sqrt(event.energy_partition_fraction) * product / float(event.distance_m)
+                    for product in products
+                ]
+                maximum_gain_error = float(
+                    np.max(
+                        np.abs(
+                            event.gain_spectrum.values
+                            - np.asarray(expected_gain, dtype=np.complex128)
+                        )
                     )
                 )
-            )
-            if maximum_gain_error > tolerance:
-                raise ValueError(
-                    "stored path gain spectrum does not match the supplied "
-                    f"boundary model (maximum error {maximum_gain_error:.3g})"
-                )
+                if maximum_gain_error > tolerance:
+                    raise ValueError(
+                        "stored path gain spectrum does not match the supplied "
+                        f"boundary model (maximum error {maximum_gain_error:.3g})"
+                    )
             local_length = available
             if boundary_tail_limit is not None:
                 local_length = min(
@@ -265,8 +292,8 @@ def render_path_events(
                 interaction_models,
                 event.incidence_cosines,
             ):
-                boundary_filter = boundary_filter_for(model, incidence_cosine)
-                local_signal = boundary_filter.filter_signal(local_signal)
+                b, a = boundary_filter_for(model, incidence_cosine)
+                local_signal = lfilter(b, a, local_signal)
             local_signal = apply_path_filters(event, local_signal)[:available]
             output[start : start + local_signal.size] += (
                 direction_gain
@@ -275,6 +302,8 @@ def render_path_events(
                 * local_signal
             )
         else:
+            if event.gain_spectrum is None:
+                raise ValueError("a path without a gain spectrum requires all boundary models")
             gain = (
                 event.gain_spectrum.constant_real_value()
                 * direction_gain

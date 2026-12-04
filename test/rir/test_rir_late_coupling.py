@@ -21,7 +21,8 @@ from puresound.audio.rir.render.directional_decay import (
     trace_room_energy,
 )
 from puresound.audio.rir.render.high_frequency import fdn as fdn_module
-from puresound.audio.rir.scene.sampling import HybridRIRScene, upgrade_hybrid_scene_to_v2
+from puresound.audio.rir.render.high_frequency import path_event as path_event_module
+from puresound.audio.rir.scene.sampling import HybridRIRScene, PolygonObstacle, upgrade_hybrid_scene_to_v2
 from puresound.audio.rir.scene.schema import MaterialSpectrum
 
 
@@ -227,6 +228,73 @@ def test_v2_backend_counts_each_channel_until_its_first_omitted_image():
         )
         # Order 1 is incomplete inside the crossfade; order 8 is not.
         assert ("path_tail_fallback" in channel) == (max_order == 1)
+
+
+@pytest.mark.parametrize(
+    "sample_rate, order, support, cut_at_crossfade",
+    [
+        (8000, 1, False, False),
+        (8000, 8, False, False),
+        (16000, 8, True, False),
+        (48000, 8, True, False),
+        (16000, 8, False, True),
+    ],
+)
+def test_v2_path_distance_limit_preserves_all_consumed_samples(
+    sample_rate, order, support, cut_at_crossfade, monkeypatch,
+):
+    table = PolygonObstacle(
+        footprint=[[3.4, 2.2], [4.8, 2.2], [4.8, 3.8], [3.4, 3.8]],
+        z_min=0.0, z_max=0.75, material="table", absorption=0.2, scattering=0.1,
+    )
+    scene = upgrade_hybrid_scene_to_v2(
+        HybridRIRScene(
+            room_dim=[6.0, 5.0, 3.0], rt60=0.5, mic_pos=[4.0, 3.0, 0.95],
+            source_pos=[[1.8, 2.9, 1.45]], source_labels=["near_0"],
+            obstacles=[table] if support else [],
+        ),
+        seed=23, room_type="office", source_directivity_id="speech_human",
+    )
+    config = HybridRIRConfig(
+        sample_rate=sample_rate, duration=0.3, num_near_sources=1, num_far_sources=0,
+        rir_algorithm="v2",
+    )
+    backend = fdn_module.PathEventFDNHighFrequencyBackend(max_order=order)
+    if cut_at_crossfade:
+        speed = scene.environment.sound_speed_m_s
+        first_omitted = shoebox_first_image_above_order_distance(
+            np.asarray(scene.dimensions_m), np.asarray(scene.source_pos[0]),
+            np.asarray(scene.mic_pos), order,
+        )
+        cut = math.floor(first_omitted / speed * sample_rate) - (WINDOWED_SINC_HALF_WIDTH - 1)
+        direct = round(scene.source_distances()[0] / speed * sample_rate)
+        width = round(backend.transition_duration_s * sample_rate)
+        backend.mixing_time_s = (cut - direct - (width - width // 2)) / sample_rate
+    counts = []
+    render = fdn_module.render_path_events
+
+    def record_count(event_set, **kwargs):
+        counts.append(len(event_set.events))
+        return render(event_set, **kwargs)
+
+    monkeypatch.setattr(fdn_module, "render_path_events", record_count)
+    optimized = backend.simulate(scene, config)
+    metadata = backend.last_late_field_metadata
+    monkeypatch.setattr(backend, "_path_distance_limits", lambda *args: {})
+    generate = path_event_module.generate_scene_shoebox_path_events
+
+    def full_path_events(*args, **kwargs):
+        return generate(*args, **(kwargs | {"_for_render": False}))
+
+    monkeypatch.setattr(path_event_module, "generate_scene_shoebox_path_events", full_path_events)
+    exhaustive = backend.simulate(scene, config)
+
+    assert (counts[0] < counts[1]) == (order > 1 and not cut_at_crossfade)
+    if cut_at_crossfade:
+        (channel,) = metadata["channels"]
+        assert channel["complete_until_sample"] == channel["transition_end_sample"]
+    np.testing.assert_array_equal(optimized.view(np.uint32), exhaustive.view(np.uint32))
+    assert backend.last_late_field_metadata == metadata
 
 
 def test_directional_decay_keeps_the_transition_and_sets_the_late_band_power():

@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import replace
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -67,19 +68,16 @@ def _segments_intersect_2d(
     *,
     tolerance: float,
 ) -> bool:
-    def orientation(
-        start: np.ndarray,
-        end: np.ndarray,
-        point: np.ndarray,
-    ) -> float:
-        first = end - start
-        second = point - start
-        return float(first[0] * second[1] - first[1] * second[0])
-
-    o1 = orientation(first_start, first_end, second_start)
-    o2 = orientation(first_start, first_end, second_end)
-    o3 = orientation(second_start, second_end, first_start)
-    o4 = orientation(second_start, second_end, first_end)
+    ax, ay = map(float, first_start)
+    bx, by = map(float, first_end)
+    cx, cy = map(float, second_start)
+    dx, dy = map(float, second_end)
+    abx, aby = bx - ax, by - ay
+    cdx, cdy = dx - cx, dy - cy
+    o1 = abx * (cy - ay) - aby * (cx - ax)
+    o2 = abx * (dy - ay) - aby * (dx - ax)
+    o3 = cdx * (ay - cy) - cdy * (ax - cx)
+    o4 = cdx * (by - cy) - cdy * (bx - cx)
     if (
         ((o1 > tolerance and o2 < -tolerance) or (
             o1 < -tolerance and o2 > tolerance
@@ -116,12 +114,23 @@ def segment_intersects_scene_object(
     """Return whether a closed segment touches a vertical object prism."""
     start = np.asarray(_vector3("segment start", start_m), dtype=np.float64)
     end = np.asarray(_vector3("segment end", end_m), dtype=np.float64)
-    tolerance = float(tolerance_m)
+    return _segment_intersects_prism(
+        start, end, scene_object, np.asarray(scene_object.footprint, dtype=np.float64),
+        float(tolerance_m),
+    )
+
+
+def _segment_intersects_prism(
+    start: np.ndarray,
+    end: np.ndarray,
+    scene_object: SceneObject,
+    polygon: np.ndarray,
+    tolerance: float,
+) -> bool:
     if not math.isfinite(tolerance) or tolerance < 0.0:
         raise ValueError("visibility tolerance must be finite and non-negative")
     if float(np.linalg.norm(end - start)) <= tolerance:
         raise ValueError("visibility segment must have nonzero length")
-
     delta_z = float(end[2] - start[2])
     if abs(delta_z) <= tolerance:
         if (
@@ -139,13 +148,9 @@ def segment_intersects_scene_object(
         if parameter_min > parameter_max + tolerance:
             return False
 
-    clipped_start = (
-        start[:2] + parameter_min * (end[:2] - start[:2])
-    )
-    clipped_end = (
-        start[:2] + parameter_max * (end[:2] - start[:2])
-    )
-    polygon = np.asarray(scene_object.footprint, dtype=np.float64)
+    delta_xy = end[:2] - start[:2]
+    clipped_start = start[:2] + parameter_min * delta_xy
+    clipped_end = start[:2] + parameter_max * delta_xy
     if (
         scene_object.contains_xy(clipped_start)
         or scene_object.contains_xy(clipped_end)
@@ -298,45 +303,128 @@ def _segment_misses_bounds(
     return bool(max(start[1], end[1]) < y_min or min(start[1], end[1]) > y_max)
 
 
+def _prism_intersections(
+    starts: np.ndarray,
+    ends: np.ndarray,
+    scene_object: SceneObject,
+    polygon: np.ndarray,
+    tolerance: float,
+) -> np.ndarray:
+    """Batch the regular intersections, using the scalar test at contacts."""
+    delta = ends - starts
+    if np.any(np.max(np.abs(delta), axis=1) <= tolerance):
+        return np.array([
+            _segment_intersects_prism(a, b, scene_object, polygon, tolerance)
+            for a, b in zip(starts, ends)
+        ])
+    slope = delta[:, 2]
+    horizontal = np.abs(slope) <= tolerance
+    first = np.divide(scene_object.z_min - starts[:, 2], slope, out=np.zeros_like(slope), where=~horizontal)
+    second = np.divide(scene_object.z_max - starts[:, 2], slope, out=np.ones_like(slope), where=~horizontal)
+    lower = np.maximum(0.0, np.minimum(first, second))
+    upper = np.minimum(1.0, np.maximum(first, second))
+    z = starts[:, 2]
+    in_slab = (lower <= upper + tolerance) & (
+        ~horizontal | ((z >= scene_object.z_min - tolerance) & (z <= scene_object.z_max + tolerance))
+    )
+    a = (starts[:, :2] + lower[:, None] * delta[:, :2])[in_slab, None, :]
+    b = (starts[:, :2] + upper[:, None] * delta[:, :2])[in_slab, None, :]
+    # Match the polygon's existing ray crossing predicate, including its
+    # denominator offset. The separate closed-edge test handles contacts.
+    c = polygon
+    d = np.roll(polygon, -1, axis=0)
+
+    def inside(point):
+        x, y = point[..., 0], point[..., 1]
+        previous = np.roll(polygon, 1, axis=0)
+        cy, py = c[:, 1], previous[:, 1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            crosses = (cy > y) != (py > y)
+            crosses &= x < (previous[:, 0] - c[:, 0]) * (y - cy) / (py - cy + 1e-15) + c[:, 0]
+        return np.logical_xor.reduce(crosses, axis=1)
+
+    def cross(u, v):
+        return u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0]
+
+    def straddles(u, v):
+        return ((u > tolerance) & (v < -tolerance)) | ((v > tolerance) & (u < -tolerance))
+
+    o1, o2 = cross(b - a, c - a), cross(b - a, d - a)
+    o3, o4 = cross(d - c, a - c), cross(d - c, b - c)
+    hits = inside(a) | inside(b) | np.any(straddles(o1, o2) & straddles(o3, o4), axis=1)
+    contacts = (~hits) & np.any(
+        (np.abs(o1) <= tolerance) | (np.abs(o2) <= tolerance)
+        | (np.abs(o3) <= tolerance) | (np.abs(o4) <= tolerance),
+        axis=1,
+    )
+    candidates = np.flatnonzero(in_slab)
+    for index in np.flatnonzero(contacts):
+        i = candidates[index]
+        hits[index] = _segment_intersects_prism(starts[i], ends[i], scene_object, polygon, tolerance)
+    result = np.zeros(len(starts), dtype=bool)
+    result[candidates] = hits
+    return result
+
+
+def _batch_blockers(
+    events: list[PathEvent], objects: list[SceneObject], tolerance: float,
+) -> dict[str, list[str]]:
+    vertices = [np.asarray(_path_event_vertices(event)) for event in events]
+    starts = np.concatenate([points[:-1] for points in vertices])
+    ends = np.concatenate([points[1:] for points in vertices])
+    owners = np.repeat(np.arange(len(events)), [len(points) - 1 for points in vertices])
+    minima, maxima = np.minimum(starts, ends), np.maximum(starts, ends)
+    blocked: dict[str, list[str]] = {}
+    for obj in objects:
+        z_min, z_max, x_min, x_max, y_min, y_max = _object_bounds(obj, tolerance)
+        possible = np.all(
+            (maxima >= [x_min, y_min, z_min]) & (minima <= [x_max, y_max, z_max]), axis=1,
+        )
+        hits = _prism_intersections(
+            starts[possible], ends[possible], obj, np.asarray(obj.footprint), tolerance,
+        )
+        for owner in np.unique(owners[possible][hits]):
+            blocked.setdefault(events[owner].event_id, []).append(obj.object_id)
+    return blocked
+
+
 def apply_scene_object_visibility(
     event_set: PathEventSet,
     scene_objects: Iterable[SceneObject],
     *,
     tolerance_m: float = 1e-10,
+    _for_render: bool = False,
 ) -> PathEventSet:
     """Mark paths blocked by any serialized vertical-prism scene object."""
     objects = list(scene_objects)
     tolerance = float(tolerance_m)
-    bounds_by_object = [_object_bounds(obj, tolerance) for obj in objects]
-    blocked_by_event: dict[str, list[str]] = {}
+    batched = _for_render and objects and len(event_set.events) >= 32 and 0 <= tolerance < math.inf
+    bounds_by_object = [] if batched else [_object_bounds(obj, tolerance) for obj in objects]
+    polygons = [] if batched else [np.asarray(obj.footprint, dtype=np.float64) for obj in objects]
+    blocked_by_event = _batch_blockers(event_set.events, objects, tolerance) if batched else {}
     resolved_events = []
     for event in event_set.events:
+        if batched:
+            blocked = blocked_by_event.get(event.event_id, [])
+            if not blocked or event.path_type == "direct":
+                resolved_events.append(replace(event, visible=False) if blocked and event.visible else event)
+            continue
+        if not objects:
+            resolved_events.append(event)
+            continue
         vertices = _path_event_vertices(event)
-        segments = [
-            (vertices[index], vertices[index + 1])
-            for index in range(len(vertices) - 1)
-        ]
+        segments = list(zip(vertices, vertices[1:]))
         blocked = []
-        for scene_object, bounds in zip(objects, bounds_by_object):
-            if any(
-                not _segment_misses_bounds(start, end, bounds)
-                and segment_intersects_scene_object(
-                    start,
-                    end,
-                    scene_object,
-                    tolerance_m=tolerance_m,
-                )
-                for start, end in segments
-            ):
-                blocked.append(scene_object.object_id)
+        for scene_object, bounds, polygon in zip(objects, bounds_by_object, polygons):
+            for start, end in segments:
+                if _segment_misses_bounds(start, end, bounds):
+                    continue
+                if _segment_intersects_prism(start, end, scene_object, polygon, tolerance):
+                    blocked.append(scene_object.object_id)
+                    break
         if blocked:
             blocked_by_event[event.event_id] = blocked
-        resolved_events.append(
-            replace(
-                event,
-                visible=bool(event.visible and not blocked),
-            )
-        )
+        resolved_events.append(replace(event, visible=False) if blocked and event.visible else event)
     metadata = dict(event_set.metadata)
     metadata.update(
         {
@@ -389,6 +477,20 @@ def _shoebox_image_position(
     translation = np.floor_divide(order + 1, 2)
     parity = np.where(order % 2 == 0, 1.0, -1.0)
     return 2.0 * translation * dimensions_m + parity * source_position_m
+
+
+@lru_cache(maxsize=21)
+def _shoebox_reflection_orders(max_order: int) -> tuple[tuple[int, int, int], ...]:
+    """Image orders sorted by Manhattan distance, then lexicographically."""
+    orders = (
+        (x, y, z)
+        for x in range(-max_order, max_order + 1)
+        for y in range(abs(x) - max_order, max_order - abs(x) + 1)
+        for remaining in (max_order - abs(x) - abs(y),)
+        for z in range(-remaining, remaining + 1)
+        if (x, y, z) != (0, 0, 0)
+    )
+    return tuple(sorted(orders, key=lambda order: (sum(map(abs, order)), order)))
 
 
 def nearest_shoebox_image_distance(
@@ -449,6 +551,72 @@ def shoebox_order_within_radius(
     x, y, z = orders
     reflection_order = x[:, None, None] + y[None, :, None] + z[None, None, :]
     return int(np.max(reflection_order, where=contained, initial=0))
+
+
+def _batch_shoebox_image_paths(
+    source: np.ndarray,
+    receiver: np.ndarray,
+    dimensions: np.ndarray,
+    orders: tuple[tuple[int, int, int], ...],
+):
+    """Fold the ordinary, noncoincident image rays in a single array."""
+    indices = np.asarray(orders, dtype=np.int64)
+    counts = np.sum(np.abs(indices), axis=1)
+    width = int(counts.max())
+    images = _shoebox_image_position(source, dimensions, indices)
+    rays = receiver - images
+    first = np.floor(np.minimum(images, receiver) / dimensions).astype(np.int64) + 1
+    last = np.ceil(np.maximum(images, receiver) / dimensions).astype(np.int64) - 1
+    planes = first[..., None] + np.arange(width)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        parameters = (planes * dimensions[None, :, None] - images[..., None]) / rays[..., None]
+    valid = (planes <= last[..., None]) & (parameters > 0.0) & (parameters < 1.0)
+    if np.any(np.sum(valid, axis=(1, 2)) != counts):
+        raise RuntimeError("unfolded shoebox crossing count does not match image order")
+    parameters = np.where(valid, parameters, np.inf).reshape(-1, 3 * width)
+    order = np.argsort(parameters, axis=1, kind="stable")[:, :width]
+    parameters = np.take_along_axis(parameters, order, axis=1)
+    axes = order // width
+    upper = np.take_along_axis(planes.reshape(-1, 3 * width), order, axis=1) % 2 != 0
+    active = np.arange(width) < counts[:, None]
+    parameters[~active] = 0.0
+    tied = np.any((np.diff(parameters, axis=1) <= 1e-10) & active[:, 1:], axis=1)
+    points = _fold_shoebox_position(
+        images[:, None, :] + parameters[..., None] * rays[:, None, :], dimensions,
+    )
+    np.put_along_axis(points, axes[..., None], np.where(upper, dimensions[axes], 0.0)[..., None], axis=2)
+    for row, image_order in enumerate(orders):
+        if tied[row]:
+            yield image_order, None
+            continue
+        count = counts[row]
+        hits = points[row, :count]
+        axes_row = axes[row, :count]
+        upper_row = upper[row, :count]
+        ray = rays[row]
+        distance = float(np.linalg.norm(ray))
+        departure = hits[0] - source
+        arrival = receiver - hits[-1]
+        departure_length = float(np.linalg.norm(departure))
+        arrival_length = float(np.linalg.norm(arrival))
+        intermediate_lengths = np.linalg.norm(np.diff(hits, axis=0), axis=1)
+        if min(departure_length, arrival_length, intermediate_lengths.min(initial=math.inf)) <= 0.0:
+            raise RuntimeError("shoebox path contains a zero-length segment")
+        if not math.isclose(
+            sum([departure_length, *map(float, intermediate_lengths), arrival_length]),
+            distance, rel_tol=1e-11, abs_tol=1e-11,
+        ):
+            raise RuntimeError("folded and unfolded shoebox distances disagree")
+        yield image_order, {
+            "distance_m": distance,
+            "boundaries": [_BOUNDARY_BY_AXIS_AND_UPPER[axis, side] for axis, side in zip(axes_row, upper_row)],
+            "interaction_points_m": hits,
+            "interaction_group_ids": list(range(count)),
+            "incidence_cosines": [abs(float(ray[axis])) / distance for axis in axes_row],
+            "departure_direction_unit": departure / departure_length,
+            "arrival_direction_unit": arrival / arrival_length,
+            "has_edge_or_corner_hit": False,
+        }
 
 
 def _ordered_shoebox_image_path(
@@ -524,13 +692,12 @@ def _ordered_shoebox_image_path(
     interaction_group_ids = []
     unique_points = []
     crossing_axes = []
-    for group_index, group in enumerate(crossing_groups):
-        parameter = float(group[0][0])
-        unfolded_point = image + parameter * unfolded_vector
-        common_point = _fold_shoebox_position(
-            unfolded_point,
-            dimensions_m,
-        )
+    parameters = np.asarray([group[0][0] for group in crossing_groups])
+    folded_points = _fold_shoebox_position(
+        image + parameters[:, None] * unfolded_vector,
+        dimensions_m,
+    )
+    for group_index, (group, common_point) in enumerate(zip(crossing_groups, folded_points)):
         group.sort(key=lambda item: item[1])
         for _parameter, axis, plane_index in group:
             point = common_point.copy()
@@ -563,9 +730,6 @@ def _ordered_shoebox_image_path(
         abs_tol=1e-11,
     ):
         raise RuntimeError("folded and unfolded shoebox distances disagree")
-    directions = [
-        segment / length for segment, length in zip(segments, segment_lengths)
-    ]
     incidence_cosines = [
         abs(float(unfolded_vector[axis])) / distance
         for axis in crossing_axes
@@ -577,8 +741,8 @@ def _ordered_shoebox_image_path(
         "interaction_points_m": points,
         "interaction_group_ids": interaction_group_ids,
         "incidence_cosines": incidence_cosines,
-        "departure_direction_unit": directions[0],
-        "arrival_direction_unit": directions[-1],
+        "departure_direction_unit": segments[0] / segment_lengths[0],
+        "arrival_direction_unit": segments[-1] / segment_lengths[-1],
         "has_edge_or_corner_hit": has_edge_or_corner_hit,
     }
 

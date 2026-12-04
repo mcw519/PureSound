@@ -10,6 +10,7 @@ them.
 from __future__ import annotations
 
 import math
+import platform
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -31,6 +32,7 @@ from puresound.audio.rir.scene.schema import RoomSceneV2
 
 
 PYTARD_EXCITATION_POLICY = "puresound.pytard.green_delta.v1"
+_MODAL_FFT_WORKSPACE_BYTES = 64 * 1024**2
 
 
 class _DiscardingList:
@@ -308,30 +310,65 @@ def _project_modal_impulse_fft(
     angular_step = 2.0 * np.pi / fft_size
     bins = np.rint(angles / angular_step).astype(np.intp)
     residual = half_block * (log_radius + 1j * (angles - angular_step * bins))
+    # Reuse the pole updates across time blocks without retaining large
+    # per-order arrays for unusually dense modal grids. The optional caches
+    # for pole updates and compiled spectra share one workspace budget.
+    residual_updates = None
+    updates_bytes = 15 * residual.nbytes
+    spectra_shape = (weights.shape[0], 16, fft_size)
+    spectra_dtype = np.dtype(np.complex128)
+    spectra_bytes = math.prod(spectra_shape) * spectra_dtype.itemsize
+    if block_length < drive.size and updates_bytes <= _MODAL_FFT_WORKSPACE_BYTES:
+        residual_updates = np.empty((15, residual.size), dtype=residual.dtype)
+        for order, update in enumerate(residual_updates, start=1):
+            np.divide(residual, order, out=update)
+    accumulate = None
+    if (
+        residual_updates is not None
+        and updates_bytes + spectra_bytes <= _MODAL_FFT_WORKSPACE_BYTES
+        and angles.size >= 4096
+        and sys.platform == "darwin"
+        and platform.machine() == "arm64"
+    ):
+        try:
+            from puresound.audio.rir.render.low_frequency._modal_bins import compatible_accumulator
+            accumulate = compatible_accumulator()
+        except (ImportError, RuntimeError, OSError):
+            pass
+    spectra = np.empty(spectra_shape, dtype=spectra_dtype) if accumulate is not None else None
     poles = log_radius + 1j * angles
     amplitudes = weights[:, active] * (drive[0] / (radii * np.sin(angles)))
     signal = np.empty((weights.shape[0], drive.size), dtype=np.float64)
+    spectrum = np.empty(fft_size, dtype=np.complex128)
     for start in range(0, drive.size, block_length):
         stop = min(start + block_length, drive.size)
         center = (start + stop) // 2
         offsets = np.arange(start - center, stop - center)
         time = offsets / half_block
         center_gain = np.exp(center * poles)
-        for channel, amplitude in enumerate(amplitudes):
-            term = amplitude * center_gain
-            polynomial = np.ones_like(time)
-            pressure = np.zeros_like(time)
-            # |residual × time| ≤ hypot(0.65, π/8). The 16-term
-            # exponential remainder is less than 2e-15 per unit modal weight.
-            for order in range(1, 17):
-                spectrum = (
-                    np.bincount(bins, term.real, minlength=fft_size)
-                    + 1j * np.bincount(bins, term.imag, minlength=fft_size)
-                )
-                pressure += polynomial * ifft(spectrum)[offsets].imag
+        terms = amplitudes * center_gain
+        polynomial = np.ones_like(time)
+        pressure = np.zeros((weights.shape[0], time.size), dtype=np.float64)
+        # |residual × time| ≤ hypot(0.65, π/8). The 16-term
+        # exponential remainder is less than 2e-15 per unit modal weight.
+        # The pole residual and the time polynomial are shared by all sources.
+        if spectra is not None:
+            accumulate(bins, residual_updates, terms, spectra)
+            for order in range(16):
+                for channel in range(weights.shape[0]):
+                    pressure[channel] += polynomial * ifft(spectra[channel, order])[offsets].imag
                 polynomial *= time
-                term *= residual / order
-            signal[channel, start:stop] = fft_size * pressure
+            signal[:, start:stop] = fft_size * pressure
+            continue
+        for order in range(1, 17):
+            for channel, term in enumerate(terms):
+                spectrum.real = np.bincount(bins, term.real, minlength=fft_size)
+                spectrum.imag = np.bincount(bins, term.imag, minlength=fft_size)
+                pressure[channel] += polynomial * ifft(spectrum)[offsets].imag
+            if order < 16:
+                polynomial *= time
+                terms *= residual_updates[order - 1] if residual_updates is not None else residual / order
+        signal[:, start:stop] = fft_size * pressure
     signal[:, 0] = 0.0
     return list(signal)
 

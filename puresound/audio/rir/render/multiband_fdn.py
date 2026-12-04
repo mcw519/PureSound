@@ -448,26 +448,33 @@ def render_multiband_fdn(
         np.zeros((band_count, delay), dtype=np.float64)
         for delay in design.delay_lengths_samples
     ]
-    pointers = np.zeros(delay_count, dtype=np.int64)
+    pointers = [0] * delay_count
     raw = np.zeros((band_count, sample_count), dtype=np.float64)
+    input_gains = design.band_weights[:, None, None] * design.input_vector[None, :, None]
 
     # No write can return to an output sooner than the shortest delay.  Rendering
     # blocks no longer than that delay is therefore sample-equivalent to the
     # scalar recurrence while moving the band/delay matrix work into NumPy.
     block_size = min(design.delay_lengths_samples)
+    working_length = min(block_size, sample_count)
+    full_block = np.empty((band_count, delay_count, working_length), dtype=np.float64)
     for block_start in range(0, sample_count, block_size):
         block_stop = min(sample_count, block_start + block_size)
         block_length = block_stop - block_start
-        offsets = np.arange(block_length, dtype=np.int64)
-        delayed = np.empty(
+        delayed = full_block if block_length == working_length else np.empty(
             (band_count, delay_count, block_length),
             dtype=np.float64,
         )
-        buffer_indexes: list[np.ndarray] = []
+        # A block fits in every delay line and may wrap at most once. Copy
+        # contiguous slices into the existing einsum layout.
+        first_lengths = []
         for delay_index, buffer in enumerate(buffers):
-            indexes = (pointers[delay_index] + offsets) % buffer.shape[1]
-            buffer_indexes.append(indexes)
-            delayed[:, delay_index, :] = buffer[:, indexes]
+            pointer = pointers[delay_index]
+            first = min(block_length, buffer.shape[1] - pointer)
+            first_lengths.append(first)
+            delayed[:, delay_index, :first] = buffer[:, pointer : pointer + first]
+            if first < block_length:
+                delayed[:, delay_index, first:] = buffer[:, : block_length - first]
 
         raw[:, block_start:block_stop] = np.einsum(
             "bd,bdt->bt",
@@ -482,16 +489,13 @@ def render_multiband_fdn(
             design.feedback_matrix,
             optimize=False,
         )
-        writes += (
-            design.band_weights[:, None, None]
-            * design.input_vector[None, :, None]
-            * signal[None, None, block_start:block_stop]
-        )
-        for delay_index, buffer in enumerate(buffers):
-            buffer[:, buffer_indexes[delay_index]] = writes[:, delay_index, :]
-            pointers[delay_index] = (
-                pointers[delay_index] + block_length
-            ) % buffer.shape[1]
+        writes += input_gains * signal[None, None, block_start:block_stop]
+        for delay_index, (buffer, first) in enumerate(zip(buffers, first_lengths)):
+            pointer = pointers[delay_index]
+            buffer[:, pointer : pointer + first] = writes[:, delay_index, :first]
+            if first < block_length:
+                buffer[:, : block_length - first] = writes[:, delay_index, first:]
+            pointers[delay_index] = (pointer + block_length) % buffer.shape[1]
 
     raw_band_rirs: dict[float, np.ndarray] = {}
     band_rirs: dict[float, np.ndarray] = {}

@@ -44,6 +44,7 @@ def _gain_spectrum(
     incidence_cosines: Iterable[float],
     frequencies_hz: list[float],
     admittance_models: Iterable[NormalizedAdmittanceModel | None],
+    reflection_cache: dict[tuple[NormalizedAdmittanceModel, float], tuple[complex, ...]] | None = None,
 ) -> ComplexPathGainSpectrum:
     cosines = [float(value) for value in incidence_cosines]
     models = list(admittance_models)
@@ -63,16 +64,32 @@ def _gain_spectrum(
                 "free_field_1_over_r_times_rigid_specular_reflection_reference"
             ),
         )
-    reflections = []
-    for frequency in frequencies_hz:
-        reflection = complex(1.0, 0.0)
-        for incidence_cosine, admittance_model in zip(cosines, models):
-            if admittance_model is not None:
-                reflection *= locally_reacting_reflection_coefficient(
-                    admittance_model.normalized_admittance(frequency),
-                    incidence_cosine,
+    if reflection_cache is None:
+        reflections = []
+        for frequency in frequencies_hz:
+            reflection = complex(1.0, 0.0)
+            for cosine, model in zip(cosines, models):
+                if model is not None:
+                    reflection *= locally_reacting_reflection_coefficient(
+                        model.normalized_admittance(frequency), cosine,
+                    )
+            reflections.append(reflection)
+    else:
+        reflections = [complex(1.0, 0.0)] * len(frequencies_hz)
+        for cosine, model in zip(cosines, models):
+            if model is None:
+                continue
+            key = (model, cosine)
+            coefficients = reflection_cache.get(key)
+            if coefficients is None:
+                coefficients = tuple(
+                    locally_reacting_reflection_coefficient(model.normalized_admittance(frequency), cosine)
+                    for frequency in frequencies_hz
                 )
-        reflections.append(reflection)
+                reflection_cache[key] = coefficients
+            reflections = [
+                previous * coefficient for previous, coefficient in zip(reflections, coefficients)
+            ]
     gains = [reflection / float(distance_m) for reflection in reflections]
     return ComplexPathGainSpectrum(
         frequencies_hz=frequencies_hz,

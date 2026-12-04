@@ -480,7 +480,9 @@ class PathEvent:
     interaction_group_ids: list[int]
     interaction_points_m: list[list[float]]
     incidence_cosines: list[float]
-    gain_spectrum: ComplexPathGainSpectrum
+    # Rendering may derive specular gain directly from the supplied wall
+    # models. Interchange events always carry the sampled spectrum.
+    gain_spectrum: ComplexPathGainSpectrum | None
     image_order_xyz: list[int] = field(default_factory=list)
     source_directivity_id: str = "omnidirectional"
     receiver_directivity_id: str = "omnidirectional"
@@ -655,6 +657,8 @@ class PathEvent:
         )
 
     def to_dict(self) -> dict[str, Any]:
+        if self.gain_spectrum is None:
+            raise ValueError("a serialized path event requires a gain spectrum")
         return {
             "schema_version": self.schema_version,
             "event_id": self.event_id,

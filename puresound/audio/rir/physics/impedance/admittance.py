@@ -17,6 +17,7 @@ import cmath
 import json
 import math
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from typing import Any, Protocol
 
 import numpy as np
@@ -898,14 +899,12 @@ class DigitalBoundaryReflectionFilter:
             raise ValueError("sample rate must be finite and positive")
         if not math.isfinite(cosine) or not 0.0 < cosine <= 1.0:
             raise ValueError("incidence cosine must lie in (0, 1]")
-        poles = (
-            np.roots(np.asarray(denominator, dtype=np.float64))
-            if len(denominator) > 1
-            else np.asarray([], dtype=np.complex128)
-        )
-        maximum_pole_magnitude = (
-            float(np.max(np.abs(poles))) if poles.size else 0.0
-        )
+        if len(denominator) <= 2:
+            maximum_pole_magnitude = (
+                abs(denominator[1] / denominator[0]) if len(denominator) == 2 else 0.0
+            )
+        else:
+            maximum_pole_magnitude = float(np.max(np.abs(np.roots(denominator))))
         if maximum_pole_magnitude >= 1.0:
             raise ValueError("digital boundary reflection filter is unstable")
         if not isinstance(self.admittance_model_metadata, dict):
@@ -1025,6 +1024,18 @@ class DigitalBoundaryReflectionFilter:
         )
 
 
+@lru_cache(maxsize=128)
+def _reflection_admittance_coefficients(
+    model: RationalAdmittanceModel, sample_rate_hz: float
+) -> tuple[np.ndarray, np.ndarray]:
+    # Room materials are immutable. The bilinear transform of their
+    # admittance is shared by every incidence angle at this sample rate.
+    numerator, denominator = digital_normalized_admittance_filter(model, sample_rate_hz)
+    numerator.setflags(write=False)
+    denominator.setflags(write=False)
+    return numerator, denominator
+
+
 def digital_locally_reacting_reflection_filter(
     model: RationalAdmittanceModel,
     incidence_cosine: float,
@@ -1037,34 +1048,66 @@ def digital_locally_reacting_reflection_filter(
     reflection is therefore bounded-real: a passive input model gives
     ``abs(Gamma) <= 1`` on the unit circle.
     """
+    numerator, denominator = _digital_reflection_polynomials(model, incidence_cosine, sample_rate_hz)
+    return DigitalBoundaryReflectionFilter(
+        numerator=tuple(numerator.astype(float).tolist()),
+        denominator=tuple(denominator.astype(float).tolist()),
+        sample_rate_hz=float(sample_rate_hz),
+        incidence_cosine=float(incidence_cosine),
+        admittance_model_metadata=model.metadata(),
+    )
+
+
+def _digital_reflection_polynomials(
+    model: RationalAdmittanceModel,
+    incidence_cosine: float,
+    sample_rate_hz: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Construct the causal filter coefficients without export metadata."""
     cosine = float(incidence_cosine)
     if not math.isfinite(cosine) or not 0.0 < cosine <= 1.0:
         raise ValueError("incidence cosine must lie in (0, 1]")
     admittance_numerator, admittance_denominator = (
-        digital_normalized_admittance_filter(model, sample_rate_hz)
+        _reflection_admittance_coefficients(model, float(sample_rate_hz))
     )
     scaled_denominator = cosine * admittance_denominator
-    numerator = _padded_polynomial_add(
-        scaled_denominator,
-        -admittance_numerator,
-    )
-    denominator = _padded_polynomial_add(
-        scaled_denominator,
-        admittance_numerator,
-    )
+    numerator = _padded_polynomial_add(scaled_denominator, -admittance_numerator)
+    denominator = _padded_polynomial_add(scaled_denominator, admittance_numerator)
     scale = float(denominator[0])
     if not math.isfinite(scale) or abs(scale) <= 1e-15:
         raise ValueError("digital angle-reflection denominator is singular")
     numerator /= scale
     denominator /= scale
-    result = DigitalBoundaryReflectionFilter(
-        numerator=tuple(numerator.astype(float).tolist()),
-        denominator=tuple(denominator.astype(float).tolist()),
-        sample_rate_hz=float(sample_rate_hz),
-        incidence_cosine=cosine,
-        admittance_model_metadata=model.metadata(),
-    )
-    return result
+    return numerator, denominator
+
+
+def first_order_reflection_polynomials(
+    model: FirstOrderRelaxationAdmittance,
+    incidence_cosines: np.ndarray,
+    sample_rate_hz: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return one row of bilinear reflection coefficients per incidence angle."""
+    incidence_cosines = np.asarray(incidence_cosines, dtype=np.float64)
+    if incidence_cosines.ndim != 1:
+        raise ValueError("incidence cosines must be one-dimensional")
+    if not np.all(np.isfinite(incidence_cosines) & (incidence_cosines > 0.0) & (incidence_cosines <= 1.0)):
+        raise ValueError("incidence cosine must lie in (0, 1]")
+    numerator, denominator = _reflection_admittance_coefficients(model, float(sample_rate_hz))
+    scaled = incidence_cosines[:, None] * denominator
+    b = np.zeros_like(scaled)
+    a = np.zeros_like(scaled)
+    b += scaled
+    b -= numerator
+    a += scaled
+    a += numerator
+    scale = a[:, :1].copy()
+    if not np.all(np.isfinite(scale) & (np.abs(scale) > 1e-15)):
+        raise ValueError("digital angle-reflection denominator is singular")
+    b /= scale
+    a /= scale
+    if not (np.all(np.isfinite(b)) and np.all(np.abs(a[:, 1]) < 1.0)):
+        raise ValueError("digital boundary reflection filter is unstable")
+    return b, a
 
 
 def characteristic_impedance_pa_s_m(
@@ -1185,6 +1228,7 @@ __all__ = [
     "characteristic_impedance_pa_s_m",
     "digital_locally_reacting_reflection_filter",
     "digital_normalized_admittance_filter",
+    "first_order_reflection_polynomials",
     "impedance_from_absorption_and_phase",
     "impedance_from_normal_incidence_reflection",
     "normal_incidence_absorption_coefficient",

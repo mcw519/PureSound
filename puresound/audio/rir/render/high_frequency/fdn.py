@@ -16,8 +16,12 @@ from typing import Any, Optional
 import numpy as np
 
 from puresound.audio.rir.contracts import HybridRIRConfig
+from puresound.audio.rir.path_events import receiver_support_reflector
 from puresound.audio.rir.path_events.fractional_delay import WINDOWED_SINC_HALF_WIDTH
-from puresound.audio.rir.path_events.geometry import nearest_shoebox_image_distance
+from puresound.audio.rir.path_events.geometry import (
+    nearest_shoebox_image_distance,
+    shoebox_first_image_above_order_distance,
+)
 from puresound.audio.rir.path_events.renderer import render_path_events
 from puresound.audio.rir.path_events.schema import NormalizedAdmittanceModel, PathEventSet
 from puresound.audio.rir.render.high_frequency.path_event import (
@@ -29,6 +33,7 @@ from puresound.audio.rir.physics.propagation import air_adjusted_rt60_s
 from puresound.audio.rir.render.coupling import (
     PATH_EVENT_FDN_COUPLING_POLICY,
     couple_path_event_rir_with_fdn,
+    transition_samples,
 )
 from puresound.audio.rir.render.directional_decay import estimate_directional_decay
 from puresound.audio.rir.metrics import valid_octave_centers
@@ -106,6 +111,46 @@ class PathEventFDNHighFrequencyBackend(PathEventHighFrequencyBackend):
         digest = hashlib.blake2b(payload, digest_size=8).digest()
         return int.from_bytes(digest, byteorder="little", signed=False) & 0x7FFFFFFF
 
+    def _path_distance_limits(
+        self,
+        scene: RoomSceneV2,
+        config: HybridRIRConfig,
+        direct_samples: list[int],
+        coherent_sources: set[int],
+    ) -> dict[int, float]:
+        """Find reflections the crossfade and the causal tail fit cannot use."""
+        if not 0 <= int(self.max_order) <= 20:
+            return {}  # The base renderer reports the invalid order.
+        dimensions = np.asarray(scene.dimensions_m)
+        receiver = np.asarray(scene.mic_pos)
+        metres_per_sample = scene.environment.sound_speed_m_s / config.sample_rate
+        # A valid support mirror is below the receiver and above the floor.
+        # Moving the receiver can bring the nearest omitted image closer by
+        # at most that vertical displacement, even with repeated mirrors.
+        support_shift_bound = receiver[2] if receiver_support_reflector(scene) else 0.0
+        limits = {}
+        for index, (source, direct) in enumerate(zip(scene.source_pos, direct_samples)):
+            if index in coherent_sources:
+                # These channels also report the full lattice's first excluded
+                # edge/corner image for the shared-pressure handoff.
+                continue
+            _, _, end = transition_samples(
+                config.num_samples, config.sample_rate, direct,
+                self.mixing_time_s, self.transition_duration_s,
+            )
+            first_omitted = shoebox_first_image_above_order_distance(
+                dimensions, np.asarray(source), receiver, int(self.max_order),
+            )
+            earliest_cut = (
+                math.floor((first_omitted - support_shift_bound) / metres_per_sample)
+                - (WINDOWED_SINC_HALF_WIDTH - 1)
+            )
+            if earliest_cut > end:
+                # Any longer path's sinc starts at or after the fitting cut.
+                # Keep a one-sample margin for the cutoff's floor and rounding.
+                limits[index] = first_omitted + metres_per_sample
+        return limits
+
     def simulate(
         self,
         scene: HybridRIRScene | RoomSceneV2,
@@ -167,7 +212,12 @@ class PathEventFDNHighFrequencyBackend(PathEventHighFrequencyBackend):
             return render_path_events(event_set, **options)
 
         if config.rir_algorithm == "v2":
-            coherent = self._simulate(scene, config, render_and_record_geometry)
+            coherent = self._simulate(
+                scene, config, render_and_record_geometry,
+                path_distance_limits_m=self._path_distance_limits(
+                    scene, config, direct_samples, coherent_sources,
+                ),
+            )
         else:
             coherent = super().simulate(scene, config)
         coherent = np.asarray(coherent, dtype=np.float64)

@@ -85,6 +85,8 @@ class PathEventHighFrequencyBackend:
         scene: HybridRIRScene | RoomSceneV2,
         config: HybridRIRConfig,
         render_channel: Callable[..., np.ndarray],
+        *,
+        path_distance_limits_m: dict[int, float] | None = None,
     ) -> np.ndarray:
         if not isinstance(scene, RoomSceneV2):
             raise ValueError(
@@ -125,16 +127,19 @@ class PathEventHighFrequencyBackend:
                 1, round(float(self.boundary_filter_tail_ms) * 1e-3 * config.sample_rate)
             ),
         )
+        distance_limits = path_distance_limits_m or {}
         for source_index in range(len(scene.sources)):
             event_set = generate_scene_shoebox_path_events(
                 scene,
                 source_index=source_index,
                 max_order=int(self.max_order),
+                maximum_distance_m=distance_limits.get(source_index),
                 edge_corner_policy=self.edge_corner_policy,
                 resolve_object_visibility=True,
                 include_scene_interactions=self.include_scene_interactions,
                 rir_algorithm=config.rir_algorithm,
                 boundary_admittance_models=boundary_models,
+                _for_render=config.rir_algorithm == "v2" and path_distance_limits_m is not None,
                 reflection_frequencies_hz=(
                     60.0,
                     125.0,

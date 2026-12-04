@@ -50,18 +50,30 @@ def _design(
     sample_rate: float,
     taps: int,
 ) -> np.ndarray:
-    size = 1 << int(np.ceil(np.log2(16 * taps)))
-    grid = np.fft.rfftfreq(size, 1.0 / sample_rate)
-    gain = PathBandGain(list(frequencies), list(magnitude), "design").at(grid)
+    size, grid, bands, taper = _design_grid(frequencies, sample_rate, taps)
+    gain = np.interp(grid, bands, magnitude)
     cepstrum = np.fft.irfft(np.log(np.maximum(gain, _MAGNITUDE_FLOOR)), size)
     folded = np.zeros(size)
     folded[0] = cepstrum[0]
     folded[1 : size // 2] = 2.0 * cepstrum[1 : size // 2]
     folded[size // 2] = cepstrum[size // 2]
     response = np.fft.irfft(np.exp(np.fft.rfft(folded)), size)[:taps]
-    fade = taps // 4
-    response[-fade:] *= 0.5 * (1.0 + np.cos(np.pi * np.arange(1, fade + 1) / fade))
+    response[-taper.size:] *= taper
     return response
+
+
+@lru_cache(maxsize=64)
+def _design_grid(
+    frequencies: tuple[float, ...], sample_rate: float, taps: int,
+) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+    size = 1 << int(np.ceil(np.log2(16 * taps)))
+    grid = np.log(np.maximum(np.fft.rfftfreq(size, 1.0 / sample_rate), frequencies[0]))
+    bands = np.log(np.asarray(frequencies))
+    fade = taps // 4
+    taper = 0.5 * (1.0 + np.cos(np.pi * np.arange(1, fade + 1) / fade))
+    for array in (grid, bands, taper):
+        array.setflags(write=False)
+    return size, grid, bands, taper
 
 
 __all__ = ["BAND_FILTER_TAPS", "minimum_phase_band_filter"]

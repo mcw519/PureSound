@@ -1,5 +1,8 @@
 """Independent rigid-wall Green function for the v2 modal and hybrid renderers."""
 
+import os
+import subprocess
+import sys
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -12,6 +15,7 @@ from puresound.audio.rir.render.crossover import (
     hybrid_crossover,
 )
 from puresound.audio.rir.render.hybrid import generate_hybrid_rir
+from puresound.audio.rir.render.low_frequency import pytard
 from puresound.audio.rir.render.low_frequency.modal_damping import (
     material_modal_decay_rates,
 )
@@ -23,6 +27,60 @@ from puresound.audio.rir.scene.sampling import (
     upgrade_hybrid_scene_to_v2,
 )
 from puresound.audio.rir.scene.schema import MaterialSpectrum
+
+
+def test_modal_fft_falls_back_when_compiled_workspace_would_exceed_budget(monkeypatch):
+    modal_bins = pytest.importorskip("puresound.audio.rir.render.low_frequency._modal_bins")
+    rng = np.random.default_rng(13)
+    drive = np.zeros(600)
+    drive[0] = 1.0
+    angles = np.linspace(0.01, 2.5, 4096)
+    radius = np.exp(-0.005)
+    readout = rng.normal(size=(2, angles.size))
+
+    monkeypatch.setattr(pytard, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(pytard, "platform", SimpleNamespace(machine=lambda: "arm64"))
+    monkeypatch.setattr(pytard, "_MODAL_FFT_WORKSPACE_BYTES", 0)
+    expected = pytard._project_modal_impulse_fft(drive, angles, radius, readout)
+
+    def unexpected_compilation():
+        pytest.fail("pole updates fit individually, but the compiled workspace does not")
+
+    monkeypatch.setattr(modal_bins, "compatible_accumulator", unexpected_compilation)
+    monkeypatch.setattr(
+        pytard, "_MODAL_FFT_WORKSPACE_BYTES", 15 * angles.size * np.dtype(np.complex128).itemsize,
+    )
+    actual = pytard._project_modal_impulse_fft(drive, angles, radius, readout)
+    assert np.asarray(actual).tobytes() == np.asarray(expected).tobytes()
+
+
+def test_modal_accumulator_reuses_spectra_without_carrying_previous_bins():
+    modal_bins = pytest.importorskip("puresound.audio.rir.render.low_frequency._modal_bins")
+    accumulate = modal_bins.compatible_accumulator()
+    if accumulate is None:
+        pytest.skip("runtime complex multiply does not match the compiled kernel")
+    bins = np.array([0, 1, 0], dtype=np.intp)
+    updates = np.array([[0.5, 0.25, 0.125]], dtype=np.complex128)
+    spectra = np.full((1, 2, 3), np.nan, dtype=np.complex128)
+    for sign in (1, -1):
+        terms = sign * np.array([[2 + 3j, 4 + 5j, 6 + 7j]])
+        accumulate(bins, updates, terms, spectra)
+        expected = sign * np.array([[[8 + 10j, 4 + 5j, 0], [1.75 + 2.375j, 1 + 1.25j, 0]]])
+        expected[..., -1] = 0
+        assert spectra.tobytes() == expected.tobytes()
+
+
+def test_compatible_modal_accumulator_returns_none_with_numba_jit_disabled():
+    pytest.importorskip("puresound.audio.rir.render.low_frequency._modal_bins")
+    subprocess.run(
+        [
+            sys.executable, "-B", "-c",
+            "from puresound.audio.rir.render.low_frequency._modal_bins import compatible_accumulator; "
+            "assert compatible_accumulator() is None",
+        ],
+        env=os.environ | {"NUMBA_DISABLE_JIT": "1"},
+        check=True,
+    )
 
 
 @pytest.fixture(scope="module")

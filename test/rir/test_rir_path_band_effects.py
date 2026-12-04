@@ -7,6 +7,7 @@ import pytest
 
 from puresound.audio.rir.contracts import HybridRIRConfig
 from puresound.audio.rir.path_events import (
+    band_filter,
     PathBandGain,
     PathEvent,
     apply_fresnel_kirchhoff_occlusion,
@@ -38,6 +39,17 @@ from puresound.audio.rir.scene.schema import MaterialSpectrum, Pose, SceneObject
 from puresound.audio.rir.scene.world_presets import world_preset
 
 SR = 16000
+
+
+def test_band_filter_grid_is_read_only_and_each_response_is_a_fresh_copy():
+    bands = (125.0, 1000.0)
+    _, *grid_arrays = band_filter._design_grid(bands, SR, band_filter.BAND_FILTER_TAPS)
+    assert all(not array.flags.writeable for array in grid_arrays)
+    gain = PathBandGain(list(bands), [1.0, 0.5], "test")
+    fir = minimum_phase_band_filter(gain, SR)
+    expected = fir.copy()
+    fir[:] = 0.0
+    assert minimum_phase_band_filter(gain, SR).tobytes() == expected.tobytes()
 
 
 def magnitude_db(taps, frequency, offsets=None):
