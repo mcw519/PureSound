@@ -2,56 +2,49 @@
 
 English version: [rir_bank_v2.md](rir_bank_v2.md)
 
-本頁是 RIR bank 格式（「M6」bank；manifest schema `puresound.rir_bank.v2`）的
-權威說明：bank 如何排版、切分、檢查、發佈與升級。訓練工作如何讀取已發佈的 bank
-見 [bank loader](rir_bank.zh-TW.md)。
+本頁為 RIR bank 格式（manifest schema `puresound.rir_bank.v2`）的權威規格：目錄
+結構、房間互斥切分、決定性生成、逐項品質控管（QC）、發佈打包、實測 RIR 匯入與
+上線升級條件。訓練端讀取介面見 [RIR bank loader](rir_bank.zh-TW.md)；CLI 操作步驟見
+[RIR 生成指南](../../../egs/rir_generation/README.zh-TW.md)。
 
-一個 WAV 目錄無法保證 train 與 test 的房間不混用、某個 item 就是當初生成的那一個、
-或它通過了任何檢查。Bank 格式把這些都變成 bank 本身可用雜湊驗證、fail-closed
-的性質。
+所有核心保證——訓練與測試房間永不混用、項目內容與生成時完全一致、未通過 QC 的項目
+不得進入訓練——皆在 manifest 與發佈檔內透過雜湊驗證與 fail-closed 機制強制執行。
 
-## 排版
+## 目錄結構
 
 ```text
 <bank>/
-├── rir_bank_manifest.json         # 唯一可信來源
-├── rir_bank_generation_audit.json # 生成紀錄
-├── rir_bank_qc_summary.json       # QC 之後
+├── rir_bank_manifest.json              # 唯一可信來源與 SHA-256 索引
+├── rir_bank_generation_audit.json      # 生成紀錄
+├── rir_bank_qc_summary.json            # QC 政策與通過／隔離統計
 ├── indexes/{train,validation,test}.jsonl
-├── qc/items/<item_id>.json        # 每個 item 一份 QC 報告
-├── qc/candidate_indexes/{split}.jsonl
-├── qc/quarantine/index.jsonl
-└── room_000000/room_000000_000000.{wav,json}   # 32-bit float WAV + sidecar
+├── qc/items/<item_id>.json             # 逐項 QC 報告
+├── qc/candidate_indexes/{split}.jsonl  # 各 split 通過 QC 的項目索引
+├── qc/quarantine/index.jsonl           # 被隔離項目與失敗原因
+└── room_000000/room_000000_000000.{wav,json}
 ```
+
+每個項目由 32-bit float WAV 與同名 JSON sidecar 組成。雜湊一律對排序後的
+canonical JSON（不允許 NaN）及 `canonicalize_float_wav_header` 計算，確保相同內容
+產生完全一致的摘要。
 
 ## Manifest
 
-`RIRBankManifest` 包含：
+`RIRBankManifest` 記錄下列資訊：
 
 | 欄位 | 內容 |
 |---|---|
-| `bank_id`、`release_status` | 身分；狀態為 `draft`、`candidate` 或 `production` |
-| `split_policy` | `BankSplitPolicy`：policy id、seed、各 split 比例 |
-| `generator` | `BankGeneratorProvenance`：產生器 id 與版本、`code_revision`、`config_sha256`、`task_plan_sha256`、seed |
-| `renderer_profiles` | `BankRendererProfile`：低／高頻 backend、scene schema、renderer 設定雜湊、`evidence_tier`（`development`、`empirical_candidate`、`production_approved`），以及可選的校準、殘差與核准報告雜湊 |
-| `items` | 每個 item 一筆 `RIRBankItem`（見下） |
+| `bank_id`、`release_status` | Bank 識別碼與狀態（`"draft"`、`"candidate"` 或 `"production"`） |
+| `split_policy` | `BankSplitPolicy`：切分策略 ID、seed、各 split 比例 |
+| `generator` | `BankGeneratorProvenance`：產生器 ID 與版本、`code_revision`、`config_sha256`、`task_plan_sha256`、seed |
+| `renderer_profiles` | `BankRendererProfile`：低／高頻 backend、場景 schema、設定雜湊、`evidence_tier`（`"development"`、`"empirical_candidate"`、`"production_approved"`）以及選用的核准／校準報告雜湊 |
+| `items` | 逐項 `RIRBankItem`（含 `item_id`、`room_id`、`acoustic_space_id`、`scene_id`、`split`、`generation_seed`、`origin`、`renderer_profile_id`、`signal_variant`、`level_policy`、WAV/JSON 路徑與 SHA-256、`scene_sha256`、音訊標頭、`qc_status` 及報告路徑／雜湊） |
 | `split_indexes` | 各 split JSONL 索引的路徑、SHA-256 與筆數 |
-| `manifest_sha256` | 其餘所有內容之 canonical JSON 的 SHA-256 |
+| `manifest_sha256` | 其餘所有欄位 canonical JSON 的 SHA-256 |
 
-每筆 `RIRBankItem` 記錄 `item_id`、`room_id`、`acoustic_space_id`、`scene_id`、
-`split`、`generation_seed`、`origin`（`synthetic`、`real`、`mixed`）、
-`renderer_profile_id`、`signal_variant`（`physical`、`physical_residual`、
-`measured`）、`level_policy`（`calibrated`、`peak_normalized`、
-`native_measured`）、WAV 與 JSON 的路徑及 SHA-256、canonical scene 的 SHA-256、
-音訊標頭（取樣率、channel 數、frame 數），以及 QC 狀態（`pending`、`pass`、
-`fail`）與報告路徑和雜湊。
+## 房間互斥切分
 
-雜湊使用 canonical JSON（排序鍵、不允許 NaN）與 `canonicalize_float_wav_header`，
-讓相同內容永遠產生相同位元組。
-
-## Split
-
-Split 以**聲學空間（acoustic space）**而非 item 為單位指派
+切分以**聲學空間（acoustic space）**而非個別 item 為單位
 （`puresound.m6_split.sha256_acoustic_space.v1`）：
 
 ```text
@@ -59,133 +52,132 @@ u = int(SHA-256(policy_id ‖ seed ‖ acoustic_space_id)[:8]) / 2^64
 split = u < f_train 則 train；u < f_train + f_val 則 validation；否則 test
 ```
 
-預設比例為 0.8 / 0.1 / 0.1。合成房間的 acoustic space id 是對房間層級 scene——
-尺寸、表面、材質、環境、物件——取雜湊，不含聲源與 receiver 擺位，所以同一房間
-渲染的所有 item 都落在同一個 split。指派只取決於 id，與 item 順序或 bank 大小無關。
-若 task plan 會讓任何 split 變空，生成會拒絕執行。
+預設比例為 `0.8 / 0.1 / 0.1`。對合成房間而言，`acoustic_space_id` 僅對房間層級屬性
+（尺寸、表面、材質、大氣環境、物件）取雜湊，不包含聲源與麥克風座標，因此同一房間
+渲染出的所有項目必定落於同一個 split，不受 bank 大小或生成順序影響。若排程導致
+任一 split 為空，生成將拒絕啟動。
 
-`audit_rir_bank_manifest` 驗證：manifest 雜湊、每個 split 非空、每筆指派符合
-policy、acoustic space 與 room id 在各 split 間互斥、每個資產存在且雜湊與標頭相符、
-sidecar 身分與 scene 雜湊相符、split 索引與 item 相符、task plan 雜湊相符，以及
-`production` 狀態有已核准的 renderer profile、通過的 QC 與固定（非 dirty）的
-code revision 作為依據。
+`audit_rir_bank_manifest` 驗證 manifest 雜湊、各 split 非空且符合策略、各 split 間
+房間與聲學空間互斥、檔案與標頭相符、sidecar 身分與 `scene_sha256` 一致、`task_plan_sha256`
+吻合；若狀態為 `"production"`，則額外要求已核准的 renderer profile、通過的 QC 與乾淨
+（非 dirty）的程式碼修訂版。
 
-## 生成
+## 生成與長度規劃
 
-`generate_hybrid_rir.py --emit-m6-manifest` 在所有 item 完成後寫出 manifest、
-split 索引與生成紀錄；`generate_m6_bank.py` 把生成、QC 與 release 打包包成一個
-指令。所有會影響內容的選項（backend、scene 版本、取樣率、長度、seed、範圍）
-都進入設定雜湊，改其中一個就會得到不同的 bank。相同參數下兩次全新執行產生
-相同的 `manifest_sha256`。
+- `generate_hybrid_rir.py --emit-m6-manifest` 在生成完成後寫出並稽核 manifest、
+  split 索引與生成紀錄；`generate_m6_bank.py` 則一次串接生成、QC 與發佈打包。
+  所有影響內容的參數皆進入 `config_sha256`，相同參數可完全重現相同的 `manifest_sha256`。
+- **逐場景時長規劃（`--rir-algorithm v2`）。** 生成 `v2` bank 時，`--duration` 代表
+  每筆項目的**最低長度**。生成器依每個場景配置：
+  `latest_direct_s + (50 / 60) × longest_predicted_rt60_s + tail_fade_ms`，
+  其中 `longest_predicted_rt60_s` 取所有有效倍頻帶予測的最大值（使用 `*-material`
+  低頻 backend 時一併納入最長有限模態 RT60）。50 dB 預算涵蓋 T30 擬合終點的 −35 dB、
+  `v2` QC 要求的 10 dB 擬合後餘裕，以及 5 dB 衰減曲率緩衝。
+- **續跑安全檢查。** `--resume` 僅在現存項目的任務身分、WAV/JSON 雜湊、場景雜湊與
+  音訊標頭完全吻合時才會略過重算；若輸出目錄內含有不同 `rir_algorithm` 或
+  `rir_v2_render_revision` 產生的項目，程式會直接報錯拒絕混用。
 
-Resume 只在 item 記錄的 task 身分、WAV 雜湊、scene 雜湊與音訊標頭都符合目前計畫
-時才沿用它；缺失或被修改的 item 會重新生成。變更過的 renderer、revision、長度或
-其他生成輸入無法混入既有 bank。
+## 逐項品質控管（QC）
 
-## 品質控管（QC）
+`run_rir_bank_qc` 依 `RIRBankQCPolicy`（`legacy` 採 `puresound.rir_bank_qc.physical.v1`，
+`v2` 採 `puresound.rir_bank_qc.physical.v2`）檢查每個項目，並標記為 `pass`、`fail`
+（送入隔離區）、`not_evaluable` 或 `not_applicable`：
 
-`run_rir_bank_qc` 以 `RIRBankQCPolicy`（`puresound.rir_bank_qc.physical.v1`）
-評估每個 item，並為每個 item 寫一份報告。每項檢查有四種狀態之一：
+- **結構檢查：** 檔案存在且雜湊相符；JSON 可讀且身分與 `scene_sha256` 吻合；音訊可讀、
+  形狀吻合、有限且達最低能量；峰值符合 `level_policy`（`peak_normalized` 與
+  `native_measured` 須滿足 `|peak| ≤ 1`，`calibrated` 須有限）；`channel_map`
+  完整無重複；聲速為正有限值。
+- **逐聲道物理檢查：**
+  - `prearrival_energy`：`floor(d / c · fs)` 之前的峰值不得超過該聲道峰值的
+    `maximum_prearrival_relative_peak`（`1e-7`）；
+  - `direct_arrival_timing`：偵測起始點與 `d / c` 偏差在 `1 ms` 以內；
+  - `insufficient_tail_energy`：`50 ms` 之後須保有最低能量比例；
+  - `implausible_spectral_tilt`：頻譜斜率須在 `±18 dB/octave` 以內；
+  - `implausible_t20`：外推 RT60 須在 `[0.02, 20]` s 內、擬合 `R² ≥ 0.70` 且達
+    全頻／倍頻帶涵蓋率（`v2` 另要求 T20/T30 擬合終點後至少尚有 `10 dB` 實測衰減餘裕）；
+  - `insufficient_late_echo_density`：Abel 歸一化晚期回音密度 `≥ 0.40`。
+- **資訊紀錄：** 近／遠場 DRR 落差；`spatial_pair_metrics` 固定為 `not_applicable`，
+  因多聲道項目代表同房多個聲源而非同步麥克風陣列。
 
-| 狀態 | 意義 |
-|---|---|
-| `pass` | 可量測且在界限內 |
-| `fail` | 違反硬性不變量；severity 為 `quarantine` 時該 item 被隔離 |
-| `not_evaluable` | 訊號或 metadata 不足以支持可靠估計 |
-| `not_applicable` | 此檢查不適用於此 item |
+製作峰值正規化發佈版本時，會自動沿用來源 bank 記錄的 QC 政策。
 
-缺少的證據永遠不會被轉成 pass 或 fail。
+## 發佈打包
 
-**結構檢查：** 資產存在且雜湊相符；metadata 可讀；身分與 scene 雜湊相符；
-音訊可讀、形狀符合宣告、有限且非靜音；峰值符合 level policy（`peak_normalized`
-與 `native_measured` 要求 `|peak| ≤ 1`，`calibrated` 只要求峰值有限）；channel map 恰好涵蓋每個
-channel 一次；聲速合乎物理。
-
-**逐 channel 物理檢查**（失敗即隔離 item）：`prearrival_energy`
-（`floor(d / c · fs)` 之前的能量超過峰值的 `maximum_prearrival_relative_peak`）、
-`direct_arrival_timing`（偵測到的直達路徑與 `d / c` 相差 1 ms 以內）、
-`insufficient_tail_energy`（50 ms 之後）、`implausible_spectral_tilt`
-（超過 ±18 dB/octave）、`implausible_t20`（RT60 超出 0.02–20 s）、衰減擬合
-R² ≥ 0.70 與衰減涵蓋率、octave 衰減涵蓋率，以及晚期回音密度 ≥ 0.4。
-
-**僅供參考：** 近／遠場 DRR 關係，以及空間成對指標；後者為 `not_applicable`，
-因為 bank item 的各 channel 是彼此獨立的聲源到麥克風路徑，不是同步 receiver。
-
-QC 寫出 `qc/candidate_indexes/`（各 split 通過的 item）與
-`qc/quarantine/index.jsonl`，更新 manifest 中每個 item 的狀態與報告雜湊，並把
-policy 連同其內容雜湊一起存下，讓門檻改變時產生可區分的證據。失敗的 item
-永遠不會進入 release 索引。
-
-## Release
-
-`build_m6_variant_release(source_bank, output, measured_bank_root=None, ...)`
-從一個已 QC 的 bank 建出不可變的 release（`rir_bank_release.json`，schema
-`puresound.rir_bank_release.v1`）。它拒絕寫入已存在的目錄。
+`build_m6_variant_release(source_bank, output, measured_bank_root=None, ...)` 從已
+通過 QC 的 bank 建立不可變發佈目錄（`rir_bank_release.json`，schema
+`puresound.rir_bank_release.v1`），且拒絕寫入已存在的目錄：
 
 | Variant | 內容 |
 |---|---|
-| `synthetic_calibrated` | 已 QC bank 的複本（`variants/calibrated/`） |
-| `synthetic_peak_normalized` | 相同 item，每個 item 一個共同增益縮放到峰值 0.98（`variants/peak_normalized/`） |
-| `measured_native` | 有提供時，一個通過 QC 的量測 bank（`variants/measured_native/`） |
+| `synthetic_calibrated` | 已 QC 合成 bank 的完整複本（`variants/calibrated/`） |
+| `synthetic_peak_normalized` | 相同項目每組乘上單一共用縮放因子使 `max |h| = 0.98`（`variants/peak_normalized/`） |
+| `measured_native` | 有提供時納入已通過 QC 的實測 bank（`variants/measured_native/`） |
 
-| Recipe | Variant | Origin 權重 |
+| Recipe | 包含 Variant | 預設 Origin 權重 |
 |---|---|---|
-| `synthetic_calibrated` | calibrated | synthetic 1.0 |
-| `synthetic_peak_normalized` | peak-normalized | synthetic 1.0 |
-| `real_native` | measured | real 1.0 |
-| `mixed_calibrated_real` | calibrated + measured | 預設 synthetic 0.5、real 0.5 |
+| `synthetic_calibrated` | `synthetic_calibrated` | `synthetic: 1.0` |
+| `synthetic_peak_normalized` | `synthetic_peak_normalized` | `synthetic: 1.0` |
+| `real_native` | `measured_native` | `real: 1.0` |
+| `mixed_calibrated_real` | `synthetic_calibrated` + `measured_native` | `synthetic: 0.5`, `real: 0.5` |
 
-沒有量測 bank 時，`real_native` 與 `mixed_calibrated_real` 會以 `blocked` 狀態
-寫出並附原因。每個可用的 recipe 在 `recipes/<recipe_id>/` 下有各 split 的索引，
-每個 variant 有一份聲學統計 `distribution.json`。Origin 逐 item 保持可見，而不是
-併入一個沒有標記的目錄。`audit_m6_variant_release` 會從 parent 重新推導每個
-child variant，並把判定快取在 release 旁（`.m6_release_audit_cache.json`）。
+未提供 `measured_bank_root` 時，`real_native` 與 `mixed_calibrated_real` 會標示為
+`blocked`。`audit_m6_variant_release` 從母體重新推導子 variant 驗證一致性，並於發佈
+目錄旁寫入快取（`.m6_release_audit_cache.json`）。
 
-## 量測 RIR
+## 實測 RIR 匯入
 
-`bank/measured_ingest.py`（`build_measured_m6_bank`）把公開的量測 RIR 轉成一個
-`measured` bank。公開語料以直達到達為時間零點，而 bank 定義 `t = 0` 為發聲瞬間，
-所以原始語料會在 `prearrival_energy` 失敗。Ingest 在不改動響應本身的前提下把
-傳播延遲補回去
-（`puresound.measured_time_origin.iso3382_onset_to_geometric_arrival.v1`）：
+公開實測語料常將 `t = 0` 設於直達到達時刻而非發聲時刻，直接送入 bank 會因缺少
+傳播延遲而未通過 `prearrival_energy`。`bank/measured_ingest.py`（`build_measured_m6_bank`）
+依 `puresound.measured_time_origin.iso3382_onset_to_geometric_arrival.v1` 進行對齊：
 
-1. 找出 ISO 3382-1 起始點：第一個高於峰值下 20 dB、且高出噪音底 20 dB 的 sample。
-2. 平移 channel，讓起始點落在依公開聲源–receiver 距離算出的
-   `floor(d / c · fs)`，並把它之前的區段靜音。
-3. 遇到以下情況時拒收該 channel 而不是修補：起始點前有獨立的更早到達
-   （`earlier_arrival`）、靜音會移除超過 1 % 的能量（`removed_energy`）、或平移量
-   不合理（`implausible_shift`）。一個 channel 被拒收即整個 item 被拒收。
+1. 找出 ISO 3382-1 起始點（第一個高於峰值下 `20 dB` 且高於噪音底 `20 dB` 的樣本）。
+2. 平移波形使起始點落在依公開距離算出的 `floor(d / c · fs)`（含極短淡入邊界），並將
+   幾何到時之前的區段靜音。
+3. 若發現明顯高於噪音的 `earlier_arrival`、靜音移除超過 1% 總能量（`removed_energy`）、
+   `weak_direct_path` 或位移量不合理（`implausible_shift`），則整筆拒收而不強行修補。
 
-沒有公開環境資料的語料假設為 20 °C、50 % RH，並記在每個 item 的 scene 中，讓 QC
-用同一個聲速重算到達時間。對齊後的 item 與合成 item 經過相同的 QC。量測資料只
-在授權與來源允許衍生訓練使用時才可使用。
+未提供量測溫濕度的語料一律標記為假設 `20 °C / 50 % RH`（聲速記於 `scene.environment`），
+並通過與合成 bank 相同的 QC 閘門。
 
-## 升級為 production
+## 實測房間驗收與上線升級
 
-技術上有效的 bank 是 `candidate`。升級需要單元測試無法提供的證據，由
-`evaluate_m6_release` 收集、`build_m6_production_decision` 認證
-（`rir_bank_production_decision.json`）：
+技術上合規的 bank 狀態為 `candidate`。升級至 `production`（`evaluate_m6_release` +
+`build_m6_production_decision`）須具備：
 
-- `empirical` 層級的受控聽測，至少 `MINIMUM_EMPIRICAL_PARTICIPANTS`（20）位
-  受試者，含 hidden reference 與 degraded anchor；沒有受試者的執行是
-  `contract_fixture`，不算數；
-- 房間互斥的下游訓練與評估；
-- renderer profile 在 QC 之前就核准（`production_approved`），因為 QC summary
-  綁定 manifest 雜湊；
-- 四個 recipe 全部可用、所有 variant item 通過 QC、revision 固定；
-- 聲學、ML 與 release 的簽核，以及可稽核的證據包。
+1. **`empirical` 層級受控聽測：** 至少 20 位真人受試者，含隱藏參考音與降級錨點（未附
+   真人回覆時僅為 `contract_fixture`，不計入實證）。
+2. **房間互斥的下游模型訓練與評估。**
+3. **保留實測房間驗收（`compare_bank_to_measured_reference`）。** 透過
+   `--acceptance-reference-bank` 傳入未出現在任何發佈 variant 內的已 QC 實測 bank。
+   驗收以**實體房間中位數**為樣本（避免同房多聲道重複計數），並將合成房間篩選至與
+   實測房間重疊的區間（`volume_m3` 容許 `1.5×`、中頻 `mid_t20_s` 容許 `1.25×`）。
+   在 `250, 500, 1000, 2000 Hz` 四個倍頻帶上（距離並以 Sabine 臨界距離
+   $r_c = \sqrt{24\ln(10)\,V / (16\pi \cdot 343 \cdot T_{20})}$ 歸一化分箱）評估四道閘門：
+   - *各頻帶殘響時間：* T20 比值 `250/1000`、`500/1000`、`2000/1000`（±15% 容許值）。
+   - *直達與清晰度隨距離變化：* 逐倍頻帶扣除擴散場基準後的殘差 `DRR + 20 log10(d / r_c)`
+     （±3 dB）與 Barron–Lee 清晰度殘差
+     `C50 − 10 log10(((d / r_c)^(-2) + 1 − e^(-6 ln(10)·0.05/T20)) / e^(-6 ln(10)·0.05/T20))`
+     （±2 dB）。
+   - *衰減曲線形狀：* `T30 / T20 − 1`（±0.05）與 `EDT / T20`（±15%）。
+   - *早期反射結構：* `mixing_time_ms / sqrt(volume_m3)` 與
+     `late_normalized_echo_density`（±25%）。
 
-憑證會對照不可變的 release 驗證；`require_production=True` 的 loader 會拒絕沒有
-有效且已核准憑證的 release。不要繞過缺少的證據，或把 development profile 重新
-標記來滿足 production 旗標。
+   當房間中位數差異的 95% bootstrap 信賴區間落在容許值內，且超出合成 95% 覆蓋範圍
+   （加計容許值）的實測房間數未顯著高於隨機預期時為 `pass`；若實測房數少於 3 間或
+   合成房數少於 5 間則為 `not_evaluable`。四道閘門必須全部通過。
+4. **於 QC 前完成簽章的 `production_approved` renderer profile**、四個 recipe 皆為
+   `ready`、固定乾淨的程式碼修訂版，以及聲學／ML／發佈簽核證據包。
 
-## Release 檢查清單
+`PreGeneratedReleaseBank(..., require_production=True)` 會拒絕任何缺乏有效已核准
+憑證的發佈目錄。
 
-1. 以固定的 recipe 與乾淨的 code revision 生成或 resume。
-2. 執行 manifest 稽核與 QC。
-3. 從已 QC 的 bank（以及剪除後的量測 bank，如有）建 release。
-4. 稽核量測來源的授權與出處。
-5. 把實證證據與實作測試分開記錄。
-6. 訓練前，從最終 release 載入每個已發佈的 split。
+## 發佈檢查清單
 
-各步驟的指令見 [RIR generation 指南](../../../egs/rir_generation/README.zh-TW.md)。
+1. 在乾淨的 git 修訂版上以固定配方生成或續跑 bank。
+2. 執行 manifest 稽核與逐項 QC。
+3. 從通過 QC 的合成 bank（與篩除後的實測 bank）建立發佈版本。
+4. 確認實測語料的授權與來源合規。
+5. 收集真人聽測、下游評估與保留實測房間驗收證據。
+6. 訓練與評估一律從發佈 recipe 或切分後的 view 載入對應 split，不得直讀未切分根目錄。
+
+各步驟指令見 [RIR 生成指南](../../../egs/rir_generation/README.zh-TW.md)。

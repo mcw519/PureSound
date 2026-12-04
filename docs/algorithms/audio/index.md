@@ -32,7 +32,7 @@ Runnable tools and examples: [RIR generation recipe](../../../egs/rir_generation
 | [Multiband FDN](multiband_fdn.md) | Passive multiband feedback-delay-network late field |
 | [Early/late coupling](rir_late_coupling.md) | Joining the path-event early field to the FDN tail at matched energy |
 | [Moving-source rendering](dynamic_scene.md) | Keyframed talkers in a static room: path filters, continuous travel time, occlusion, late field along the path |
-| [PathEvent limitations](path_event_audit.md) | Known limitations of the shared PathEvent stack, with measurements and opt-in corrections |
+| [PathEvent choices and limits](path_event_audit.md) | Fractional delays, directivity, occlusion/diffraction, boundary priors, and order limits |
 | [Spatial RIR](spatial_rir.md) | Synchronised microphone-array, FOA and BRIR rendering |
 | [RIR metrics](rir_metrics.md) | Decay, clarity, DRR, noise floor, echo density, IACC and coherence |
 | [Attribution](rir_attribution.md) | Exact direct/early/late decomposition for renderer audits |

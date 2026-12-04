@@ -37,6 +37,7 @@ from puresound.audio.rir.metrics import analyze_echo_density, analyze_rir
 
 
 RIR_BANK_QC_POLICY_ID = "puresound.rir_bank_qc.physical.v1"
+RIR_BANK_QC_V2_POLICY_ID = "puresound.rir_bank_qc.physical.v2"
 RIR_BANK_ITEM_QC_SCHEMA_VERSION = "puresound.rir_bank_item_qc.v1"
 RIR_BANK_QC_RELEASE_SCHEMA_VERSION = "puresound.rir_bank_qc_release.v1"
 DEFAULT_MANIFEST_NAME = "rir_bank_manifest.json"
@@ -108,7 +109,7 @@ class RIRBankQCPolicy:
         if not centers or any(not math.isfinite(value) or value <= 0 for value in centers):
             raise ValueError("octave centers must be finite and positive")
         object.__setattr__(self, "octave_centers_hz", centers)
-        if self.policy_id != RIR_BANK_QC_POLICY_ID:
+        if self.policy_id not in (RIR_BANK_QC_POLICY_ID, RIR_BANK_QC_V2_POLICY_ID):
             raise ValueError("unsupported RIR bank QC policy")
 
     def to_dict(self) -> dict[str, Any]:
@@ -567,6 +568,7 @@ def evaluate_rir_bank_item(
                 direct_index=direct_index,
                 octave_centers_hz=policy.octave_centers_hz,
                 echo_density=True,
+                rir_algorithm="v2" if policy.policy_id == RIR_BANK_QC_V2_POLICY_ID else "legacy",
             )
             active_threshold = max(1e-12, channel_peak * 1e-8)
             active_samples = np.flatnonzero(magnitude >= active_threshold)
@@ -623,7 +625,11 @@ def evaluate_rir_bank_item(
 
         t20 = metrics.get("t20")
         decay_status = "not_evaluable"
-        decay_reason = "T20 interval is not available above the estimated noise floor"
+        decay_reason = (
+            "T20 interval lacks usable decay or 10 dB of tail headroom"
+            if policy.policy_id == RIR_BANK_QC_V2_POLICY_ID
+            else "T20 interval is not available above the estimated noise floor"
+        )
         if isinstance(t20, Mapping):
             rt60_s = _finite(t20.get("rt60_s"))
             r_squared = _finite(t20.get("r_squared"))

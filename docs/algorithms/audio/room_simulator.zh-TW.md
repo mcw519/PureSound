@@ -34,6 +34,7 @@ class RoomImpulseResponseSimulator:
     nsample: Optional[int] = None                  # RIR 長度；None = int(RT60 · fs)
     order: int = -1                                # 反射階數；-1 = 全部
     hp_filter: bool = True                         # Allen–Berkley 高通（去除累積的 DC）
+    rir_algorithm: RIRAlgorithm = "legacy"         # "v2" 寫入幾何 direct_sample 供 DRR 與對齊使用
 ```
 
 YAML 區塊是 `augmentation_reverb.simulator`，key 相同，另有 `used`、
@@ -80,6 +81,10 @@ YAML 區塊是 `augmentation_reverb.simulator`，key 相同，另有 `used`、
  "source_receiver_distance": float,           # 實際距離，m
  "drr_db": float}                             # compute_drr_db，2.5 ms 窗
 ```
+
+設為 `rir_algorithm="v2"` 時，metadata 另包含 `"direct_sample"`（若落在長度內則為
+`floor(distance / sound_speed * sample_rate)`，否則為 `None`），且
+`compute_drr_db` 以該樣本為直達錨點。
 
 ## 精確距離：模擬器與 bank 的差別
 

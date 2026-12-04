@@ -47,7 +47,31 @@ def test_ace_scan_skips_positions_missing_from_the_distance_table(tmp_path):
     converter.scan_ace(tmp_path / "in", tmp_path / "stage", manifest)
 
     entries = _read_manifest(manifest)
-    assert [(e["room_id"], e["distance_m"]) for e in entries] == [("ace_Office_1", 1.16)]
+    assert [(e["room_id"], e["distance_m"]) for e in entries] == [("ace_Office_1", 1.25)]
+    assert entries[0]["measured_room"] == {
+        "room_id": "ace_Office_1", "volume_m3": pytest.approx(3.32 * 4.83 * 2.95),
+    }
+
+
+def test_but_scan_carries_the_physical_room_and_volume_into_the_bank(tmp_path):
+    for mic, distance in (("MicID01", 0.6), ("MicID02", 2.5)):
+        capture = tmp_path / "in" / "VUT_FIT_L207" / mic / "SpkID03_20170824_S" / "01"
+        _write_rir(capture / "RIR" / "rir.wav")
+        (capture / "mic_meta.txt").write_text(
+            f"$EnvVolume\t99.5\n$EnvMic1RelDistance\t{distance}\n$EnvMic1RelRT60\t0.7\n",
+            encoding="utf-8",
+        )
+    manifest = tmp_path / "m.jsonl"
+
+    converter.scan_but(str(tmp_path / "in"), str(manifest))
+    converter.manifest_to_bank(str(manifest), str(tmp_path / "bank"), 1.0, SAMPLE_RATE, 1)
+
+    # One acoustic space per loudspeaker position, one physical room for both.
+    item = "VUT_FIT_L207__SpkID03_0000"
+    scene = json.loads((tmp_path / "bank" / item / f"{item}.json").read_text())["scene"]
+    assert [channel["measured_room"] for channel in scene["channel_map"]] == [
+        {"room_id": "but_VUT_FIT_L207", "volume_m3": 99.5}
+    ] * 2
 
 
 def test_empty_diffrir_scan_warns_instead_of_failing(tmp_path, capsys):

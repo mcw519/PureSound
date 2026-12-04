@@ -288,3 +288,40 @@ def test_union_bank_rejects_bad_weights_and_stray_top_level_options(tmp_path):
         )
     with pytest.raises(ValueError, match="non-empty list"):
         aug.init_room_bank({"used": True, "banks": []})
+
+
+@pytest.mark.parametrize("measured", [False, True])
+def test_bank_uses_known_direct_arrival_for_drr_and_target_replay(tmp_path, measured):
+    folder = tmp_path / "room"
+    folder.mkdir()
+    direct = 100
+    if measured:
+        scene = {"origin": "real"}
+        extra = {"measured_alignment": {"channels": [{
+            "status": "aligned", "channel": 0,
+            "detected_onset_sample": 20, "shift_samples": direct - 20,
+        }]}}
+    else:
+        scene = {"environment": {"sound_speed_m_s": 320}}
+        extra = {"config": {"sound_speed": 343}}
+    scene["channel_map"] = [{"channel": 0, "label": "near_0", "distance_m": 2.0}]
+    (folder / "metadata.json").write_text(json.dumps({"scene": scene, **extra}))
+    impulse = np.zeros(1200)
+    impulse[direct] = -1
+    impulse[direct + 400] = 2
+    sf.write(folder / "rir_5ch.wav", impulse, 16000, subtype="FLOAT")
+
+    augmentor = AudioEffectAugmentor(rir_algorithm="v2")
+    augmentor.init_room_bank({"used": True, "folder": str(tmp_path)})
+    excitation = torch.zeros(1, 1600)
+    excitation[0, 400] = 1
+    full = augmentor.apply_rir(excitation)
+    short = augmentor.apply_rir(excitation, "direct", rir_id=full.detail.rir_id)
+    assert full.detail.metadata["direct_sample"] == direct
+    assert short.detail.metadata["direct_sample"] == direct
+    assert full.detail.metadata["drr_db"] == pytest.approx(-6.0205999)
+    torch.testing.assert_close(short.wav, -0.5 * excitation, atol=1e-6, rtol=0)
+
+    resampled = augmentor.apply_rir(excitation, "direct", sr=8000, rir_id=full.detail.rir_id)
+    assert resampled.detail.metadata["direct_sample"] == direct // 2
+    assert full.detail.metadata["direct_sample"] == direct

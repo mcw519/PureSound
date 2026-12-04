@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import importlib.metadata
 import json
+import math
 import os
 import platform
 import random
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from multiprocessing import get_context
 from pathlib import Path
 
@@ -34,7 +35,8 @@ import soundfile as sf
 import torch
 from tqdm import tqdm
 
-from puresound.audio.rir.contracts import HybridRIRConfig
+from puresound.audio.rir.contracts import HybridRIRConfig, RIR_V2_RENDER_REVISION
+from puresound.audio.rir.metrics.spectral import valid_octave_centers
 from puresound.audio.rir.render.high_frequency import (
     PathEventFDNHighFrequencyBackend,
     PathEventHighFrequencyBackend,
@@ -46,6 +48,7 @@ from puresound.audio.rir.render.low_frequency import (
     GpuARDPytARDBackend,
     GpuARDPytARDCuPyBackend,
     ImpedanceModalLowFrequencyBackend,
+    material_modal_damping_metadata,
 )
 from puresound.audio.rir.scene.geometry import (
     distance_point_to_polygon as _distance_point_to_polygon,
@@ -54,9 +57,12 @@ from puresound.audio.rir.scene.geometry import (
 from puresound.audio.rir.scene.sampling import (
     HybridRIRScene,
     min_feasible_rt60 as _min_feasible_rt60,
+    place_microphone,
     sample_point as _sample_point,
+    sample_point_on_table,
     sample_polygon_obstacles,
     sample_source_in_horizontal_shell as _sample_source_in_horizontal_shell,
+    sample_table_under,
     upgrade_hybrid_scene_to_v2,
 )
 from puresound.audio.rir.physics.impedance.modes import (
@@ -79,7 +85,7 @@ from puresound.audio.rir.bank.schema import (
     task_plan_rows,
     write_split_indexes,
 )
-from puresound.audio.rir.scene.schema import SCENE_SCHEMA_VERSION
+from puresound.audio.rir.scene.schema import RoomSceneV2, SCENE_SCHEMA_VERSION
 
 
 _WORKER_CONTEXT = {}
@@ -105,6 +111,7 @@ def _parse_args(argv=None):
         help="Comma-separated CUDA devices assigned to workers, for example '0,1'.",
     )
     parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--rir-algorithm", choices=("legacy", "v2"), default="legacy")
     parser.add_argument(
         "--resume",
         action="store_true",
@@ -134,7 +141,10 @@ def _parse_args(argv=None):
     parser.add_argument("--m6-validation-fraction", type=float, default=0.1)
     parser.add_argument("--m6-test-fraction", type=float, default=0.1)
     parser.add_argument("--sample-rate", type=int, default=48000)
-    parser.add_argument("--duration", type=float, default=1.5)
+    parser.add_argument(
+        "--duration", type=float, default=1.5,
+        help="Output duration in seconds. For v2 M6 banks this is the minimum.",
+    )
     parser.add_argument("--crossover-hz", type=float, default=1000.0)
     parser.add_argument("--low-fmin-hz", type=float, default=20.0)
     parser.add_argument("--low-fmax-hz", type=float, default=1000.0)
@@ -245,6 +255,35 @@ def _parse_args(argv=None):
         "default leaves 0.95-2.05 m unoccupied; pass e.g. '--far-dist 1.10 3.5' "
         "to build a boundary-coverage bank.",
     )
+    parser.add_argument(
+        "--mic-height", nargs=2, type=float, default=[0.65, 1.35],
+        help="Height range (m) of a free-standing microphone.",
+    )
+    parser.add_argument(
+        "--source-height", nargs=2, type=float, default=[1.1, 1.8],
+        help="Talker mouth height range (m). Close talk needs it to overlap --mic-height.",
+    )
+    parser.add_argument(
+        "--mic-placement", nargs="+", default=["free=1"], metavar="KIND=WEIGHT",
+        help="Relative weights of the free, table, wall and ceiling microphone placements.",
+    )
+    parser.add_argument(
+        "--mic-surface-offset", nargs=2, type=float, default=[0.01, 0.25],
+        help="Distance range (m) from the table top, wall or ceiling.",
+    )
+    parser.add_argument(
+        "--source-directivity",
+        choices=("omnidirectional", "speech_cardioid", "speech_human"),
+        help="Talker directivity of v1 scenes. Defaults to the measured speech_human "
+        "pattern for --rir-algorithm v2 with a PathEvent high backend, and to "
+        "speech_cardioid otherwise.",
+    )
+    parser.add_argument(
+        "--source-facing", nargs=2, type=float, metavar=("WITHIN_M", "MAX_DEG"),
+        help="For talkers closer to the microphone than WITHIN_M, keep the mouth axis "
+        "within MAX_DEG of the direction to the microphone. Defaults to 0.35 90 for "
+        "--rir-algorithm v2 and to random orientation otherwise.",
+    )
     parser.add_argument("--pra-max-order", type=int, default=12)
     parser.add_argument("--pra-n-rays", type=int, default=20000)
     parser.add_argument(
@@ -334,7 +373,25 @@ def _parse_args(argv=None):
             "1/r source convention. Disable only for legacy diagnostics."
         ),
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.source_directivity is None:
+        # Pyroomacoustics has no frequency-dependent source pattern.
+        args.source_directivity = (
+            "speech_human"
+            if args.rir_algorithm == "v2" and args.high_backend != "pyroomacoustics"
+            else "speech_cardioid"
+        )
+    if args.source_facing is None and args.rir_algorithm == "v2":
+        args.source_facing = [0.35, 90.0]
+    if any(
+        kind == "table" and float(weight) > 0.0
+        for kind, _, weight in (item.partition("=") for item in args.mic_placement)
+    ) and not (args.rir_algorithm == "v2" and args.high_backend != "pyroomacoustics"):
+        parser.error(
+            "--mic-placement table needs --rir-algorithm v2 with a path-events high "
+            "backend; the others do not render the reflection off the table top"
+        )
+    return args
 
 
 def _parse_gpu_devices(raw_devices):
@@ -463,6 +520,10 @@ def _m6_renderer_config(args):
             args.impedance_residue_calibration
         ),
         "runtime_versions": _renderer_runtime_versions(args),
+        **(
+            {"rir_algorithm": "v2", "rir_v2_render_revision": RIR_V2_RENDER_REVISION}
+            if args.rir_algorithm == "v2" else {}
+        ),
     }
 
 
@@ -495,6 +556,14 @@ def _m6_scene_plan_config(config, args):
         "scene_version": args.scene_version,
         "room_type": args.room_type,
         "material_variation_scale": float(args.material_variation_scale),
+        **(
+            {"source_directivity": args.source_directivity}
+            if args.source_directivity != "speech_cardioid" else {}
+        ),
+        **(
+            {"source_facing": [float(value) for value in args.source_facing]}
+            if args.source_facing is not None else {}
+        ),
         "scene_sampling": {field: values[field] for field in scene_fields},
     }
 
@@ -503,7 +572,7 @@ def _m6_generation_context(config, args):
     renderer_config = _m6_renderer_config(args)
     scene_plan_config = _m6_scene_plan_config(config, args)
     content_config = {
-        "hybrid_rir_config": asdict(config),
+        "hybrid_rir_config": config.serialized_fields(),
         "scene_plan": scene_plan_config,
         "renderer": renderer_config,
         "n_rooms": int(args.n_rooms),
@@ -564,6 +633,52 @@ def _m6_acoustic_space_id(scene):
     return f"synthetic:{canonical_json_sha256(room_payload)}"
 
 
+def _m6_decay_duration_plan(scene, config, *, modal_loss_scale=None):
+    """Budget enough rendered tail to measure T20 under the existing QC gate."""
+    longest_rt60 = float(scene.rt60)
+    sound_speed = float(config.sound_speed)
+    if isinstance(scene, RoomSceneV2):
+        sound_speed = float(scene.environment.sound_speed_m_s)
+        predicted = scene.predicted_octave_rt60_s(
+            include_transmission=config.rir_algorithm == "v2",
+        )
+        octave_centers = valid_octave_centers(
+            config.sample_rate, (float(hz) for hz in predicted)
+        )
+        longest_rt60 = max(
+            longest_rt60,
+            max((predicted[f"{hz:g}"] for hz in octave_centers), default=0.0),
+        )
+        if modal_loss_scale is not None:
+            damping = material_modal_damping_metadata(
+                scene, replace(config, sound_speed=sound_speed),
+                loss_scale=modal_loss_scale,
+            )
+            finite_modal_rt60 = [
+                mode["rt60_s"]
+                for mode in damping["modes"]
+                if mode["amplitude_decay_rate_per_s"] > 0.0
+            ]
+            longest_rt60 = max(longest_rt60, max(finite_modal_rt60, default=0.0))
+    latest_direct_s = max(scene.source_distances()) / sound_speed
+
+    # T30 runs through -35 dB and QC requires another 10 dB after the fit;
+    # the measured-acceptance gate compares T30 with T20. Budget 5 additional
+    # dB for curvature and keep the fade outside that span.
+    decay_budget_db = 50.0
+    duration_s = (
+        latest_direct_s + decay_budget_db / 60.0 * longest_rt60
+        + float(config.tail_fade_ms) * 1e-3
+    )
+    return {
+        "minimum_frame_count": config.num_samples,
+        "frame_count": max(config.num_samples, math.ceil(duration_s * config.sample_rate)),
+        "latest_direct_s": latest_direct_s,
+        "longest_predicted_rt60_s": longest_rt60,
+        "decay_budget_db": decay_budget_db,
+    }
+
+
 def _attach_m6_task_contract(tasks, config, args):
     context = _m6_generation_context(config, args)
     policy = context["split_policy"]
@@ -576,6 +691,17 @@ def _attach_m6_task_contract(tasks, config, args):
         if previous != acoustic_space_id:
             raise RuntimeError("one room_id produced multiple acoustic-space identities")
         task_seed = _m6_task_seed(args.seed, task["sample_id"])
+        frame_count = config.num_samples
+        if config.rir_algorithm == "v2":
+            plan = _m6_decay_duration_plan(
+                task["scene"],
+                config,
+                modal_loss_scale=(
+                    args.material_modal_loss_scale if args.low_backend.endswith("-material") else None
+                ),
+            )
+            task["m6_duration_plan"] = plan
+            frame_count = plan["frame_count"]
         task["m6"] = {
             "bank_id": context["bank_id"],
             "code_revision": context["code_revision"],
@@ -587,7 +713,7 @@ def _attach_m6_task_contract(tasks, config, args):
             "generation_seed": task_seed,
             "sample_rate": int(config.sample_rate),
             "channel_count": int(config.num_sources),
-            "frame_count": int(config.num_samples),
+            "frame_count": int(frame_count),
         }
     return context
 
@@ -611,7 +737,17 @@ def _sample_clear_point(room_dim, margin, obstacles, clearance, rng, height_rang
     raise RuntimeError("Failed to sample a point clear of room obstacles.")
 
 
-def _sample_clear_source(room_dim, mic_pos, min_dist, max_dist, config, obstacles, rng):
+# How far over the edge of a table a seated or standing talker leans.
+_TABLE_LEAN_M = 0.3
+
+
+def _sample_clear_source(
+    room_dim, mic_pos, min_dist, max_dist, config, obstacles, rng, table=None
+):
+    """A talker position clear of the furniture, or None when there is none.
+
+    ``table`` is the one the microphone sits on: talkers lean over its edge.
+    """
     for _ in range(512):
         source = _sample_source_in_horizontal_shell(
             room_dim,
@@ -621,10 +757,17 @@ def _sample_clear_source(room_dim, mic_pos, min_dist, max_dist, config, obstacle
             config.source_margin,
             config.speech_source_height_range,
             rng,
+            rir_algorithm=config.rir_algorithm,
         )
-        if not _point_hits_obstacle(source, obstacles, config.obstacle_clearance):
+        if _point_hits_obstacle(source, obstacles, config.obstacle_clearance):
+            continue
+        if table is None or not table.contains_xy(source) or (
+            source[2] > table.z_max
+            and _distance_point_to_polygon(source[:2], np.asarray(table.footprint))
+            <= _TABLE_LEAN_M
+        ):
             return source
-    raise RuntimeError("Failed to sample a source position clear of room obstacles.")
+    return None
 
 
 def _rounded_position(point, precision=3):
@@ -658,6 +801,16 @@ def _sample_room_scene(
             rng,
             height_range=config.mic_height_range,
         )
+        blocking, table = obstacles, None
+        placement, offset = place_microphone(mic_pos, room_dim, config, rng)
+        if placement == "table":
+            table, blocking = obstacles[0], obstacles[1:]
+            mic_pos[:2] = sample_point_on_table(table, rng)
+            mic_pos[2] = table.z_max + offset
+        elif placement == "wall" and _point_hits_obstacle(
+            mic_pos, obstacles, config.obstacle_clearance
+        ):
+            continue
         source_pos = []
         labels = []
         for idx in range(config.num_near_sources):
@@ -668,8 +821,9 @@ def _sample_room_scene(
                     config.near_distance_range[0],
                     config.near_distance_range[1],
                     config,
-                    obstacles,
+                    blocking,
                     rng,
+                    table,
                 )
             )
             labels.append(f"near_{idx}")
@@ -688,11 +842,15 @@ def _sample_room_scene(
                     min_far,
                     max_far,
                     config,
-                    obstacles,
+                    blocking,
                     rng,
+                    table,
                 )
             )
             labels.append(f"far_{idx}")
+        if any(source is None for source in source_pos):
+            # Furniture leaves no talker position around this microphone.
+            continue
         scene = HybridRIRScene(
             room_dim=room_dim.astype(float).tolist(),
             rt60=float(rt60),
@@ -722,11 +880,18 @@ def _sample_room_geometry(config, rng):
         float(rng.uniform(*config.rt60_range)),
         _min_feasible_rt60(room_dim, config.sound_speed),
     )
+    # Microphones placed on a table share one per room; it comes first.
+    support = (
+        [sample_table_under(_sample_point(room_dim, config.mic_margin, rng), room_dim, config, rng)]
+        if dict(config.mic_placement_weights).get("table", 0.0) > 0.0
+        else []
+    )
     obstacles = sample_polygon_obstacles(
         room_dim=room_dim,
         protected_points=[],
         config=config,
         rng=rng,
+        placed=support,
     )
     return room_dim, rt60, obstacles
 
@@ -823,7 +988,7 @@ def _task_output_paths(output_dir, task):
     return wav_path, json_path
 
 
-def _task_is_complete(output_dir, task):
+def _task_is_complete(output_dir, task, *, resume_algorithm=None):
     """Return True when a task's RIR was already fully written.
 
     ``_write_room_rir_item`` writes the WAV first and the JSON last, so a present
@@ -837,6 +1002,22 @@ def _task_is_complete(output_dir, task):
         metadata = json.loads(json_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return False
+    if not isinstance(metadata, dict):
+        return False
+    if resume_algorithm is not None:
+        recorded_config = metadata.get("config", {})
+        if not isinstance(recorded_config, dict):
+            return False
+        recorded_algorithm = recorded_config.get("rir_algorithm", "legacy")
+        recorded_revision = recorded_config.get("rir_v2_render_revision")
+        if recorded_algorithm != resume_algorithm or (
+            resume_algorithm == "v2" and recorded_revision != RIR_V2_RENDER_REVISION
+        ):
+            raise ValueError(
+                f"{json_path} was rendered with {recorded_algorithm} "
+                f"(v2 revision {recorded_revision}). Choose a new --output-dir "
+                "to keep previously rendered RIRs alongside this renderer."
+            )
     expected = task.get("m6")
     if expected is None:
         return True
@@ -897,6 +1078,11 @@ def _write_room_rir_item(output_dir, task, rir, metadata, sample_rate):
 
 def _generate_task(task):
     config = _WORKER_CONTEXT["config"]
+    duration_plan = (
+        task.get("m6_duration_plan") if config.rir_algorithm == "v2" else None
+    )
+    if duration_plan is not None and duration_plan["frame_count"] != config.num_samples:
+        config = replace(config, duration=duration_plan["frame_count"] / config.sample_rate)
     if task.get("m6") is not None:
         task_seed = int(task["m6"]["generation_seed"])
         random.seed(task_seed)
@@ -916,6 +1102,8 @@ def _generate_task(task):
     metadata["room_index"] = task["room_index"]
     metadata["rir_index"] = task["rir_index"]
     metadata["gpu_device"] = _WORKER_CONTEXT["gpu_device"]
+    if duration_plan is not None:
+        metadata["m6_duration_plan"] = duration_plan
     _write_room_rir_item(
         output_dir=_WORKER_CONTEXT["output_dir"],
         task=task,
@@ -958,6 +1146,10 @@ def _iter_tasks(config, args):
                     ),
                     scene_id=sample_id,
                     material_variation_scale=args.material_variation_scale,
+                    source_directivity_id=args.source_directivity,
+                    source_facing=(
+                        tuple(args.source_facing) if args.source_facing else None
+                    ),
                 )
             yield {
                 "sample_id": sample_id,
@@ -1216,6 +1408,7 @@ def main():
         args.record_realized_metrics = args.scene_version == "v1"
 
     config = HybridRIRConfig(
+        rir_algorithm=args.rir_algorithm,
         sample_rate=args.sample_rate,
         duration=args.duration,
         crossover_hz=args.crossover_hz,
@@ -1226,6 +1419,13 @@ def main():
         num_obstacles_range=tuple(args.obstacles),
         near_distance_range=tuple(args.near_dist),
         far_distance_range=tuple(args.far_dist),
+        mic_height_range=tuple(args.mic_height),
+        speech_source_height_range=tuple(args.source_height),
+        mic_placement_weights=tuple(
+            (kind, float(weight))
+            for kind, _, weight in (item.partition("=") for item in args.mic_placement)
+        ),
+        mic_surface_offset_range=tuple(args.mic_surface_offset),
         output_mode=args.output_mode,
         record_realized_metrics=args.record_realized_metrics,
         crossover_match_target_db=args.crossover_target_db,
@@ -1257,7 +1457,11 @@ def main():
     skipped = 0
     if args.resume:
         pending = [
-            task for task in tasks if not _task_is_complete(args.output_dir, task)
+            task
+            for task in tasks
+            if not _task_is_complete(
+                args.output_dir, task, resume_algorithm=config.rir_algorithm
+            )
         ]
         skipped = total - len(pending)
         print(

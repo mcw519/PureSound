@@ -61,17 +61,22 @@ y[n] = (h * x)[n] = Σ_k h[k] · x[n − k]
 
 ### 3. `wav_apply_rir` 在卷積前後做的事
 
-`wav_apply_rir(wav, impaulse, sample_rate, rir_mode)` 接收 `wav` `[C, L]`、
-RIR `[R, L_h]` 與 `rir_mode ∈ {full, early, direct}`，回傳與輸入同長 `L` 的
-訊號（多通道 RIR 要求 `wav` 為單通道，並回傳 `R` 個通道）。FFT 卷積前後有三個
-不中性的步驟。
+`wav_apply_rir(wav, impaulse, sample_rate, rir_mode, *, direct_index=None, rir_algorithm="legacy")`
+接收 `wav` `[C, L]`、RIR `[R, L_h]` 與 `rir_mode ∈ {full, early, direct}`，回傳與輸入
+等長 `L` 的訊號（多聲道 RIR 要求 `wav` 為單聲道，並回傳 `R` 個聲道）。FFT 卷積前後有
+三個不中性的步驟。
+
+在 recipe YAML 中設定 `augmentation_reverb.rir_algorithm: v2`，可將截窗、DRR 計算與
+時間對齊錨定到物理直達樣本（`direct_index`，由場景幾何或已對齊實測 onset 推得），
+而非全域絕對峰值（`legacy`，既有 recipe 預設）。此欄位只控制增強階段如何套用 RIR，
+實際讀取哪個 bank 仍由 `simulator.pregenerated` 指定。
 
 #### 3.1 截窗
 
 ```
-peak   = argmax h              （最大的正值樣本）
-direct: h ← h[:, 0 : peak + 6 ms]
-early:  h ← h[:, 0 : peak + 50 ms]
+arrival = direct_index（v2 為幾何到時或實測 onset；缺少時回退至 argmax |h[0]|）
+direct: h ← h[:, 0 : arrival + 6 ms]
+early:  h ← h[:, 0 : arrival + 50 ms]
 full:   h 不變
 ```
 
@@ -81,10 +86,9 @@ full:   h 不變
 h ← h / max|h|
 ```
 
-目的是讓濕訊號維持在輸入訊號的量級。每個聲源各用自己的單通道 RIR 卷積，因此
-每個聲源都以自己的直達聲峰值正規化。自由場中直達聲峰值正比於 `1/d`：磁碟上
-3 m 的 RIR 峰值比 1 m 的低約 9.5 dB，正規化後兩者峰值都是 1.0。**距離造成的
-位準差被移除。**
+目的是讓濕訊號維持在輸入訊號的量級。每個聲源各用自己的單聲道 RIR 卷積，並以完整
+RIR 的峰值正規化。自由場中直達聲峰值正比於 `1/d`：磁碟上 3 m 的 RIR 峰值比 1 m
+低約 9.5 dB，正規化後兩者峰值都是 1.0。**距離造成的位準差被移除。**
 
 影響：
 
@@ -98,18 +102,18 @@ h ← h / max|h|
 
 #### 3.3 移除傳播延遲
 
-卷積後輸出取 `y[delay : delay + L]`，其中 `delay` 為第一個 RIR 通道的
-`argmax|h|`。濕訊號與乾訊號逐樣本對齊，這是訓練對需要的；代價是聲源之間的
-相對飛行時間被移除：3 m 的聲源本應比 0.5 m 的晚約 7.3 ms 到達
-（`2.5 m / 343 m/s`），對齊後兩者同時開始。時間線索只剩 RIR 內部（峰值之後）
-的部分。
+卷積後，`v2` 將輸出裁切為 `y[..., arrival : arrival + L]`（依 `direct_index`，
+缺少時取聲道 0 峰值）。合成 bank 以 `resolve_sound_speed` 計算
+`arrival = floor(distance / sound_speed · fs)`，已對齊的實測 bank 使用記錄的 onset
+（`detected_onset_sample + shift_samples`），而 `AudioEffectAugmentor._resample_rir`
+會在重新取樣時按取樣率比例縮放 `direct_sample`。濕訊號與乾訊號逐樣本對齊（多聲道
+RIR 仍保留聲道間時差），移除了不同聲源之間的飛行時間差。
 
 #### 3.4 三種模式共用同一個正規化係數
 
-截窗保留直達聲峰值，因此同一條 RIR 在 `full`、`early`、`direct` 下的
-`max|h|` 相同。`full` 混音與 `early` 目標的直達聲位準完全一致，只差殘響能量。
-「目標是混音的近場成分」這個前提由此成立；若截窗後重新正規化，目標與混音之間
-會多出一個未知增益，模型除了去殘響還得校正增益。
+三種模式一律在截窗**之前**以**完整** RIR 的 `max|h|` 正規化。即使最強早期反射或
+家具反射高於直達峰值，混音（`full`）與目標（`early`／`direct`）仍共用完全相同的
+增益與時間對齊。
 
 ### 4. 目標窗
 
@@ -118,8 +122,8 @@ h ← h / max|h|
 | 設定 | 目標 | 模型被要求做的事 |
 |---|---|---|
 | `full` | 完整 RIR 卷積 | 分離與降噪，不去殘響 |
-| `early` | `peak + 50 ms` | 去除晚期殘響，保留早期反射 |
-| `direct` | `peak + 6 ms` | 只保留直達聲與最貼近的反射 |
+| `early` | `arrival + 50 ms` | 去除晚期殘響，保留早期反射 |
+| `direct` | `arrival + 6 ms` | 只保留直達聲與最貼近的反射 |
 | `anechoic` | 乾聲源 | 完全去殘響 |
 
 目標的建構方式是以混音 RIR 的 `rir_id` 重取同一條脈衝響應、改用選定模式卷積
@@ -130,11 +134,11 @@ h ← h / max|h|
 ### 5. DRR：直達與殘響的能量比
 
 ```
-DRR_dB = 10 · log10( Σ_{peak ≤ n < peak+w} h[n]²  /  Σ_{n ≥ peak+w} h[n]² )
+DRR_dB = 10 · log10( Σ_{arrival ≤ n < arrival+w} h[n]²  /  Σ_{n ≥ arrival+w} h[n]² )
 ```
 
-`compute_drr_db(rir, sample_rate, direct_window_ms=2.5)` 以 `peak = argmax|h|`、
-`w = round(2.5 ms · fs)` 實作。峰值之前的能量不計；尾巴為空時（消聲或被截斷的
+`compute_drr_db(rir, sample_rate, direct_window_ms=2.5)` 以 `w = round(2.5 ms · fs)`
+與卷積共用的直達錨點計算。直達前的能量不計，尾巴為空時（消聲或被截斷的
 RIR）回傳 `+inf`。模擬器與 bank 送出的每條 RIR 都在 metadata 中帶有 `drr_db`。
 
 **為什麼 DRR 能量測距離**。直達聲能量隨 `1/d²` 衰減，而擴散場理論中穩態殘響
@@ -302,6 +306,7 @@ generator 會拋錯。Sabine 假設擴散場，在低吸收時準確；高吸收
 ```yaml
 augmentation_reverb:
   used: true
+  rir_algorithm: v2             # "v2" 使用物理直達錨點；預設為 "legacy"
   prob: 1.0
   target_rir_type: early
   simulator:
@@ -340,8 +345,6 @@ augmentation_reverb:
   相關的 knob 看起來沒效果時，先確認 RIR 來源。
 * Cache 只有 32 條。若某個流程在前景與其目標重取之間插入大量其他 `apply_rir`
   呼叫，條目可能被淘汰，目標會拿到新抽的 RIR。目前的呼叫順序不會發生。
-* 截窗以 `argmax h` 為錨，正規化與對齊以 `argmax |h|` 為錨。直達聲是最大正值
-  樣本時兩者一致，模擬 RIR 即是如此；極性反轉的 RIR 其目標窗會錨在較晚的樣本上。
 * `_last_rir_meta` 只保留最近一次呼叫的 metadata，供 REPL 檢視用。函式庫程式
   一律從回傳值 `RirApplied.detail.metadata` 取 metadata；只要中間有其他卷積，
   這個側通道就會錯誤歸屬。

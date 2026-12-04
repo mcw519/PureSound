@@ -1,13 +1,13 @@
 """Coherent PathEvent high-frequency backend.
 
-Renders ordered image-source path events with causal fractional delays and
+Renders ordered image-source path events with fractional delays and
 angle-aware boundary gains.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Callable, ClassVar, Optional
 
 import numpy as np
 
@@ -16,11 +16,14 @@ from puresound.audio.rir.scene.sampling import HybridRIRScene
 from puresound.audio.rir.scene.schema import RoomSceneV2
 from puresound.audio.rir.physics.propagation import (
     AIR_ABSORPTION_POLICY,
+    PATH_AIR_ABSORPTION_POLICY,
     apply_air_absorption,
+    make_path_air_absorption_filter,
 )
 from puresound.audio.rir.path_events import (
     generate_scene_shoebox_path_events,
     material_absorption_relaxation_models,
+    receiver_support_reflector,
     render_path_events,
 )
 
@@ -34,7 +37,7 @@ class PathEventHighFrequencyBackend:
     #: without it the base class would depend on its own subclass, which stops
     #: the two from living in separate modules.  Not annotated, so ``dataclass``
     #: does not turn it into a field.
-    _LATE_PATH_AIR_ABSORPTION_POLICY = "direct_distance_lower_bound"
+    _LATE_PATH_AIR_ABSORPTION_POLICY: ClassVar[str | None] = None
 
     max_order: int = 12
     edge_corner_policy: str = "exclude"
@@ -58,12 +61,14 @@ class PathEventHighFrequencyBackend:
     def _boundary_models(
         self,
         scene: RoomSceneV2,
+        config: HybridRIRConfig,
     ) -> dict[str, Any]:
         models, metadata = material_absorption_relaxation_models(
             scene,
             reference_frequency_hz=(
                 self.material_reference_frequency_hz
             ),
+            rir_algorithm=config.rir_algorithm,
         )
         self.last_boundary_metadata = metadata
         return models
@@ -73,6 +78,16 @@ class PathEventHighFrequencyBackend:
         scene: HybridRIRScene | RoomSceneV2,
         config: HybridRIRConfig,
     ) -> np.ndarray:
+        return self._simulate(scene, config, render_path_events)
+
+    def _simulate(
+        self,
+        scene: HybridRIRScene | RoomSceneV2,
+        config: HybridRIRConfig,
+        render_channel: Callable[..., np.ndarray],
+        *,
+        path_distance_limits_m: dict[int, float] | None = None,
+    ) -> np.ndarray:
         if not isinstance(scene, RoomSceneV2):
             raise ValueError(
                 "PathEventHighFrequencyBackend requires a v2 material-first "
@@ -80,23 +95,51 @@ class PathEventHighFrequencyBackend:
             )
         if not 0 <= int(self.max_order) <= 20:
             raise ValueError("PathEvent max_order must be in [0, 20]")
-        boundary_models = self._boundary_models(scene)
+        boundary_models = self._boundary_models(scene, config)
         surface_models = {
             surface.surface_id: boundary_models[surface.boundary]
             for surface in scene.surfaces
         }
+        support = receiver_support_reflector(scene) if config.rir_algorithm == "v2" else None
+        if support is not None:
+            surface_models[support[1]] = support[2]
+        propagation_filter = None
+        if self.air_absorption and config.rir_algorithm == "v2":
+            environment = scene.environment
+            propagation_filter = make_path_air_absorption_filter(
+                config.sample_rate,
+                temperature_c=environment.temperature_c,
+                relative_humidity_percent=environment.relative_humidity_percent,
+                pressure_pa=environment.pressure_pa,
+                num_taps=self.air_absorption_filter_taps,
+            )
         outputs = []
+        render_options = dict(
+            sample_rate_hz=config.sample_rate,
+            num_samples=config.num_samples,
+            fractional_delay=(
+                "arrival_safe_sinc" if config.rir_algorithm == "v2" else "lagrange"
+            ),
+            fractional_delay_order=self.fractional_delay_order,
+            surface_admittance_models=surface_models,
+            propagation_filter=propagation_filter,
+            maximum_boundary_filter_tail_samples=max(
+                1, round(float(self.boundary_filter_tail_ms) * 1e-3 * config.sample_rate)
+            ),
+        )
+        distance_limits = path_distance_limits_m or {}
         for source_index in range(len(scene.sources)):
             event_set = generate_scene_shoebox_path_events(
                 scene,
                 source_index=source_index,
                 max_order=int(self.max_order),
+                maximum_distance_m=distance_limits.get(source_index),
                 edge_corner_policy=self.edge_corner_policy,
                 resolve_object_visibility=True,
-                include_scene_interactions=(
-                    self.include_scene_interactions
-                ),
+                include_scene_interactions=self.include_scene_interactions,
+                rir_algorithm=config.rir_algorithm,
                 boundary_admittance_models=boundary_models,
+                _for_render=config.rir_algorithm == "v2" and path_distance_limits_m is not None,
                 reflection_frequencies_hz=(
                     60.0,
                     125.0,
@@ -108,28 +151,16 @@ class PathEventHighFrequencyBackend:
                     8000.0,
                 ),
             )
-            outputs.append(
-                render_path_events(
-                    event_set,
-                    sample_rate_hz=config.sample_rate,
-                    num_samples=config.num_samples,
-                    fractional_delay_order=(
-                        self.fractional_delay_order
-                    ),
-                    surface_admittance_models=surface_models,
-                    maximum_boundary_filter_tail_samples=max(
-                        1,
-                        int(
-                            round(
-                                float(self.boundary_filter_tail_ms)
-                                * 1e-3
-                                * float(config.sample_rate)
-                            )
-                        ),
-                    ),
-                )
-            )
-        if self.air_absorption:
+            outputs.append(render_channel(event_set, **render_options))
+        if propagation_filter is not None:
+            self.last_air_absorption_metadata = {
+                "policy": PATH_AIR_ABSORPTION_POLICY,
+                "early_path_distance_policy": "each_path_distance",
+                "filter_distance_grid_m": 1.0,
+                "filter_taps": (int(self.air_absorption_filter_taps) + 1) // 2,
+                "late_path_policy": self._LATE_PATH_AIR_ABSORPTION_POLICY or "each_path_distance",
+            }
+        elif self.air_absorption:
             filtered_outputs = []
             channel_metadata = []
             distances = scene.source_distances()
@@ -161,7 +192,7 @@ class PathEventHighFrequencyBackend:
                 "early_path_distance_policy": (
                     "causal_minimum_phase_filter_at_direct_distance"
                 ),
-                "late_path_policy": self._LATE_PATH_AIR_ABSORPTION_POLICY,
+                "late_path_policy": self._LATE_PATH_AIR_ABSORPTION_POLICY or "direct_distance_lower_bound",
                 "channels": channel_metadata,
             }
         else:

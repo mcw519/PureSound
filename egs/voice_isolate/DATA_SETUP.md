@@ -94,8 +94,10 @@ argument set and the interpreter requirement.
 # generate: writes <out>/path-events-m4_bank/ (items) and <out>/path-events-m4_release/
 PYTHONPATH=. .venv/bin/python egs/rir_generation/generate_m6_bank.py \
     --output-dir /your/scratch/hybrid_rir_16k \
+    --rir-algorithm v2 \
+    --mic-placement table=0.5 free=0.35 wall=0.15 \
     --backend path-events-m4 --n-rooms 1000 --rir-per-room 4 \
-    --num-workers 8 --seed 1337 --sample-rate 16000 --duration 1.6 \
+    --num-workers 8 --qc-workers 8 --seed 1337 --sample-rate 16000 --duration 1.6 \
     --scene-version v1 --room-type mixed --output-mode calibrated \
     --record-realized-metrics
 
@@ -105,12 +107,19 @@ PYTHONPATH=. .venv/bin/python egs/rir_generation/tools/bank/build_bank_view.py l
     /your/scratch/hybrid_rir_16k_levels
 ```
 
-The generator renders the low band with `--low-backend pytard-material` by default,
-which needs a [pytARD](https://github.com/gpuard/pytARD) checkout you install yourself
-(AGPL-3.0, not on PyPI; point `PURESOUND_PYTARD_ROOT` at it -- see the
-[dependencies](../rir_generation/README.md#dependencies)). To avoid that dependency, add
-`--low-backend analytic-material`: a rectangular-room modal model that needs nothing
-installed, so the bank will not be identical to one built with the default.
+With `--rir-algorithm v2`, the default `--low-backend pytard-material` is
+self-contained and needs no external solver checkout. `--mic-placement table=0.5
+free=0.35 wall=0.15` places the microphone above a table in half of the rooms,
+in the air in 35%, and beside a wall in 15% (omitting `ceiling`, because this
+recipe's `0.35–0.95 m` near-talker shell cannot fit below the ceiling of tall
+rooms). Pair a `v2` bank with `augmentation_reverb.rir_algorithm: v2` in the
+training recipe so windowing and DRR anchor on the physical direct arrival.
+
+If you omit `--rir-algorithm v2` to build a `legacy` bank with
+`pytard-material`, point `PURESOUND_PYTARD_ROOT` at a local
+[pytARD](https://github.com/gpuard/pytARD) checkout (see
+[dependencies](../rir_generation/README.md#dependencies)) or switch to
+`--low-backend analytic-material`.
 
 `levels` measures each item's RT60 and worst-case near/far DRR gap
 (`min(DRR_near) - max(DRR_far)`), and the levels are cumulative, so the curriculum
@@ -149,8 +158,9 @@ PYTHONPATH=. .venv/bin/python egs/rir_generation/tools/measured/real_rir_to_bank
 Repeat per corpus, then combine the banks into one training view with
 `build_bank_view.py merge --source TAG=PATH ... --output DIR` and point the `real`
 member at it. The script's `--help` documents each corpus's geometry and
-distance handling. Keep BUT ReverbDB out of the training bank: benchmark stages
-7b and 8 are built from it. Check each corpus's licence for your use.
+distance handling. Keep BUT ReverbDB and ACE out of the training bank: benchmark
+stages 7b and 8 are built from BUT, and both are the held-out rooms that a
+synthetic bank is accepted against. Check each corpus's licence for your use.
 
 ## 5. Check before you commit a GPU to it
 

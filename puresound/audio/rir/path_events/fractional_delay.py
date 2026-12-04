@@ -1,4 +1,4 @@
-"""Band-limited fractional delay: Kaiser-windowed sinc kernels and reads.
+"""Fractional-delay FIRs for causal path events and band-limited reads.
 
 Interpolating a sampled signal between samples is the same operation as
 delaying it by a non-integer amount.  Linear and low-order Lagrange
@@ -26,6 +26,64 @@ import numpy as np
 WINDOWED_SINC_HALF_WIDTH = 16
 WINDOWED_SINC_BETA = 6.0
 _TABLE_PHASES = 1024
+CAUSAL_WIDEBAND_TAPS = 40
+CAUSAL_WIDEBAND_POLICY = "puresound.causal_wideband_least_squares.v1"
+
+
+@lru_cache(maxsize=1)
+def _causal_wideband_table() -> np.ndarray:
+    """Fit real FIRs to the complex unit delay with the first four moments fixed."""
+    taps = np.arange(CAUSAL_WIDEBAND_TAPS, dtype=np.float64)
+    fraction = np.linspace(0.0, 1.0, _TABLE_PHASES + 1)
+    # Use midpoint quadrature so the first-order all-pass is evaluated below
+    # Nyquist, where its zero-delay endpoint would be the ratio 0/0.
+    normalized = (np.arange(768) + 0.5) / 768
+    omega = np.pi * normalized
+    edge = 0.5 - 0.5 * np.cos(
+        np.pi * np.clip((normalized - 0.86) / 0.07, 0.0, 1.0)
+    )
+    bass = 0.5 + 0.5 * np.cos(
+        np.pi * np.clip((normalized - 0.18) / 0.12, 0.0, 1.0)
+    )
+    weight = np.sqrt(1.0 + edge + 500.0 * bass)[:, None]
+
+    z_inverse = np.exp(-1j * omega[:, None])
+    pole_parameter = (1.0 - fraction) / (1.0 + fraction)
+    # Close to Nyquist, the ideal delay has a complex response where a real
+    # FIR must end on the real axis. Transition to a unit-magnitude first-order
+    # all-pass target to control the gain there.
+    allpass = (pole_parameter + z_inverse) / (1.0 + pole_parameter * z_inverse)
+    ideal = np.exp(-1j * omega[:, None] * fraction)
+    target = weight * ((1.0 - edge[:, None]) * ideal + edge[:, None] * allpass)
+    basis = weight * np.exp(-1j * omega[:, None] * taps)
+    design = np.vstack((basis.real, basis.imag))
+    rhs = np.vstack((target.real, target.imag))
+
+    # Matching the first four moments preserves the maximally flat DC response
+    # of cubic Lagrange. Scale the constraint rows to condition the solve.
+    powers = np.arange(4)[:, None]
+    moments = (taps / taps[-1]) ** powers
+    desired = (fraction / taps[-1]) ** powers
+    system = np.block(
+        [[design.T @ design, moments.T], [moments, np.zeros((4, 4))]]
+    )
+    table = np.linalg.solve(system, np.vstack((design.T @ rhs, desired)))[: len(taps)].T
+    table[[0, -1]] = 0.0
+    table[0, 0] = table[-1, 1] = 1.0
+    return table
+
+
+def causal_wideband_kernel(delay_samples: float) -> tuple[int, np.ndarray]:
+    """Approximate a fractional delay with support at and after floor(delay)."""
+    delay = float(delay_samples)
+    if not math.isfinite(delay) or delay < 0.0:
+        raise ValueError("delay_samples must be finite and non-negative")
+    whole = math.floor(delay)
+    phase = (delay - whole) * _TABLE_PHASES
+    index = min(int(phase), _TABLE_PHASES - 1)
+    fraction = phase - index
+    table = _causal_wideband_table()
+    return whole, (1.0 - fraction) * table[index] + fraction * table[index + 1]
 
 
 def windowed_sinc_taps(
@@ -133,8 +191,11 @@ def _check(half_width: int, beta: float) -> None:
 
 
 __all__ = [
+    "CAUSAL_WIDEBAND_POLICY",
+    "CAUSAL_WIDEBAND_TAPS",
     "WINDOWED_SINC_BETA",
     "WINDOWED_SINC_HALF_WIDTH",
+    "causal_wideband_kernel",
     "fractional_read",
     "windowed_sinc_kernel",
     "windowed_sinc_taps",

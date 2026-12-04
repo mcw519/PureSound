@@ -17,6 +17,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--throughput-report", type=Path, required=True)
     parser.add_argument("--listening-report", type=Path)
     parser.add_argument("--downstream-report", type=Path)
+    parser.add_argument(
+        "--acceptance-reference-bank",
+        type=Path,
+        help="QC-passed measured bank whose rooms are in no variant of the release.",
+    )
     parser.add_argument("--output-report", type=Path, required=True)
     args = parser.parse_args(argv)
     report = evaluate_m6_release(
@@ -24,6 +29,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         throughput_report=args.throughput_report,
         listening_report=args.listening_report,
         downstream_report=args.downstream_report,
+        acceptance_reference_bank=args.acceptance_reference_bank,
     )
     args.output_report.parent.mkdir(parents=True, exist_ok=True)
     args.output_report.write_text(

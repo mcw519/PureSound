@@ -26,7 +26,7 @@ PreGeneratedRoomBank(
     folder, near_labels=("near_0", "near_1"), far_labels=("far_0", "far_1", "far_2"),
     drr_window_ms=2.5, wav_name="rir_5ch.wav", meta_name="metadata.json",
     cache_size=64, split=None, manifest_name="rir_bank_manifest.json",
-    include_failed_qc=False, allow_legacy_layout=True,
+    include_failed_qc=False, allow_legacy_layout=True, rir_algorithm="legacy",
 )
 ```
 
@@ -57,9 +57,13 @@ all channels otherwise, and avoids re-using a channel within one scene.
 `distance_range_override` keeps only channels inside the range, falling back to
 the channel nearest the range centre. The returned metadata carries the
 source–receiver distance, the DRR over `drr_window_ms`, RT60, label, room and
-split identity, origin, renderer profile and QC report. WAVs are held in an LRU
-cache of `cache_size` rooms. The augmentor resamples the impulse to the dataset
-rate with the transparent resampler.
+split identity, origin, renderer profile and QC report. When
+`rir_algorithm="v2"`, `select_channel` also resolves `direct_sample` (from
+`measured_alignment` for `origin="real"`, or `floor(distance / sound_speed * sr)`
+via `resolve_sound_speed` for synthetic items), anchors `compute_drr_db` on it,
+and includes `direct_sample` and `drr_window_ms` in metadata. WAVs are held in
+an LRU cache of `cache_size` rooms. The augmentor resamples the impulse to the
+dataset rate with the transparent resampler.
 
 ## `PreGeneratedReleaseBank`
 

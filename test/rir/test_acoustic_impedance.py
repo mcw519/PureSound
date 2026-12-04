@@ -5,6 +5,7 @@ import math
 import numpy as np
 import pytest
 
+from puresound.audio.rir.physics.impedance import admittance
 from puresound.audio.rir.physics.impedance.admittance import (
     DigitalBoundaryReflectionFilter,
     FirstOrderRelaxationAdmittance,
@@ -13,6 +14,7 @@ from puresound.audio.rir.physics.impedance.admittance import (
     characteristic_impedance_pa_s_m,
     digital_locally_reacting_reflection_filter,
     digital_normalized_admittance_filter,
+    first_order_reflection_polynomials,
     impedance_from_absorption_and_phase,
     impedance_from_normal_incidence_reflection,
     normal_incidence_absorption_coefficient,
@@ -22,6 +24,23 @@ from puresound.audio.rir.physics.impedance.admittance import (
 
 AIR_DENSITY = 1.204
 SOUND_SPEED = 343.0
+
+
+def test_first_order_batch_polynomials_match_scalar_at_normal_and_grazing_angles():
+    angles = np.array([1.0, 0.5, 1e-7])
+    for model in (
+        FirstOrderRelaxationAdmittance(0.0, 0.0, 1000.0),
+        FirstOrderRelaxationAdmittance(0.2, -0.1, 1000.0),
+        FirstOrderRelaxationAdmittance(0.1, 0.2, 1000.0),
+    ):
+        expected = [digital_locally_reacting_reflection_filter(model, angle, 16000) for angle in angles]
+        b, a = first_order_reflection_polynomials(model, angles, np.asarray(16000.0))
+        assert b.tobytes() == np.asarray([response.numerator for response in expected]).tobytes()
+        assert a.tobytes() == np.asarray([response.denominator for response in expected]).tobytes()
+        assert all(
+            not values.flags.writeable
+            for values in admittance._reflection_admittance_coefficients(model, 16000.0)
+        )
 
 
 def test_normal_incidence_conversions_round_trip_and_bound_the_boundary():

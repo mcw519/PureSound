@@ -3,6 +3,7 @@ from typing import Optional
 import torch
 import torchaudio
 
+from puresound.audio.rir.contracts import RIRAlgorithm, validate_rir_algorithm
 from puresound.audio.rir.metrics import compute_drr_db as _compute_drr_db
 from puresound.utils import fftconvolve
 
@@ -11,17 +12,20 @@ def compute_drr_db(
     rir: torch.Tensor,
     sample_rate: int,
     direct_window_ms: float = 2.5,
+    *,
+    direct_index: int | None = None,
 ) -> float:
     """Direct-to-reverberant ratio (dB) of an RIR.
 
-    Direct path = energy in ``[peak, peak + direct_window_ms]``; everything
-    after that window is treated as the reverberant tail. Returns ``+inf``
+    Direct energy starts at the supplied arrival or the absolute peak.
+    Energy after the direct window belongs to the reverberant tail. Returns ``+inf``
     when the tail carries no energy (e.g. anechoic or trimmed RIR).
     """
     return _compute_drr_db(
         rir,
         sample_rate=sample_rate,
         direct_window_ms=direct_window_ms,
+        direct_index=direct_index,
     )
 
 
@@ -30,19 +34,50 @@ def wav_apply_rir(
     impaulse: torch.Tensor,
     sample_rate: int,
     rir_mode: str = "full",
+    *,
+    direct_index: int | None = None,
+    rir_algorithm: RIRAlgorithm = "legacy",
 ):
-    """
-    Simulate reverberation data by convolue RIR in waveform.\n
+    """Convolve with the full RIR or keep 6 ms (direct) or 50 ms (early).
 
-    Args:
-        wav: input waveform tensor with time dimension in the last tensor shape, i.e., [..., L]
-        impaulse: rir tensor with shpae as  [chaneels, rir length]
-        sample_rate: speech sample rate
-        rir_mode: select in ["full", "direct", "early"]
-
-    Returns:
-        waveform has been convolved with RIR
+    The v2 profile uses one arrival for the window and output crop. For microphone arrays
+    the first channel is the timing reference, preserving inter-channel delays.
+    The full response sets the normalization for every window.
     """
+    validate_rir_algorithm(rir_algorithm)
+    if rir_algorithm == "legacy":
+        return _apply_legacy_rir(wav, impaulse, sample_rate, rir_mode)
+
+    rir_mode = rir_mode.lower()
+    assert rir_mode in {"full", "direct", "early"}
+    wav_channels, length = wav.shape
+    rir_channels, rir_length = impaulse.shape
+    if direct_index is None:
+        direct_index = int(impaulse[0].abs().argmax())
+    if not 0 <= direct_index < rir_length:
+        raise ValueError("direct_index lies outside the RIR")
+
+    peak = impaulse.abs().max()
+    if rir_mode != "full":
+        window_s = 0.006 if rir_mode == "direct" else 0.05
+        window_samples = max(1, int(sample_rate * window_s))
+        impaulse = impaulse[:, : direct_index + window_samples]
+    if peak > 1e-12:
+        impaulse = impaulse / peak
+
+    if rir_channels > 1:
+        assert wav_channels == 1, "a microphone array requires a mono source"
+    convolved = fftconvolve(wav, impaulse, mode="full")
+    return convolved[..., direct_index : direct_index + length]
+
+
+def _apply_legacy_rir(
+    wav: torch.Tensor,
+    impaulse: torch.Tensor,
+    sample_rate: int,
+    rir_mode: str = "full",
+):
+    """Reproduce the historical window, gain and delay for existing recipes."""
     rir_mode = rir_mode.lower()
     wav_ch, _ = wav.shape
     rir_ch, _ = impaulse.shape
@@ -62,18 +97,6 @@ def wav_apply_rir(
         early_range = peak_idx + int(sample_rate * 0.05)  # 50ms range
         impaulse = impaulse[:, : int(early_range)]
 
-    # Peak-normalize so convolved output stays at ~ input signal level.
-    # Slicing for early/direct preserves the direct-path peak, so all three
-    # rir_modes get the same scale factor for the same source RIR — keeping
-    # clean_target (early) and noisy_speech (full) at the same direct-path
-    # level (only late-reverb energy differs).
-    #
-    # SIDE EFFECT (level-cue removal): bank RIRs carry a 1/r distance gain on
-    # disk with inter-channel ratios intact, but this per-channel normalization
-    # discards them — mixtures do NOT inherit a distance level law; only DRR /
-    # decay shape / spectral tilt distinguish near from far. The recipes' SIR
-    # handling assumes this. Change it and every level-related assumption
-    # (mix_mode 'physical', hard-SIR ranges) changes with it.
     peak = impaulse.abs().max()
     if peak > 1e-12:
         impaulse = impaulse / peak
@@ -102,7 +125,6 @@ def wav_apply_rir(
     assert wav.shape[-1] == out.shape[-1]
 
     return out
-
 
 def rand_add_2nd_filter_response(
     wav: torch.Tensor,
@@ -140,6 +162,7 @@ def smear_direct_arrival(
     *,
     smear_ms: float,
     generator: Optional[torch.Generator] = None,
+    direct_index: int | None = None,
 ) -> torch.Tensor:
     """Scramble the structure just after the direct arrival, keeping everything else.
 
@@ -152,9 +175,8 @@ def smear_direct_arrival(
 
     What is preserved, so the manipulation is about TIMING and nothing else:
 
-    * **the peak index**, because `wav_apply_rir` reads `argmax` for both the
-      window cuts and the propagation-delay alignment -- move it and every
-      downstream offset moves with it;
+    * **the arrival anchor**, supplied by the renderer when available.
+      Peak-anchored input keeps its dominant peak at the same index;
     * **the window's energy**, restored after smearing, so this is not a level
       change (the pipeline peak-normalises RIRs anyway, deliberately removing the
       1/r level cue);
@@ -172,7 +194,7 @@ def smear_direct_arrival(
     out = impaulse.clone()
     for ch in range(out.shape[0]):
         h = out[ch]
-        peak = int(h.abs().argmax().item())
+        peak = int(h.abs().argmax()) if direct_index is None else direct_index
         end = min(h.shape[-1], peak + n)
         if end - peak < 2:
             continue
@@ -189,12 +211,10 @@ def smear_direct_arrival(
             torch.nn.functional.pad(window.view(1, 1, -1), (kernel.shape[-1] - 1, 0)),
             kernel.flip(-1).view(1, 1, -1),
         ).view(-1)
-        # Restore the peak's dominance BEFORE renormalising, not after: the smear
-        # can leave a later sample larger, which would move argmax and silently
-        # shift every window cut downstream -- but doing the fix afterwards adds
-        # energy back and the window no longer matches what it started with.
+        # Keep the fallback peak at its original index before restoring energy.
+        # A supplied physical arrival remains fixed independently of the peak.
         biggest = smeared.abs().max()
-        if float(smeared[0].abs()) < float(biggest):
+        if direct_index is None and float(smeared[0].abs()) < float(biggest):
             sign = torch.sign(smeared[0]) if float(smeared[0]) != 0.0 else 1.0
             smeared[0] = sign * biggest * 1.001
         smeared = smeared * (energy / smeared.pow(2).sum().clamp_min(1e-12)).sqrt()

@@ -31,7 +31,7 @@ RIR 生成堆疊。這些運算子如何組成訓練資料，見 [資料增強](
 | [Multiband FDN](multiband_fdn.zh-TW.md) | 被動 multiband feedback-delay-network 晚場 |
 | [早／晚場耦合](rir_late_coupling.zh-TW.md) | 以能量匹配把 path-event 早場接到 FDN 尾段 |
 | [移動聲源渲染](dynamic_scene.zh-TW.md) | 靜態房間中依關鍵影格移動的講者：路徑濾波、連續傳播時間、遮擋、沿路徑的晚場 |
-| [PathEvent 已知限制](path_event_audit.zh-TW.md) | 共用 PathEvent 架構的已知限制，附量測與可選修正 |
+| [PathEvent 設計取捨與限制](path_event_audit.zh-TW.md) | 分數延遲、指向性、遮擋／繞射、邊界先驗與反射階數限制 |
 | [Spatial RIR](spatial_rir.zh-TW.md) | 同步的麥克風陣列、FOA 與 BRIR 渲染 |
 | [RIR metrics](rir_metrics.zh-TW.md) | 衰減、清晰度、DRR、噪音底、回音密度、IACC 與相干性 |
 | [Attribution](rir_attribution.zh-TW.md) | 供 renderer 稽核的精確直達／早期／晚期分解 |

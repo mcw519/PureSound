@@ -12,20 +12,28 @@ Backends are injected: pass any object satisfying
 
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+import math
+from dataclasses import replace
 from typing import Any, Optional
 
 import numpy as np
 import torch
 
-from puresound.audio.rir.contracts import HybridRIRConfig
+from puresound.audio.rir.contracts import HybridRIRConfig, RIR_V2_RENDER_REVISION
 from puresound.audio.rir.metrics import analyze_rir, valid_octave_centers
+from puresound.audio.rir.path_events.fractional_delay import (
+    CAUSAL_WIDEBAND_POLICY,
+    CAUSAL_WIDEBAND_TAPS,
+    WINDOWED_SINC_HALF_WIDTH,
+)
+from puresound.audio.rir.path_events.geometry import shoebox_order_within_radius
 from puresound.audio.rir.render.backend import RIRBackend
 from puresound.audio.rir.render.crossover import (
     clip_rir_before_physical_arrival,
     hybrid_crossover_with_metadata,
 )
 from puresound.audio.rir.render.high_frequency import (
+    PathEventFDNHighFrequencyBackend,
     PathEventHighFrequencyBackend,
     PyroomacousticsHighFrequencyBackend,
     obstacle_effects_metadata,
@@ -105,6 +113,19 @@ def generate_hybrid_rir(
     energy_matching_applied = bool(
         energy_matching_requested and not preserve_source_convention
     )
+    coherent_early = []
+    if (
+        config.rir_algorithm == "v2"
+        and isinstance(scene, RoomSceneV2)
+        and isinstance(low_backend, GpuARDPytARDBackend)
+        and low_backend.amplitude == 1.0
+        and source_convention_matched
+        and not energy_matching_applied
+        and isinstance(high_backend, PathEventHighFrequencyBackend)
+    ):
+        coherent_early = _share_coherent_early_field(
+            low, high, scene, effective_config, high_backend, gains[:, 0],
+        )
     crossover_config = replace(
         effective_config,
         match_crossover_energy=energy_matching_applied,
@@ -113,6 +134,9 @@ def generate_hybrid_rir(
         low,
         high,
         crossover_config,
+        measure_unapplied_energy_gain=(
+            energy_matching_requested and preserve_source_convention
+        ),
     )
     crossover_metadata.update(
         {
@@ -144,8 +168,12 @@ def generate_hybrid_rir(
             if bool(getattr(low_backend, "physical_mode_coupling"))
             else "legacy_rank_amplitude_and_position_phase"
         )
-    else:
+    elif config.rir_algorithm == "legacy":
         low_mode_excitation_model = "voxel_dct_source_receiver_coupling"
+    elif isinstance(low_backend, GpuARDPytARDBackend):
+        low_mode_excitation_model = "rectangular_cosine_source_receiver_coupling"
+    else:
+        low_mode_excitation_model = "backend_defined"
     if isinstance(high_backend, PathEventHighFrequencyBackend):
         obstacle_metadata = {
             "policy": "per_path_geometry_visibility_transmission_diffraction",
@@ -211,6 +239,13 @@ def generate_hybrid_rir(
         },
         "crossover": crossover_metadata,
     }
+    if config.rir_algorithm == "v2" and isinstance(high_backend, PathEventHighFrequencyBackend):
+        metadata["bands"]["high"]["fractional_delay"] = {
+            "policy": "puresound.path_event_arrival_safe_sinc.v1",
+            "near_direct_policy": CAUSAL_WIDEBAND_POLICY,
+            "near_direct_taps": CAUSAL_WIDEBAND_TAPS,
+            "sinc_half_width": WINDOWED_SINC_HALF_WIDTH,
+        }
     late_field_metadata = getattr(
         high_backend,
         "last_late_field_metadata",
@@ -247,18 +282,133 @@ def generate_hybrid_rir(
             int(low_backend.max_modes) if low_backend.max_modes is not None else None
         )
         metadata["bands"]["low"]["impedance_modes"] = low_backend.last_modal_metadata
+    if (
+        config.rir_algorithm == "v2"
+        and isinstance(low_backend, GpuARDPytARDBackend)
+        and low_modal_metadata is not None
+    ):
+        metadata["bands"]["low"]["source_calibration"] = low_modal_metadata
+    if coherent_early:
+        metadata["bands"]["low"]["coherent_early"] = {
+            "policy": "path_event_coherent_pressure_to_modal",
+            "channels": coherent_early,
+        }
     if material_low_damping and isinstance(scene, RoomSceneV2):
         modal_loss_scale = float(getattr(low_backend, "material_modal_loss_scale", 1.0))
-        metadata["bands"]["low"]["modal_damping"] = material_modal_damping_metadata(
+        damping = material_modal_damping_metadata(
             scene,
             effective_config,
             loss_scale=modal_loss_scale,
         )
+        if config.rir_algorithm == "v2" and "rt60_s" in damping:
+            # This is the attenuation of a mode at the reported maximum RT60,
+            # not a measurement of the coherent sum of all modes.
+            damping["direct_travel_decay_db_at_max_modal_rt60"] = [
+                60.0 * distance / effective_config.sound_speed / damping["rt60_s"]["maximum"]
+                for distance in scene.source_distances()
+            ]
+        metadata["bands"]["low"]["modal_damping"] = damping
     if isinstance(scene, RoomSceneV2) and config.record_realized_metrics:
         metadata["realized_acoustics"] = _realized_acoustics_metadata(
             rir, scene, effective_config
         )
     return torch.as_tensor(rir, dtype=torch.float32), metadata
+
+
+def _share_coherent_early_field(
+    low: np.ndarray,
+    high: np.ndarray,
+    scene: RoomSceneV2,
+    config: HybridRIRConfig,
+    backend: PathEventHighFrequencyBackend,
+    channel_gains: np.ndarray,
+) -> list[dict[str, Any]]:
+    """Share coherent PathEvent pressure on both sides of the crossover."""
+    fs = config.sample_rate
+    length = min(low.shape[-1], high.shape[-1])
+    late_field = getattr(backend, "last_late_field_metadata", None)
+    reports = []
+    dimensions = np.asarray(scene.dimensions_m)
+    receiver = np.asarray(scene.mic_pos)
+    # Apply the same splice with and without an obstacle. Otherwise adding an
+    # obstacle on a reflection could change the representation of the direct path.
+    for channel, distance in enumerate(scene.source_distances()):
+        arrival = math.floor(distance / config.sound_speed * fs)
+        source = np.asarray(scene.source_pos[channel])
+        if late_field is None:
+            # Static PathEvents use the default FDN's 16 ms coherent interval.
+            coherent_stop = arrival + round(0.016 * fs)
+        else:
+            coherent_stop = late_field["channels"][channel]["transition_start_sample"]
+        stop = min(length, coherent_stop)
+        if stop <= arrival:
+            continue
+        # Include images whose sinc support can enter the shared prefix even
+        # when the center of the image's arrival falls just after it.
+        required_order = shoebox_order_within_radius(
+            dimensions,
+            source,
+            receiver,
+            (stop + WINDOWED_SINC_HALF_WIDTH - 1) * config.sound_speed / fs,
+        )
+        report = {
+            "channel": channel,
+            "direct_sample": arrival,
+            "required_order": required_order,
+            "max_order": backend.max_order,
+        }
+        if backend.max_order < required_order:
+            reports.append({**report, "status": "insufficient_reflection_order"})
+            continue
+
+        if (
+            isinstance(backend, PathEventFDNHighFrequencyBackend)
+            and channel in backend.last_coherent_transition
+            and late_field is not None
+        ):
+            channel_late = late_field["channels"][channel]
+            end = channel_late["transition_end_sample"]
+            radius = (end + WINDOWED_SINC_HALF_WIDTH - 1) * config.sound_speed / fs
+            excluded = channel_late["first_excluded_edge_or_corner_image_distance_m"]
+            transition_order = shoebox_order_within_radius(dimensions, source, receiver, radius)
+            report["transition_required_order"] = transition_order
+            if excluded is not None and excluded <= radius:
+                report["transition_fallback"] = "excluded_edge_or_corner_image"
+            elif backend.max_order < transition_order:
+                report["transition_fallback"] = "insufficient_reflection_order"
+            else:
+                pressure, path_weight = backend.last_coherent_transition[channel]
+                low[channel, arrival:stop] = high[channel, arrival:stop]
+                # Both filters receive the same weighted coherent pressure.
+                # The diffuse FDN term stays confined to the high branch.
+                low[channel, stop:end] = (
+                    channel_gains[channel] * pressure + (1.0 - path_weight) * low[channel, stop:end]
+                )
+                reports.append({
+                    **report, "status": "shared", "method": "shared_fdn_coherent_transition",
+                    "fade_start_sample": stop, "modal_only_start_sample": end,
+                })
+                continue
+
+        # Keep the entire blend in the coherent interval. The two inputs are
+        # pressure signals, so use complementary amplitude weights.
+        fade = min(round(0.004 * fs), (stop - arrival) // 2)
+        fade_start = stop - fade
+        low[channel, arrival:fade_start] = high[channel, arrival:fade_start]
+        if fade > 0:
+            weight = 0.5 * (1.0 + np.cos(np.pi * np.arange(fade) / fade))
+            low[channel, fade_start:stop] = (
+                weight * high[channel, fade_start:stop]
+                + (1.0 - weight) * low[channel, fade_start:stop]
+            )
+        reports.append({
+            **report,
+            "status": "shared",
+            "method": "path_event_early_to_modal_raised_cosine",
+            "fade_start_sample": fade_start,
+            "modal_only_start_sample": stop,
+        })
+    return reports
 
 
 def _realized_acoustics_metadata(
@@ -291,6 +441,7 @@ def _realized_acoustics_metadata(
                     sample_rate=config.sample_rate,
                     direct_index=direct_index,
                     octave_centers_hz=centers,
+                    rir_algorithm=config.rir_algorithm,
                 ),
             }
         )
@@ -302,7 +453,9 @@ def _realized_acoustics_metadata(
 
 
 def _config_metadata(config: HybridRIRConfig) -> dict[str, Any]:
-    data = asdict(config)
+    data = config.serialized_fields()
+    if config.rir_algorithm == "v2":
+        data["rir_v2_render_revision"] = RIR_V2_RENDER_REVISION
     data["num_samples"] = config.num_samples
     data["num_sources"] = config.num_sources
     return data

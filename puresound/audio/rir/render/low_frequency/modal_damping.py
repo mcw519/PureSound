@@ -1,8 +1,7 @@
 """Per-mode damping derived from frequency-dependent surface materials.
 
-Shared by the pytARD and analytic modal backends.
-The default surface-participation loss law is not validated, so this module is
-infrastructure, not an accepted production model.
+Shared by the pytARD and analytic modal backends. Neither loss law is
+validated against measured modal decay.
 """
 
 from __future__ import annotations
@@ -12,7 +11,11 @@ from typing import Any
 
 import numpy as np
 
-from puresound.audio.rir.contracts import HybridRIRConfig
+from puresound.audio.rir.contracts import (
+    HybridRIRConfig,
+    RIRAlgorithm,
+    validate_rir_algorithm,
+)
 from puresound.audio.rir.scene.schema import RoomSceneV2
 
 
@@ -40,37 +43,55 @@ def material_modal_decay_rates(
     omega_rad_s: np.ndarray,
     sound_speed: float,
     loss_scale: float = 1.0,
+    *,
+    rir_algorithm: RIRAlgorithm = "legacy",
 ) -> np.ndarray:
-    """Return modal amplitude decay rates from boundary energy participation.
+    """Return modal amplitude decay rates from the wall losses.
 
     For the rigid-wall cosine eigenfunctions, the volume norm along one axis is
     ``L`` for index zero and ``L/2`` otherwise. The surface-to-volume
-    participation of each opposing wall pair is therefore
-    ``(alpha_minus + alpha_plus) / norm``. Sabine's energy loss rate is
-    ``c * participation / 4``; modal amplitude decays at half that rate.
+    participation of each opposing wall pair is ``(loss_minus + loss_plus) /
+    norm``. For a mode with all three indices positive, this is twice the
+    room's equivalent loss area per unit volume.
+
+    The legacy renderer uses that participation, so an index of zero halves
+    the loss of its wall pair. v2 gives every mode the participation of a mode
+    with three positive indices: the diffuse Sabine rate ``c A / (8 V)`` at
+    the mode's frequency, with absorption and outward transmission both
+    counted as wall loss. The halved loss belongs to an empty room with
+    uniform walls; the scenes are furnished, and the late field above the
+    crossover decays at the same Sabine rate.
     """
+    validate_rir_algorithm(rir_algorithm)
     if loss_scale < 0.0:
         raise ValueError("material modal loss scale cannot be negative")
     effective = scene.effective_boundary_materials()
     frequency_hz = np.asarray(omega_rad_s, dtype=np.float64) / (2.0 * math.pi)
-    alpha = {
+    surface_loss = {
         boundary: _spectrum_values_at(material.absorption, frequency_hz)
         for boundary, material in effective.items()
     }
+    if rir_algorithm == "v2":
+        for boundary, material in effective.items():
+            surface_loss[boundary] = np.minimum(
+                surface_loss[boundary] + _spectrum_values_at(material.transmission, frequency_hz),
+                1.0,
+            )
     lx, ly, lz = (float(value) for value in scene.room_dim)
-    norm_x = np.where(np.asarray(nx) == 0, lx, 0.5 * lx)
-    norm_y = np.where(np.asarray(ny) == 0, ly, 0.5 * ly)
-    norm_z = np.where(np.asarray(nz) == 0, lz, 0.5 * lz)
+    grazing = rir_algorithm == "legacy"
+    norm_x = np.where(grazing & (np.asarray(nx) == 0), lx, 0.5 * lx)
+    norm_y = np.where(grazing & (np.asarray(ny) == 0), ly, 0.5 * ly)
+    norm_z = np.where(grazing & (np.asarray(nz) == 0), lz, 0.5 * lz)
     participation = (
-        (alpha["west"] + alpha["east"]) / norm_x
-        + (alpha["south"] + alpha["north"]) / norm_y
-        + (alpha["floor"] + alpha["ceiling"]) / norm_z
+        (surface_loss["west"] + surface_loss["east"]) / norm_x
+        + (surface_loss["south"] + surface_loss["north"]) / norm_y
+        + (surface_loss["floor"] + surface_loss["ceiling"]) / norm_z
     )
     gamma = (
         float(loss_scale)
         * float(sound_speed)
         * np.maximum(participation, 0.0)
-        / 8.0
+        / (8.0 if rir_algorithm == "legacy" else 16.0)
     )
     # Cap the decay below omega so the modal recurrence stays underdamped.
     # Very low/DC modes are outside the propagating acoustic range and receive
@@ -89,6 +110,11 @@ def material_modal_damping_metadata(
     loss_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Summarize the material-derived low-frequency modal decay distribution."""
+    model = (
+        "surface_participation_sabine"
+        if config.rir_algorithm == "legacy"
+        else "diffuse_sabine"
+    )
     indices: list[tuple[int, int, int]] = []
     frequencies: list[float] = []
     room = np.asarray(scene.room_dim, dtype=np.float64)
@@ -113,7 +139,7 @@ def material_modal_damping_metadata(
     )
     if not indices:
         return {
-            "model": "surface_participation_sabine",
+            "model": model,
             "material_modal_loss_scale": float(loss_scale),
             "mode_count": 0,
             "modes": [],
@@ -130,6 +156,7 @@ def material_modal_damping_metadata(
         omega,
         c,
         loss_scale=loss_scale,
+        rir_algorithm=config.rir_algorithm,
     )
     rt60 = math.log(1000.0) / np.maximum(gamma, 1e-12)
     quality_factor = omega / np.maximum(2.0 * gamma, 1e-12)
@@ -144,7 +171,7 @@ def material_modal_damping_metadata(
         for i in range(len(indices))
     ]
     return {
-        "model": "surface_participation_sabine",
+        "model": model,
         "material_modal_loss_scale": float(loss_scale),
         "mode_count": len(modes),
         "global_rt60_envelope_applied": False,

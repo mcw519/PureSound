@@ -670,6 +670,12 @@ def _measured_scene(
     alignment that was applied, so the conditioning is auditable from the item
     alone rather than only from the ingest report.
     """
+    # Physical room and volume of each channel, when the corpus view states them.
+    published = {
+        int(entry["channel"]): entry["measured_room"]
+        for entry in item.channel_map
+        if "measured_room" in entry
+    }
     return {
         "scene_id": item.item_id,
         "origin": "real",
@@ -688,6 +694,11 @@ def _measured_scene(
                 "channel": record.channel,
                 "label": record.label,
                 "distance_m": record.distance_m,
+                **(
+                    {"measured_room": published[record.channel]}
+                    if record.channel in published
+                    else {}
+                ),
             }
             for record in alignment.channels
         ],

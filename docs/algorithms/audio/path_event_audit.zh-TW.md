@@ -1,74 +1,91 @@
-# PathEvent 架構的已知限制
+# PathEvent 設計取捨與模型限制
 
-English: [path_event_audit.md](path_event_audit.md)
+English version: [path_event_audit.md](path_event_audit.md)
 
-靜態渲染器與[移動聲源渲染器](dynamic_scene.zh-TW.md)共同依賴的 RIR 程式有以下限制。
-每項都附量測、影響範圍，以及（若有的話）可選的修正。共用預設維持未修正的行為：
-靜態渲染器與場景取樣會餵給訓練用的 RIR bank，改預設就會改變合成分佈。要不要把
-修正用在訓練上，是另一個需要重新訓練比較的決定。
+本頁說明 `puresound.audio.rir.path_events` 的演算法設計細節、物理假設與可選模型，
+由靜態 PathEvent backend（`path-events-m3`、`path-events-m4`）、
+[空間渲染器](spatial_rir.zh-TW.md) 與[移動聲源渲染器](dynamic_scene.zh-TW.md) 共用。
 
-## 1. 三階 Lagrange 延遲的高頻誤差隨小數部分變化
+## 1. 分數延遲（Fractional-delay）核
 
-`path_events/renderer.py`，預設
-`render_path_events(fractional_delay="lagrange", fractional_delay_order=3)`。
-前向 kernel 保持嚴格的因果支撐（`floor(delay · fs)` 之前全為零），代價是振幅會
-隨每條路徑延遲的小數部分改變：
+`path_events/renderer.py`、`path_events/fractional_delay.py`。
 
-| | 4 kHz | 6 kHz | 7 kHz |
-| --- | --- | --- | --- |
-| 各小數部分間的起伏 | −0.1 … +0.7 dB | −3.2 … +1.3 dB | −8.4 … +1.4 dB |
+渲染抵達於連續延遲 `τ · fs = N + μ` 的路徑時，必須在「嚴格因果支撐（`N` 之前為零）」
+與「近 Nyquist 的平坦幅度／線性相位響應」之間取得取捨：
 
-靜態 RIR 的每條路徑都帶有各自近似隨機的高頻誤差，6 kHz 以上可達數 dB。
+| 方法 | 支撐起點 | 特性 | 使用情境 |
+|---|---|---|---|
+| `"lagrange"`（三階） | `N` | 嚴格前向因果支撐；高於 `~0.4 × Nyquist` 時高頻衰減與漣波隨 `μ` 變動 | `legacy` 靜態 PathEvent 預設 |
+| `"causal_wideband"`（40 taps） | `N` | 約束前四階矩的因果最小平方 FIR，於接近 Nyquist 處平滑轉向全通目標；穩定控制分頻帶內的振幅與相位 | `"arrival_safe_sinc"` 中的近直達路徑 |
+| `"windowed_sinc"`（32 taps，Kaiser `β = 6.0`） | `N − 15` | 所有小數延遲 `μ` 在 `0.875 × Nyquist` 以內誤差皆低於 ±0.01 dB；對稱核會在 `N` 前產生 15 個樣本前振鈴 | 移動聲源渲染器，以及 `"arrival_safe_sinc"` 的較晚反射 |
+| `"arrival_safe_sinc"` | `≥ N_direct` | 對直達聲與 `N − N_direct < 16` 的早反射使用 `"causal_wideband"`，之後的所有反射切換為 `"windowed_sinc"` | `v2` 靜態 PathEvent（`PathEventHighFrequencyBackend`、`PathEventFDNHighFrequencyBackend`） |
 
-- **影響範圍：** 所有以 PathEvent 為基礎的 RIR（path-event 與 FDN 高頻 backend、
-  空間渲染器）。
-- **已提供：** `fractional_delay="windowed_sinc"`（32 taps Kaiser sinc，7 kHz 以內
-  ±0.01 dB；代價是約 1 ms 的預振鈴，不再是嚴格支撐，因此依賴「抵達 bin 之前精確
-  為零」的 bank QC 規則必須容忍預振鈴）。
+`arrival_safe_sinc` 確保整條 RIR 在幾何直達 bin `N_direct` 之前嚴格為零，同時讓
+直達後至少 16 個樣本起的所有反射享有 windowed sinc 的平坦高頻響應（由
+`test/rir/test_rir_path_band_effects.py` 驗證）。
 
-## 2. `speech_cardioid` 是理想 cardioid
+## 2. 聲源與接收端指向性
 
-`path_events/directivity.py` 與 `render/high_frequency/pyroomacoustics.py`
-（`CardioidFamily(p=0.5)`）。這個指向性不分頻率，講者正後方是零點（各頻率都是
-−∞ dB）。實測人聲（Monson 等 2012）背後在 125 Hz 是 −3.6 dB、1 kHz −6 dB、
-4–8 kHz −19 到 −26 dB。
+`path_events/directivity.py`。
 
-- **影響範圍：** 訓練的場景取樣使用它（`scene/sampling.py`），且講者朝向（yaw）
-  在 ±180° 內均勻取樣，所以會取到背對麥克風的講者。
-- **已提供：** `directivity_id="speech_human"`（實測倍頻帶表，以最小相位頻帶濾波
-  實現）。僅 PathEvent backend 支援；Pyroomacoustics backend 會拒絕。
+- **一階壓力指向性**（`cardioid`、`speech_cardioid`、`hypercardioid`、
+  `figure_eight`）：與頻率無關的實數增益 `α + (1 − α) · (forward · direction)`。
+  其中 `speech_cardioid`（`α = 0.5`）在講者正後方於全頻帶形成 `-∞ dB` 零點。
+- **實測語音指向性**（`speech_human`）：採用 Monson, Hunter & Story (JASA 2012,
+  Table I) 於 125 Hz – 8 kHz 量測的水平面倍頻帶指向性表（每 15° 內插並對嘴軸作
+  軸對稱延伸），透過 `PathBandGain` 與 128-tap 因果最小相位 FIR 實現
+  （`path_events/band_filter.py`）。
 
-## 3. 離散繞射在陰影邊界處跳變
+所有 PathEvent backend 皆支援上述指向性；`PyroomacousticsHighFrequencyBackend` 僅支援
+一階指向性並拒絕 `speech_human`。在 `generate_hybrid_rir.py --rir-algorithm v2`
+搭配 PathEvent 高頻 backend 時，`--source-directivity` 預設為 `speech_human`。
 
-`path_events/interactions.py`（`include_scene_interactions=True`）：
+## 3. 物件遮擋、繞射與支撐面反射
 
-1. 只有直達線段被擋住時才產生繞射路徑。在陰影邊界上，直達路徑（增益 1）消失、
-   邊緣路徑以 `0.5 · sqrt(1 − α − τ) ≤ 0.5` 出現：至少 6 dB 的跳變，移動聲源聽得
-   出來。
-2. 只考慮垂直邊；矮物件（沙發、桌上隔板）的上緣永遠不會成為繞射路徑。
-3. 邊緣係數 `0.5 / sqrt(1 + v²)` 只在一個參考頻率（1 kHz）計算，繞射不隨頻率
-   改變。
-4. 穿過物件的反射路徑被隱藏，而不是衰減。
+`path_events/geometry.py`、`path_events/interactions.py`、`path_events/occlusion.py`。
 
-- **已提供：** `occlusion_model="fresnel_kirchhoff"`——對每條路徑的每一段套用連續、
-  依頻率變化的 Fresnel–Kirchhoff 屏風模型，包含上緣與側緣（與
-  `include_scene_interactions` 互斥）。
+室內物件（`SceneObject` 垂直柱體）可選用兩種互斥的交互模型：
 
-## 4. 渲染器只能為牆面實現依頻率變化的增益
+| 選項 | 行為 | 限制 |
+|---|---|---|
+| `include_scene_interactions=True`（靜態預設） | 硬可見性測試將穿過物件的反射標為不可見（`visible=False`）；直達聲被遮擋時改為生成直穿穿透路徑（`√Πτ`）與最多兩條最短垂直邊緣繞射路徑（於 1 kHz 計算 `0.5 √(1 − α − τ) / √(1 + v²)`） | 陰影邊界有步階跳變；未計入物件頂緣繞射，且繞射係數不隨頻率變化 |
+| `occlusion_model="fresnel_kirchhoff"`（移動聲源預設、靜態選用） | 對每條路徑的每段線段依 Babinet 矩形屏風公式計算 Fresnel–Kirchhoff 繞射損耗，對各三分之一倍頻帶內能量平均後作為連續 `PathBandGain` | 將物件簡化為薄矩形屏風；不含物件側面反射，且在約 250 Hz 以下會高估小物件的遮蔽損耗 |
 
-`render_path_events` 只能透過邊界導納濾波接受依頻率變化的增益頻譜
-（否則 `ComplexPathGainSpectrum.constant_real_value` 會丟出例外）。這就是第 2 項
-與第 3.3 項不分頻率的原因。
+**接收端支撐面反射（`receiver_support_reflector`）。** 在 `v2` 靜態 PathEvent 中，
+當接收端位於某物件頂面上方 `0.30 m` 內時，所有最後一段從 `z_max` 以上落入物件投影
+範圍內的到達路徑，都會額外對頂面產生一次鏡像反射。該頂面視為無限局部反應平面
+（導納由 `min(1, α + τ)` 推導），因此對第一 Fresnel 區 `√(λ · h / sin θ)` 大於
+桌面的低頻會較有限面積波動解高估。
 
-- **已提供：** `PathEvent.band_gain`（`PathBandGain`），逐頻率的實數振幅，以最小
-  相位 FIR 實現（`path_events/band_filter.py`）；預設不存在，既有事件的渲染結果
-  不變。
+## 4. 邊界導納先驗與牆面散射
 
-## 5. 低反射階數時耦合目標會消失
+`path_events/schema.py`、`path_events/interactions.py`。
 
-`render/coupling.py`，`extrapolated_path_tail_energy_target`。晚場能量由 PathEvent
-尾段最後一個有效窗外推而來。`max_order=0` 時轉換點之後沒有尾段，FDN 增益為 0
-（沒有晚場）；一階時，估計只靠少數幾條反射。目標來自太少路徑時，耦合不會發出警告。
+- **邊界相位先驗。** 材質目錄僅提供純量吸收與透射頻譜，無法唯一決定反射相位。
+  `material_absorption_relaxation_models` 建構被動、因果單極點導納先驗
+  （`FirstOrderRelaxationAdmittance`）：
+  - `v2` 將 `min(1, α + τ)` 視為漫射入射能量損失，以 Paris 公式（於局部反應理論上限
+    `α ≈ 0.9512`、`y ≈ 0.6382` 處截斷）初始化端點，並以 48 點 Gauss–Legendre 積分
+    在材質各倍頻中心擬合角積分損耗。
+  - `legacy` 則直接依正入射 `1 − α − τ` 設定端點實數導納，並將鬆弛頻率設為
+    `reference_frequency_hz`。
+- **牆面散射。** 在 `v2` 中，`generate_scene_shoebox_path_events` 保持 PathEvent 的
+  牆面反射為純鏡面（`include_scattering=False`），讓相干早場保留完整能量，並由
+  `PathEventFDNHighFrequencyBackend` 在晚場射線傳輸與 FDN 階段處理漫射散射。在
+  `legacy` 中，`include_scattering=True` 會把一階牆面反射拆為 `(1 − s)` 鏡面與 `N` 個
+  `(s / N)` 散射分支，對高階反射則只乘以 `Π(1 − s_i)` 而略去其漫射份額。
 
-- **影響範圍：** 以低階路徑場呼叫 `couple_path_event_rir_with_fdn` 的地方。
-- **已處理：** 移動聲源渲染器一律由二階路徑場推導晚場（`LATE_FIELD_ORDER`）。
+## 5. 反射階數與 FDN 目標完整性
+
+`path_events/geometry.py`、`render/coupling.py`。
+
+有限的 `max_order` 僅在最接近的未枚舉鏡像距離 `r`（位於 `max_order + 1` 階殼上，
+由 `shoebox_first_image_above_order_distance` 求得）之內才是完整鏡像總和。若以過低的
+`max_order`（例如 `0` 或 `1`）呼叫 `couple_path_event_rir_with_fdn`，轉換點之後幾乎
+沒有路徑可估計晚場目標。`v2` 的 `PathEventFDNHighFrequencyBackend` 會傳入
+`complete_until_sample`，使各頻帶目標僅對確定完整的區間積分並以該帶 RT60 解析延續；
+移動聲源渲染器則無論 `max_order` 為何，一律由二階路徑場（`LATE_FIELD_ORDER = 2`）
+計算晚場能量。
+
+上述行為由 `test/rir/test_rir_path_band_effects.py` 與
+`test/rir/test_rir_path_events.py` 測試固定。

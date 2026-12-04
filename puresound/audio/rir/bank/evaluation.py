@@ -8,9 +8,9 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import numpy as np
-from scipy.stats import t as student_t
+from scipy.stats import binom, t as student_t
 
-from puresound.audio.rir.bank.schema import canonical_json_sha256
+from puresound.audio.rir.bank.schema import RIRBankManifest, canonical_json_sha256
 from puresound.audio.rir.bank.release import (
     RIRBankReleaseManifest,
     audit_m6_variant_release,
@@ -21,6 +21,7 @@ M6_THROUGHPUT_SCHEMA_VERSION = "puresound.m6_generation_throughput.v1"
 M6_LISTENING_SCHEMA_VERSION = "puresound.m6_controlled_listening.v1"
 M6_DOWNSTREAM_SCHEMA_VERSION = "puresound.m6_downstream_evaluation.v1"
 M6_EVALUATION_SCHEMA_VERSION = "puresound.m6_bank_evaluation.v1"
+M6_ACCEPTANCE_SCHEMA_VERSION = "puresound.m6_measured_acceptance.v1"
 EVIDENCE_TIERS = ("contract_fixture", "empirical")
 
 
@@ -215,6 +216,353 @@ def compare_release_distributions(release_root: str | Path) -> dict[str, Any]:
         "synthetic_to_measured": measured,
     }
     result["comparison_sha256"] = canonical_json_sha256(result)
+    return result
+
+
+# Sabine critical distance of an omnidirectional source: sqrt(A / (16 pi))
+# with A = 24 ln(10) V / (c T), in metres for V in m^3 and T in seconds.
+_CRITICAL_DISTANCE_FACTOR = math.sqrt(
+    24.0 * math.log(10.0) / (16.0 * math.pi * 343.0)
+)
+# Source distance divided by the critical distance.
+_DISTANCE_BIN_EDGES = (0.0, 0.5, 1.0, 2.0, 4.0, math.inf)
+# The bank QC default for a usable decay fit.
+_MINIMUM_BAND_FIT_R_SQUARED = 0.70
+_MINIMUM_MEASURED_ROOMS = 3
+_MINIMUM_SYNTHETIC_ROOMS = 5
+# Synthetic rooms are compared only where measured rooms exist.
+_OVERLAP_FACTORS = {"volume_m3": 1.5, "mid_t20_s": 1.25}
+# The octave bands of the bank QC report. Level, clarity and decay shape are
+# read per band: a broadband value weights each band by its width and by the
+# spectrum of the measurement source, so it mostly reports the response above
+# 2 kHz.
+_OCTAVE_BANDS = ("250", "500", "1000", "2000")
+#: gate -> (observable, tolerance, tolerance is relative, binned by distance)
+_ACCEPTANCE_GATES: dict[str, tuple[tuple[str, float, bool, bool], ...]] = {
+    "band_reverberation_time": (
+        ("t20_250_over_1000", 0.15, True, False),
+        ("t20_500_over_1000", 0.15, True, False),
+        ("t20_2000_over_1000", 0.15, True, False),
+    ),
+    "direct_and_clarity_versus_distance": tuple(
+        (f"{name}_{center}", tolerance, False, True)
+        for name, tolerance in (("drr_residual_db", 3.0), ("c50_residual_db", 2.0))
+        for center in _OCTAVE_BANDS
+    ),
+    "decay_curve_shape": tuple(
+        (f"{name}_{center}", tolerance, relative, binned)
+        for name, tolerance, relative, binned in (
+            ("t30_over_t20_minus_one", 0.05, False, False),
+            ("edt_over_t20", 0.15, True, True),
+        )
+        for center in _OCTAVE_BANDS
+    ),
+    "early_reflection_structure": (
+        ("mixing_time_ms_per_root_volume", 0.25, True, False),
+        ("late_normalized_echo_density", 0.25, True, False),
+    ),
+}
+
+
+def _positive(value: Any) -> float | None:
+    number = _finite(value)
+    return number if number is not None and number > 0.0 else None
+
+
+def _channel_observables(
+    metrics: Mapping[str, Any],
+    distance_m: float | None,
+    volume_m3: float | None,
+) -> dict[str, Any]:
+    """Scale-free observables of one channel.
+
+    Level and clarity are reported per octave band as the excess over a
+    diffuse field with the channel's own volume and distance and the band's
+    own decay time, so a different mix of room sizes, distances and decay
+    spectra does not read as a different sound field.
+    """
+    octave = metrics.get("octave_bands")
+    entries = {
+        center: octave[center]
+        for center in _OCTAVE_BANDS
+        if isinstance(octave, Mapping) and isinstance(octave.get(center), Mapping)
+    }
+    band: dict[str, float] = {}
+    for center, entry in entries.items():
+        fit = entry.get("decay_fit_r2")
+        quality = _finite(fit.get("t20")) if isinstance(fit, Mapping) else None
+        decay = _positive(entry.get("t20_s"))
+        if decay and quality is not None and quality >= _MINIMUM_BAND_FIT_R_SQUARED:
+            band[center] = decay
+    values: dict[str, float] = {}
+    if "1000" in band:
+        for center in ("250", "500", "2000"):
+            if center in band:
+                values[f"t20_{center}_over_1000"] = band[center] / band["1000"]
+    mid = [band[center] for center in ("500", "1000") if center in band]
+    mid_t20 = sum(mid) / len(mid) if mid else None
+
+    echo = metrics.get("echo_density")
+    if isinstance(echo, Mapping):
+        density = _positive(echo.get("late_median_normalized_density"))
+        if density:
+            values["late_normalized_echo_density"] = density
+        mixing = _positive(echo.get("mixing_time_s"))
+        if mixing and volume_m3:
+            values["mixing_time_ms_per_root_volume"] = 1e3 * mixing / math.sqrt(volume_m3)
+
+    # The distance bin of a channel is its distance over the critical distance
+    # of the mid bands, the same in every band.
+    normalized_distance = None
+    over_critical: dict[str, float] = {}
+    if volume_m3 and distance_m and mid_t20:
+        critical = _CRITICAL_DISTANCE_FACTOR * math.sqrt(volume_m3 / mid_t20)
+        normalized_distance = distance_m / critical
+        over_critical = {
+            center: distance_m / (_CRITICAL_DISTANCE_FACTOR * math.sqrt(volume_m3 / decay))
+            for center, decay in band.items()
+        }
+    for center, entry in entries.items():
+        # No fit-quality filter on the shape: a curved decay is the quantity of
+        # interest, and it is exactly what a straight-line criterion would discard.
+        edt, t20, t30 = (_positive(entry.get(name)) for name in ("edt_s", "t20_s", "t30_s"))
+        if t20 and t30:
+            values[f"t30_over_t20_minus_one_{center}"] = t30 / t20 - 1.0
+        if normalized_distance is None:
+            continue
+        if edt and t20:
+            values[f"edt_over_t20_{center}"] = edt / t20
+        if center not in over_critical:
+            continue
+        drr = _finite(entry.get("drr_db"))
+        if drr is not None:
+            values[f"drr_residual_db_{center}"] = drr + 20.0 * math.log10(
+                over_critical[center]
+            )
+        c50 = _finite(entry.get("c50_db"))
+        if c50 is not None:
+            late = math.exp(-6.0 * math.log(10.0) * 0.05 / band[center])
+            values[f"c50_residual_db_{center}"] = c50 - 10.0 * math.log10(
+                (over_critical[center] ** -2 + 1.0 - late) / late
+            )
+    return {
+        "volume_m3": volume_m3,
+        "mid_t20_s": mid_t20,
+        "normalized_distance": normalized_distance,
+        "values": values,
+    }
+
+
+def _acceptance_rooms(bank_root: Path) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+    """Group the QC-passed channels of one bank by physical room."""
+    manifest = RIRBankManifest.from_json(
+        (bank_root / "rir_bank_manifest.json").read_text(encoding="utf-8")
+    )
+    rooms: dict[str, list[dict[str, Any]]] = {}
+    spaces: set[str] = set()
+    for item in manifest.items:
+        if item.qc_status != "pass" or item.qc_report_path is None:
+            continue
+        spaces.add(item.acoustic_space_id)
+        scene = json.loads((bank_root / item.metadata_path).read_text(encoding="utf-8"))["scene"]
+        report = json.loads((bank_root / item.qc_report_path).read_text(encoding="utf-8"))
+        dimensions = scene.get("dimensions_m", scene.get("room_dim"))
+        volume = (
+            float(np.prod(np.asarray(dimensions, dtype=np.float64)))
+            if isinstance(dimensions, list) and len(dimensions) == 3
+            else None
+        )
+        # A measured item can hold channels of several rooms, and one measured
+        # room can span several acoustic spaces (one per loudspeaker position).
+        measured = {
+            int(entry["channel"]): entry.get("measured_room")
+            for entry in scene.get("channel_map", [])
+            if isinstance(entry, Mapping) and "channel" in entry
+        }
+        for channel in report["channels"]:
+            room = measured.get(int(channel["channel"]))
+            room = room if isinstance(room, Mapping) else {}
+            rooms.setdefault(
+                str(room.get("room_id", item.acoustic_space_id)), []
+            ).append(
+                _channel_observables(
+                    channel.get("metrics", {}),
+                    _positive(channel.get("distance_m")),
+                    _positive(room.get("volume_m3", volume)),
+                )
+            )
+    return rooms, spaces
+
+
+def _room_medians(
+    rooms: Mapping[str, Sequence[Mapping[str, Any]]],
+    observable: str,
+    distance_bin: int | None,
+) -> np.ndarray:
+    """One value per room: rooms, not their correlated channels, are the sample."""
+    medians = []
+    for channels in rooms.values():
+        values = [
+            channel["values"][observable]
+            for channel in channels
+            if observable in channel["values"]
+            and (
+                distance_bin is None
+                or _DISTANCE_BIN_EDGES[distance_bin]
+                <= channel["normalized_distance"]
+                < _DISTANCE_BIN_EDGES[distance_bin + 1]
+            )
+        ]
+        if values:
+            medians.append(float(np.median(values)))
+    return np.asarray(medians, dtype=np.float64)
+
+
+def _compare_room_samples(
+    measured: np.ndarray,
+    synthetic: np.ndarray,
+    tolerance: float,
+    relative: bool,
+) -> dict[str, Any]:
+    """Equivalence of the room medians plus coverage of the measured rooms.
+
+    ``pass`` needs the bootstrap interval of the median difference inside the
+    tolerance; ``fail`` needs it entirely outside, or significantly more
+    measured rooms outside the synthetic range than chance allows. Anything
+    else is ``inconclusive``: too few rooms to decide.
+    """
+
+    def bias(reference: np.ndarray, candidate: np.ndarray) -> np.ndarray:
+        if relative:
+            return np.median(candidate, axis=-1) / np.median(reference, axis=-1) - 1.0
+        return np.median(candidate, axis=-1) - np.median(reference, axis=-1)
+
+    # A fixed generator keeps the report content addressed.
+    rng = np.random.default_rng(0)
+    draws = bias(
+        measured[rng.integers(0, measured.size, size=(2000, measured.size))],
+        synthetic[rng.integers(0, synthetic.size, size=(2000, synthetic.size))],
+    )
+    low, high = (float(value) for value in np.quantile(draws, [0.025, 0.975]))
+    # A measured room counts as uncovered only beyond the tolerance, which is
+    # the size of a difference that does not matter.
+    lower, upper = np.quantile(synthetic, [0.025, 0.975])
+    if relative:
+        lower, upper = lower * (1.0 - tolerance), upper * (1.0 + tolerance)
+    else:
+        lower, upper = lower - tolerance, upper + tolerance
+    outside = int(np.sum((measured < lower) | (measured > upper)))
+    # A range estimated from m rooms misses a matching room with probability
+    # near 0.05 + 2 / (m + 1).
+    expected_outside = min(1.0, 0.05 + 2.0 / (synthetic.size + 1))
+    uncovered_p_value = float(binom.sf(outside - 1, measured.size, expected_outside))
+    if low > tolerance or high < -tolerance or uncovered_p_value < 1e-3:
+        status = "fail"
+    elif -tolerance <= low and high <= tolerance:
+        status = "pass"
+    else:
+        status = "inconclusive"
+    return {
+        "status": status,
+        "measured_rooms": int(measured.size),
+        "synthetic_rooms": int(synthetic.size),
+        "bias": float(bias(measured, synthetic)),
+        "bias_confidence_interval_95": [low, high],
+        "tolerance": tolerance,
+        "tolerance_kind": "relative" if relative else "absolute",
+        "measured_rooms_beyond_tolerance_of_synthetic_95_percent_range": outside,
+        "uncovered_p_value": uncovered_p_value,
+    }
+
+
+def compare_bank_to_measured_reference(
+    synthetic_bank_root: str | Path,
+    reference_bank_root: str | Path,
+) -> dict[str, Any]:
+    """Gate a synthetic bank against held-out measured rooms.
+
+    A gate passes when every observable it can evaluate passes
+    :func:`_compare_room_samples`, and fails when any of them fails.
+    """
+    measured, measured_spaces = _acceptance_rooms(Path(reference_bank_root))
+    candidates, _ = _acceptance_rooms(Path(synthetic_bank_root))
+
+    def room_value(channels: Sequence[Mapping[str, Any]], key: str) -> float | None:
+        values = [channel[key] for channel in channels if channel[key] is not None]
+        return float(np.median(values)) if values else None
+
+    synthetic = dict(candidates)
+    overlap: dict[str, list[float]] = {}
+    for key, factor in _OVERLAP_FACTORS.items():
+        reference = [
+            value for value in (room_value(rows, key) for rows in measured.values())
+            if value is not None
+        ]
+        if not reference:
+            continue
+        low, high = min(reference) / factor, max(reference) * factor
+        overlap[key] = [low, high]
+        synthetic = {
+            room: rows for room, rows in synthetic.items()
+            if (value := room_value(rows, key)) is not None and low <= value <= high
+        }
+
+    gates: dict[str, Any] = {}
+    for gate, observables in _ACCEPTANCE_GATES.items():
+        cells = []
+        for observable, tolerance, relative, binned in observables:
+            for distance_bin in range(len(_DISTANCE_BIN_EDGES) - 1) if binned else (None,):
+                reference = _room_medians(measured, observable, distance_bin)
+                candidate = _room_medians(synthetic, observable, distance_bin)
+                cell: dict[str, Any] = {
+                    "observable": observable,
+                    "distance_over_critical_distance": (
+                        None if distance_bin is None
+                        else [
+                            _DISTANCE_BIN_EDGES[distance_bin],
+                            _finite(_DISTANCE_BIN_EDGES[distance_bin + 1]),
+                        ]
+                    ),
+                }
+                if (
+                    reference.size < _MINIMUM_MEASURED_ROOMS
+                    or candidate.size < _MINIMUM_SYNTHETIC_ROOMS
+                ):
+                    cell.update(
+                        status="not_evaluable",
+                        measured_rooms=int(reference.size),
+                        synthetic_rooms=int(candidate.size),
+                    )
+                else:
+                    cell.update(_compare_room_samples(reference, candidate, tolerance, relative))
+                cells.append(cell)
+        statuses = {cell["status"] for cell in cells}
+        if "fail" in statuses:
+            status = "fail"
+        elif statuses <= {"not_evaluable"}:
+            status = "not_evaluable"
+        elif statuses <= {"pass", "not_evaluable"}:
+            status = "pass"
+        else:
+            status = "inconclusive"
+        gates[gate] = {"status": status, "cells": cells}
+
+    gate_statuses = {gate["status"] for gate in gates.values()}
+    result: dict[str, Any] = {
+        "schema_version": M6_ACCEPTANCE_SCHEMA_VERSION,
+        "status": (
+            "fail" if "fail" in gate_statuses
+            else "pass" if gate_statuses == {"pass"}
+            else "inconclusive"
+        ),
+        "measured_rooms": len(measured),
+        "synthetic_rooms": len(candidates),
+        "synthetic_rooms_in_measured_range": len(synthetic),
+        "measured_range": overlap,
+        "measured_acoustic_spaces": sorted(measured_spaces),
+        "gates": gates,
+    }
+    result["acceptance_sha256"] = canonical_json_sha256(result)
     return result
 
 
@@ -606,13 +954,45 @@ def evaluate_m6_release(
     throughput_report: str | Path | Mapping[str, Any] | None = None,
     listening_report: str | Path | Mapping[str, Any] | None = None,
     downstream_report: str | Path | Mapping[str, Any] | None = None,
+    acceptance_reference_bank: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Evaluate a variant release while keeping external evidence fail closed."""
+    """Evaluate a variant release while keeping external evidence fail closed.
+
+    ``acceptance_reference_bank`` is a QC-passed measured bank whose rooms are
+    in none of the release's variants.
+    """
 
     root = Path(release_root)
-    release, _distributions = _release_and_distributions(root)
+    release, distributions = _release_and_distributions(root)
     release_audit = audit_m6_variant_release(root)
     acoustics = compare_release_distributions(root)
+    calibrated = next(
+        (v for v in release.variants if v.variant_id == "synthetic_calibrated"), None
+    )
+    if acceptance_reference_bank is None or calibrated is None:
+        acceptance: dict[str, Any] = {
+            "status": "not_evaluable",
+            "reason": "a held-out measured bank and a calibrated variant are both required",
+        }
+    else:
+        acceptance = compare_bank_to_measured_reference(
+            root / calibrated.bank_path, acceptance_reference_bank
+        )
+        shared = sorted(
+            set(acceptance["measured_acoustic_spaces"])
+            & {
+                str(row["acoustic_space_id"])
+                for variant in release.variants
+                if variant.origin == "real"
+                for row in distributions[variant.variant_id]["items"]
+            }
+        )
+        if shared:
+            acceptance = {
+                "status": "invalid",
+                "reason": "reference rooms are also in a measured variant of the release",
+                "shared_acoustic_spaces": shared,
+            }
     throughput = validate_throughput_report(
         _load_json(throughput_report), release_sha256=str(release.release_sha256)
     )
@@ -655,6 +1035,7 @@ def evaluate_m6_release(
     measured_status = acoustics["synthetic_to_measured"]["status"]
     empirical_checks = {
         "measured_acoustic_distribution_compared": measured_status == "evaluated",
+        "held_out_measured_acceptance_passed": acceptance["status"] == "pass",
         "controlled_listening_empirical_passed": listening["empirical"],
         "room_disjoint_downstream_empirical_passed": downstream["empirical"],
     }
@@ -667,6 +1048,7 @@ def evaluate_m6_release(
         "release_sha256": release.release_sha256,
         "release_audit": release_audit,
         "acoustic_distribution_evaluation": acoustics,
+        "measured_acceptance_evaluation": acceptance,
         "throughput_evaluation": throughput,
         "listening_evaluation": listening,
         "downstream_evaluation": downstream,
@@ -695,10 +1077,12 @@ def evaluate_m6_release(
 
 
 __all__ = [
+    "M6_ACCEPTANCE_SCHEMA_VERSION",
     "M6_DOWNSTREAM_SCHEMA_VERSION",
     "M6_EVALUATION_SCHEMA_VERSION",
     "M6_LISTENING_SCHEMA_VERSION",
     "M6_THROUGHPUT_SCHEMA_VERSION",
+    "compare_bank_to_measured_reference",
     "compare_release_distributions",
     "evaluate_m6_release",
     "validate_downstream_report",

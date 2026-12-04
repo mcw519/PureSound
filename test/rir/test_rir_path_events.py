@@ -1,3 +1,4 @@
+import itertools
 from dataclasses import replace
 
 import numpy as np
@@ -18,6 +19,11 @@ from puresound.audio.rir.path_events import (
     locally_reacting_reflection_coefficient,
     render_path_events,
     segment_intersects_scene_object,
+)
+from puresound.audio.rir.path_events import geometry
+from puresound.audio.rir.path_events.geometry import (
+    nearest_shoebox_image_distance,
+    shoebox_first_image_above_order_distance,
 )
 from puresound.audio.rir.scene.schema import MaterialSpectrum, Pose, SceneObject
 
@@ -460,6 +466,19 @@ def test_shoebox_enumerates_the_image_lattice_with_exact_folded_paths(
         assert folded_distance == pytest.approx(expected_distance, abs=1e-12)
 
 
+def test_no_image_above_max_order_comes_closer_than_the_next_order_shell():
+    rng = np.random.default_rng(3)
+    for _ in range(20):
+        dimensions = rng.uniform([2.0, 2.0, 2.0], [9.0, 7.0, 4.0])
+        source, receiver = (rng.uniform(0.02, 0.98, 3) * dimensions for _ in range(2))
+        order = int(rng.integers(0, 6))
+        axis = np.arange(-order - 3, order + 4)
+        above = np.array([n for n in itertools.product(axis, axis, axis) if order < np.abs(n).sum() <= order + 3])
+        assert shoebox_first_image_above_order_distance(dimensions, source, receiver, order) == (
+            nearest_shoebox_image_distance(dimensions, source, receiver, above)
+        )
+
+
 def test_source_receiver_swap_reverses_every_ordered_path():
     model = _relaxation_model()
     models = {boundary: model for boundary in BOUNDARY_AXIS_PLANE_NORMAL}
@@ -620,6 +639,28 @@ def test_edge_corner_policy_separates_physical_exclusion_from_the_diagnostic_pro
     assert repeated_groups
 
 
+def test_batched_shoebox_geometry_matches_ordered_paths_and_excludes_ties():
+    orders = ((0, -2, -2), (1, 0, 0), (-2, 1, 0), (0, -1, 2))
+    batched = list(geometry._batch_shoebox_image_paths(SOURCE, RECEIVER, DIMENSIONS, orders))
+    assert [order for order, _ in batched] == list(orders)
+    assert batched[0][1] is None
+    for order, actual in batched:
+        expected = geometry._ordered_shoebox_image_path(
+            source_position_m=SOURCE, receiver_position_m=RECEIVER,
+            dimensions_m=DIMENSIONS, image_order_xyz=order, edge_corner_policy="exclude",
+        )
+        if expected is None:
+            assert actual is None
+        else:
+            assert actual is not None
+            assert actual["boundaries"] == expected["boundaries"]
+            for field in (
+                "distance_m", "interaction_points_m", "incidence_cosines",
+                "departure_direction_unit", "arrival_direction_unit",
+            ):
+                assert np.asarray(actual[field]).tobytes() == np.asarray(expected[field]).tobytes()
+
+
 def _blocking_object() -> SceneObject:
     return SceneObject(
         object_id="cabinet",
@@ -636,6 +677,16 @@ def _blocking_object() -> SceneObject:
         absorption=0.2,
         scattering=0.3,
     )
+
+
+def test_batched_prism_visibility_matches_closed_scalar_intersections():
+    cabinet = _blocking_object()
+    starts = np.array([[1, 2, 1], [1, 1.5, 1], [1, 2, 2], [1, 2, 2.0001], [2.5, 2, 3]])
+    ends = np.array([[4, 2, 1], [4, 1.5, 1], [4, 2, 2], [4, 2, 2.0001], [2.5, 2, 2]])
+    expected = [segment_intersects_scene_object(a, b, cabinet) for a, b in zip(starts, ends)]
+    assert expected == [True, True, True, False, True]
+    actual = geometry._prism_intersections(starts, ends, cabinet, np.asarray(cabinet.footprint), 1e-10)
+    np.testing.assert_array_equal(actual, expected)
 
 
 def test_vertical_prism_visibility_blocks_direct_path_reciprocally_and_by_height():
@@ -759,6 +810,12 @@ def test_opt_in_scene_interactions_add_transmission_diffraction_and_scattering()
     assert PathEventSet.from_json(event_set.to_json()).to_dict() == (
         event_set.to_dict()
     )
+
+    legacy_paths = generate_scene_shoebox_path_events(scene, max_order=4, include_scene_interactions=True)
+    render_request = generate_scene_shoebox_path_events(
+        scene, max_order=4, include_scene_interactions=True, _for_render=True,
+    )
+    assert render_request.to_dict() == legacy_paths.to_dict()
 
 
 def test_visibility_bounds_reject_never_hides_a_real_intersection():

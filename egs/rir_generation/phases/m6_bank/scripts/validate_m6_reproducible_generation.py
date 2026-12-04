@@ -19,6 +19,7 @@ from puresound.audio.rir.bank.schema import RIRBankManifest
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
 GENERATOR = REPO_ROOT / "egs/rir_generation/generate_hybrid_rir.py"
+FIXTURE_DURATION_S = 1.6
 DEFAULT_OUTPUT_ROOT = REPO_ROOT / "egs/rir_generation/exp/rir_realism/m6/rir_m6_reproducible_generation"
 DEFAULT_OUTPUT_REPORT = (
     REPO_ROOT / "egs/rir_generation/phases/m6_bank/reports/m6_reproducible_generation_report.json"
@@ -35,7 +36,7 @@ def _display_path(path: Path) -> str:
 def _common_args(
     output: Path,
     *,
-    duration: float = 0.2,
+    duration: float = FIXTURE_DURATION_S,
     code_revision: str = "m6.2-validation-revision",
 ) -> list[str]:
     return [
@@ -66,11 +67,11 @@ def _common_args(
         "--low-backend",
         "analytic",
         "--high-backend",
-        "pyroomacoustics",
+        "path-events-m4",
+        "--rir-algorithm",
+        "v2",
         "--pra-max-order",
-        "1",
-        "--pra-n-rays",
-        "2000",
+        "6",
         "--room-x",
         "4",
         "4",
@@ -97,6 +98,9 @@ def _common_args(
         "puresound-m6-reproducibility-fixture",
         "--m6-code-revision",
         code_revision,
+        # The fixed office scenes cover each split twice under this seed.
+        "--m6-split-seed",
+        "20260805",
         "--m6-train-fraction",
         "0.5",
         "--m6-validation-fraction",
@@ -111,7 +115,7 @@ def _run_generator(
     *,
     workers: int,
     resume: bool = False,
-    duration: float = 0.2,
+    duration: float = FIXTURE_DURATION_S,
     code_revision: str = "m6.2-validation-revision",
 ) -> dict[str, Any]:
     command = [
@@ -126,7 +130,10 @@ def _run_generator(
     if resume:
         command.append("--resume")
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = str(REPO_ROOT)
+    python_path = [str(REPO_ROOT)]
+    if environment.get("PYTHONPATH"):
+        python_path.append(environment["PYTHONPATH"])
+    environment["PYTHONPATH"] = os.pathsep.join(python_path)
     environment.setdefault("MPLCONFIGDIR", "/tmp/puresound-m6-matplotlib")
     completed = subprocess.run(
         command,
@@ -188,11 +195,12 @@ def build_report(output_root: Path = DEFAULT_OUTPUT_ROOT) -> dict[str, Any]:
     resumed = _run_generator(resumed_root, workers=2, resume=True)
 
     shutil.copytree(serial_root, config_change_root)
+    changed_duration = FIXTURE_DURATION_S + 0.02
     config_change = _run_generator(
         config_change_root,
         workers=1,
         resume=True,
-        duration=0.22,
+        duration=changed_duration,
     )
     shutil.copytree(serial_root, code_change_root)
     code_change = _run_generator(
@@ -279,7 +287,10 @@ def build_report(output_root: Path = DEFAULT_OUTPUT_ROOT) -> dict[str, Any]:
             changed_manifest.manifest_sha256 != serial_manifest.manifest_sha256
             and changed_manifest.generator.config_sha256
             != serial_manifest.generator.config_sha256
-            and {item.frame_count for item in changed_manifest.items} == {1760}
+            and all(
+                item.frame_count == round(changed_duration * item.sample_rate)
+                for item in changed_manifest.items
+            )
         ),
         "code_revision_change_invalidates_every_old_item": (
             code_change["audit"]["generation_run"]["items_generated"]
@@ -343,10 +354,10 @@ def build_report(output_root: Path = DEFAULT_OUTPUT_ROOT) -> dict[str, Any]:
             "room_count": 6,
             "rir_per_room": 1,
             "sample_rate": 8000,
-            "duration_s": 0.2,
+            "duration_s": FIXTURE_DURATION_S,
             "low_backend": "analytic",
-            "high_backend": "pyroomacoustics",
-            "pyroomacoustics_ray_count": 2000,
+            "high_backend": "path-events-m4",
+            "path_event_max_order": 6,
             "explicitly_not_acoustic_or_production_evidence": True,
         },
         "runs": runs,

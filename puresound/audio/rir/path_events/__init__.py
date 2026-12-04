@@ -18,6 +18,7 @@ from puresound.audio.rir.path_events.fractional_delay import (
 )
 from puresound.audio.rir.path_events.generator import (
     generate_scene_shoebox_path_events,
+    receiver_support_reflector,
     generate_shoebox_path_events,
 )
 from puresound.audio.rir.path_events.geometry import (
@@ -74,6 +75,7 @@ __all__ = [
     "directivity_pressure_gain",
     "fractional_read",
     "generate_scene_shoebox_path_events",
+    "receiver_support_reflector",
     "generate_shoebox_path_events",
     "locally_reacting_reflection_coefficient",
     "material_absorption_relaxation_models",

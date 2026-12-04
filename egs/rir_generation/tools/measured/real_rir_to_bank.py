@@ -32,11 +32,11 @@ getting the distance wrong silently poisons the near/far labels):
   slr28      openSLR-28 REVERB real RIRs (RVB2014_type1_rir_*): 6 real rooms
              x near(0.5 m)/far(2.0 m) x 2 angles x 8 ch. Distances documented.
              (RWCP fixed-2m and AIR binaural files are skipped.)
-  ace        ACE Single-mic pack: 7 rooms x 2 positions, 1 file each.
-             Distances from the ACE tech report (arXiv 1606.03365) Table 4,
-             column "Ch-1 of 8-ch. lin." -- ACE itself defines the Single
-             config as channel 1 of the linear array. (RIR onset TOA is not
-             used: equipment latency varies from session to session.)
+  ace        ACE Single-mic pack: 7 rooms x 2 positions, 1 file each. The
+             pack is channel 1 of the cruciform array, its centre microphone
+             (Zenodo record 6257551). Distances from the ACE tech report
+             (arXiv 1606.03365) Table 4, column "5-ch. cruciform". (RIR onset
+             TOA is not used: equipment latency varies from session to session.)
   diffrir    Hearing-Anything-Anywhere zips: per config, RIRs from npy + mic
              xyzs.npy; speaker_xyz per config from the paper repo (values
              hardcoded below, incl. panel/rotation/translation variants).
@@ -142,7 +142,8 @@ def assemble_room_items(
     other rooms/corpora). Physically the borrowed near channel belongs to a
     different room, but a <1 m channel is direct-path dominated so the
     room-mismatch contribution is small -- this is what lets far-only measured
-    corpora (ACE, DIFFRIR classroom/complex) contribute their real far field.
+    rooms (six of the seven ACE rooms, DIFFRIR classroom/complex) contribute
+    their real far field.
     """
     rng = rng or torch.Generator().manual_seed(0)
     near = sorted((e for e in room_entries if _entry_distance(e) < d0),
@@ -185,8 +186,11 @@ def write_bank_item(
     length = min(r.shape[-1] for r in rirs)
     wav = torch.cat([r[..., :length] for r in rirs], dim=0)  # [C, T]
 
+    # ``measured_room`` names the physical room of a channel and its volume;
+    # the bank evaluation groups and normalizes measured channels with it.
     channel_map = [
-        {"channel": i, "label": label, "distance_m": _entry_distance(e)}
+        {"channel": i, "label": label, "distance_m": _entry_distance(e),
+         **({"measured_room": e["measured_room"]} if "measured_room" in e else {})}
         for i, (e, label) in enumerate(channels)
     ]
     # origin: "real" marks measured-RIR items so the training pipeline can gate
@@ -263,12 +267,14 @@ def manifest_to_bank(
 # ----------------------------------------------------------------------------
 
 def _parse_but_meta(meta_path: Path):
-    """Parse a BUT ``mic_meta.txt`` (``$Key<TAB>Value``) -> (distance_m, rt60).
+    """Parse a BUT ``mic_meta.txt`` (``$Key<TAB>Value``) -> (distance_m, rt60, volume_m3).
 
     Source-receiver distance is ``$EnvMic{N}RelDistance`` (loudspeaker-to-this-
     microphone-channel distance, equal to ||spk_xyz - mic_xyz||); RT60 is
-    ``$EnvMic{N}RelRT60``. Assumes one such mic block per mic_meta.txt, as in
-    rel_19_06. Returns None if no RelDistance is present/parseable.
+    ``$EnvMic{N}RelRT60``; the room volume is ``$EnvVolume``, which the corpus
+    approximates for rooms that are not a single block. Assumes one such mic
+    block per mic_meta.txt, as in rel_19_06. Returns None if no RelDistance is
+    present/parseable.
     """
     d: dict[str, str] = {}
     for line in meta_path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -290,7 +296,11 @@ def _parse_but_meta(meta_path: Path):
             rt60 = float(d[rt_keys[0]])
         except ValueError:
             rt60 = None
-    return dist, rt60
+    try:
+        volume = float(d["EnvVolume"])
+    except (KeyError, ValueError):
+        volume = None
+    return dist, rt60, volume
 
 
 def scan_but(but_root: str, manifest_out: str) -> int:
@@ -313,7 +323,7 @@ def scan_but(but_root: str, manifest_out: str) -> int:
         parsed = _parse_but_meta(meta_path)
         if parsed is None:
             continue
-        dist, rt60 = parsed
+        dist, rt60, volume = parsed
         room = meta_path.relative_to(root).parts[0]
         m = re.search(r"(SpkID\d+)", str(meta_path))
         spk = m.group(1) if m else "SpkID"
@@ -323,6 +333,7 @@ def scan_but(but_root: str, manifest_out: str) -> int:
             "channel": 0,
             "rt60": rt60,
             "distance_m": dist,
+            "measured_room": {"room_id": f"but_{room}", "volume_m3": volume},
         })
     Path(manifest_out).write_text(
         "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries),
@@ -605,7 +616,7 @@ def scan_slr28(input_dir: Path, staging: Path, manifest: Path) -> None:
 
 
 # ----------------------------------------------------------------------------
-# ACE Single (distance from direct-path TOA)
+# ACE Single (distance from the corpus report)
 # ----------------------------------------------------------------------------
 
 _ACE_RT60 = {  # full-band T60 means, ACE corpus paper (Eaton et al., 2015)
@@ -616,16 +627,27 @@ _ACE_RT60 = {  # full-band T60 means, ACE corpus paper (Eaton et al., 2015)
 }
 
 
-# source-mic distance (m), ACE tech report arXiv 1606.03365 Table 4,
-# "Ch-1 of 8-ch. lin." column (= the Single config per the corpus paper).
+# source-mic distance (m), ACE tech report arXiv 1606.03365 Table 4, column
+# "5-ch. cruciform". The Single pack is channel 1 of that array, its centre
+# microphone (Zenodo record 6257551); channel 1 of the linear array, which the
+# table also lists, is what the challenge's Dev set used.
 _ACE_DIST = {
-    ("Office_1", "1"): 1.16, ("Office_1", "2"): 2.68,
-    ("Office_2", "1"): 1.33, ("Office_2", "2"): 2.43,
-    ("Meeting_Room_1", "1"): 1.35, ("Meeting_Room_1", "2"): 2.56,
-    ("Meeting_Room_2", "1"): 1.80, ("Meeting_Room_2", "2"): 2.75,
-    ("Lecture_Room_1", "1"): 1.20, ("Lecture_Room_1", "2"): 2.72,
-    ("Lecture_Room_2", "1"): 1.93, ("Lecture_Room_2", "2"): 2.70,
-    ("Building_Lobby", "1"): 1.45, ("Building_Lobby", "2"): 2.95,
+    ("Office_1", "1"): 1.25, ("Office_1", "2"): 2.68,
+    ("Office_2", "1"): 1.09, ("Office_2", "2"): 2.75,
+    ("Meeting_Room_1", "1"): 1.55, ("Meeting_Room_1", "2"): 2.67,
+    ("Meeting_Room_2", "1"): 1.68, ("Meeting_Room_2", "2"): 2.67,
+    ("Lecture_Room_1", "1"): 0.847, ("Lecture_Room_1", "2"): 2.59,
+    ("Lecture_Room_2", "1"): 2.89, ("Lecture_Room_2", "2"): 3.44,
+    ("Building_Lobby", "1"): 1.58, ("Building_Lobby", "2"): 2.97,
+}
+
+
+# room (L, W, H) in metres, ACE tech report arXiv 1606.03365 Table 1.
+_ACE_DIMENSIONS = {
+    "Office_1": (3.32, 4.83, 2.95), "Office_2": (3.22, 5.10, 2.94),
+    "Meeting_Room_1": (6.61, 5.11, 2.95), "Meeting_Room_2": (10.30, 9.07, 2.63),
+    "Lecture_Room_1": (6.93, 9.73, 3.00), "Lecture_Room_2": (13.60, 9.29, 2.94),
+    "Building_Lobby": (4.47, 5.13, 3.18),
 }
 
 
@@ -645,9 +667,14 @@ def scan_ace(input_dir: Path, staging: Path, manifest: Path) -> None:
             "rir_path": str(f), "channel": 0,
             "distance_m": dist,
             "rt60": _ACE_RT60.get(room),
+            "measured_room": {
+                "room_id": f"ace_{room}",
+                "volume_m3": float(np.prod(_ACE_DIMENSIONS[room])),
+            },
         })
     _append(manifest, entries)
-    print(f"ace: {len(entries)} RIRs (all >=1m; near comes from --near-pool)")
+    near = sum(entry["distance_m"] < 1 for entry in entries)
+    print(f"ace: {len(entries)} RIRs; <1m {near}, >=1m {len(entries) - near}")
 
 
 # ----------------------------------------------------------------------------

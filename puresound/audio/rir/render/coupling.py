@@ -14,9 +14,14 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 import numpy as np
+from scipy.signal import butter, sosfilt
 
+from puresound.audio.rir.contracts import RIRAlgorithm, validate_rir_algorithm
+from puresound.audio.rir.render.directional_decay import DirectionalDecay, apply_directional_decay
 from puresound.audio.rir.render.multiband_fdn import (
     MultibandFDNDesign,
+    MultibandFDNRender,
+    _fdn_partition_sos,
     design_multiband_fdn,
     render_multiband_fdn,
 )
@@ -103,6 +108,22 @@ def transition_samples(
     )
 
 
+def _positive_root(
+    target: float,
+    coherent_energy: float,
+    cross_inner_product: float,
+    diffuse_energy: float,
+) -> float:
+    """Positive g with coherent + 2 g cross + g² diffuse = target, else 0."""
+
+    tiny = np.finfo(np.float64).tiny
+    if target <= tiny or diffuse_energy <= tiny:
+        return 0.0
+    remaining = max(0.0, target - coherent_energy)
+    discriminant = max(0.0, cross_inner_product**2 + diffuse_energy * remaining)
+    return (-cross_inner_product + math.sqrt(discriminant)) / diffuse_energy
+
+
 def _energy_preserving_diffuse_gain(
     original: np.ndarray,
     coherent: np.ndarray,
@@ -131,20 +152,7 @@ def _energy_preserving_diffuse_gain(
     coherent_energy = float(np.dot(coherent_tail, coherent_tail))
     diffuse_energy = float(np.dot(diffuse_tail, diffuse_tail))
     cross_inner_product = float(np.dot(coherent_tail, diffuse_tail))
-
-    if target <= np.finfo(np.float64).tiny or diffuse_energy <= np.finfo(
-        np.float64
-    ).tiny:
-        gain = 0.0
-    else:
-        remaining = max(0.0, target - coherent_energy)
-        discriminant = max(
-            0.0,
-            cross_inner_product**2 + diffuse_energy * remaining,
-        )
-        gain = (
-            -cross_inner_product + math.sqrt(discriminant)
-        ) / diffuse_energy
+    gain = _positive_root(target, coherent_energy, cross_inner_product, diffuse_energy)
     output_tail = coherent_tail + gain * diffuse_tail
     realized = float(np.dot(output_tail, output_tail))
     relative_error = (
@@ -190,6 +198,7 @@ def extrapolated_path_tail_energy_target(
     target_rt60_s_by_hz: Mapping[float, float],
     *,
     terminal_window_s: float = 0.05,
+    activity: np.ndarray | None = None,
 ) -> tuple[float, dict[str, float | int | str]]:
     """Extend a finite PathEvent tail with its material RT60 decay law.
 
@@ -197,12 +206,17 @@ def extrapolated_path_tail_energy_target(
     material decay reaches the end of the RIR.  The final active window gives
     a local energy density; the material-derived median RT60 analytically
     integrates that density from the last event to the render boundary.
+    ``activity`` (default: the signal itself) locates the last event, so a
+    band-filtered tail uses its source's terminal window, not its filter ringing.
     """
 
     signal = np.asarray(original, dtype=np.float64).squeeze()
     start = int(transition_start_sample)
     if signal.ndim != 1 or not 0 <= start < signal.size:
         raise ValueError("invalid PathEvent tail for energy extrapolation")
+    reference = signal if activity is None else np.asarray(activity, dtype=np.float64).squeeze()
+    if reference.shape != signal.shape:
+        raise ValueError("activity must have the shape of the PathEvent tail")
     if sample_rate <= 0:
         raise ValueError("sample_rate must be positive")
     rt60_values = np.asarray(
@@ -218,8 +232,9 @@ def extrapolated_path_tail_energy_target(
 
     tail = signal[start:]
     finite_energy = float(np.dot(tail, tail))
-    peak = float(np.max(np.abs(tail))) if tail.size else 0.0
-    active = np.flatnonzero(np.abs(tail) > max(peak * 1e-10, 1e-15))
+    events = reference[start:]
+    peak = float(np.max(np.abs(events))) if events.size else 0.0
+    active = np.flatnonzero(np.abs(events) > max(peak * 1e-10, 1e-15))
     effective_rt60 = float(np.median(rt60_values))
     if active.size == 0:
         return finite_energy, {
@@ -261,6 +276,118 @@ def extrapolated_path_tail_energy_target(
     }
 
 
+def complete_path_tail_energy_target(
+    band: np.ndarray,
+    transition_start_sample: int,
+    complete_until_sample: int,
+    sample_rate: int,
+    rt60_s: float,
+    *,
+    terminal_window_s: float = 0.05,
+) -> tuple[float, dict[str, float | int | str]]:
+    """Band tail energy counted only where the renderer enumerated every path.
+
+    Before ``complete_until_sample`` the band signal is the full image sum: the
+    paths the order bound omits, their kernels and their causal filters all
+    start at or after it. After it the enumerated paths thin out, so they are
+    not counted; the band RT60 carries the level of the last
+    ``terminal_window_s`` before it on to the end of the RIR instead.
+    """
+
+    band = np.asarray(band, dtype=np.float64)
+    start, complete_until = int(transition_start_sample), int(complete_until_sample)
+    if not (0 <= start < complete_until <= band.size and 0.0 < rt60_s < math.inf and sample_rate > 0):
+        raise ValueError("need 0 <= start < complete_until <= len(band), a finite positive RT60 and rate")
+    alpha = 6.0 * math.log(10.0) / (float(rt60_s) * float(sample_rate))
+    window = band[max(start, complete_until - int(round(terminal_window_s * sample_rate))) : complete_until]
+    remaining = band.size - complete_until
+    # At energy decay exp(-alpha) per sample, the window holds
+    # L * sum_{j=1..W} exp(alpha j) for level L at complete_until, and the
+    # remaining samples L * sum_{k=0..R-1} exp(-alpha k).
+    continuation = (
+        float(np.dot(window, window)) * -math.expm1(-alpha * remaining) / math.expm1(alpha * window.size)
+    )
+    finite = float(np.dot(band[start:complete_until], band[start:complete_until]))
+    return finite + continuation, {
+        "policy": "complete_image_interval_band_rt60_continuation.v1",
+        "finite_energy": finite,
+        "extrapolated_energy": continuation,
+        "effective_rt60_s": float(rt60_s),
+        "complete_until_sample": int(complete_until),
+        "terminal_window_samples": int(window.size),
+        "remaining_samples": int(remaining),
+    }
+
+
+def _band_energy_preserving_gains(
+    signal: np.ndarray,
+    coherent: np.ndarray,
+    fdn: MultibandFDNRender,
+    late_weight: np.ndarray,
+    start: int,
+    sample_rate: int,
+    filter_order: int,
+    complete_until: int | None = None,
+) -> tuple[np.ndarray, dict[str, Any], dict[str, Any]]:
+    """Solve the positive root separately in every FDN band.
+
+    The target and the coherent energy are split with the FDN's own
+    power-complementary partition, so each band keeps the PathEvent tail
+    energy of its octave; band b's FDN output carries all of its own energy.
+    The analysis starts at the lower edge of the lowest FDN octave: below it
+    the image-source tail carries a near-DC build-up that no FDN band models
+    and the hybrid crossover removes. Without a ``complete_until`` sample the
+    band target extrapolates from the last rendered event instead.
+    """
+
+    design = fdn.design
+    centers = design.centers_hz
+    lowest_edge_hz = centers[0] / math.sqrt(2.0)
+    highpass = butter(
+        filter_order, lowest_edge_hz, btype="highpass", fs=float(sample_rate), output="sos",
+    )
+    path = sosfilt(highpass, signal)
+    early = sosfilt(highpass, coherent)
+    realized_tail = early[start:].copy()
+    gains = np.zeros(len(centers), dtype=np.float64)
+    bands: dict[str, Any] = {}
+    extrapolations: dict[str, Any] = {}
+    for index, (center, rt60_s) in enumerate(zip(centers, design.target_rt60_s)):
+        partition = _fdn_partition_sos(sample_rate, centers, index, filter_order)
+        band_path = path if partition is None else sosfilt(partition, path)
+        band_early = (early if partition is None else sosfilt(partition, early))[start:]
+        if complete_until is None:
+            target, extrapolations[f"{center:g}"] = extrapolated_path_tail_energy_target(
+                band_path, start, sample_rate, {center: rt60_s}, activity=signal,
+            )
+        else:
+            target, extrapolations[f"{center:g}"] = complete_path_tail_energy_target(
+                band_path, start, complete_until, sample_rate, rt60_s,
+            )
+        fdn_tail = sosfilt(highpass, fdn.band_rirs[center] * late_weight)[start:]
+        coherent_energy = float(np.dot(band_early, band_early))
+        cross_inner_product = float(np.dot(early[start:], fdn_tail))
+        fdn_energy = float(np.dot(fdn_tail, fdn_tail))
+        gains[index] = _positive_root(target, coherent_energy, cross_inner_product, fdn_energy)
+        realized_tail += gains[index] * fdn_tail
+        bands[f"{center:g}"] = {
+            "target_post_transition_energy": target,
+            "coherent_energy": coherent_energy,
+            "coherent_fdn_cross_inner_product": cross_inner_product,
+            "fdn_energy_before_gain": fdn_energy,
+            "fdn_output_gain": float(gains[index]),
+        }
+    target = sum(band["target_post_transition_energy"] for band in bands.values())
+    realized = float(np.dot(realized_tail, realized_tail))
+    return gains, {
+        "analysis_highpass_hz": lowest_edge_hz,
+        "bands": bands,
+        "target_post_transition_energy": target,
+        "realized_coupled_post_transition_energy": realized,
+        "relative_energy_error": abs(realized - target) / target if target > 0.0 else 0.0,
+    }, extrapolations
+
+
 def couple_path_event_rir_with_fdn(
     path_event_rir: Any,
     sample_rate: int,
@@ -272,16 +399,24 @@ def couple_path_event_rir_with_fdn(
     delay_line_count: int = 16,
     seed: int = 0,
     filter_order: int = 4,
+    directional_decay: DirectionalDecay | None = None,
+    rir_algorithm: RIRAlgorithm = "legacy",
+    complete_until_sample: int | None = None,
 ) -> PathEventFDNCouplingResult:
     """Replace coherent later paths with a causal, energy-matched FDN tail.
 
     The FDN is excited by the PathEvent response multiplied by the early
     transition weight.  Direct and early event amplitudes therefore seed the
     late state, while paths after the transition cannot keep injecting a sparse
-    coherent pattern.  A scalar positive-root solve preserves total energy from
-    the transition start through the end of the finite RIR.
+    coherent pattern.  A positive-root solve preserves the energy from the
+    transition start through the end of the finite RIR: one scalar over the
+    full band in legacy, one root per FDN band in v2.  In v2,
+    ``complete_until_sample`` is the first sample a path the renderer omitted
+    could reach. When the crossfade ends before it, each band target counts
+    the rendered paths only up to it.
     """
 
+    validate_rir_algorithm(rir_algorithm)
     signal = np.asarray(path_event_rir, dtype=np.float64).squeeze()
     if signal.ndim == 0:
         signal = signal.reshape(1)
@@ -326,21 +461,48 @@ def couple_path_event_rir_with_fdn(
         filter_order=int(filter_order),
     )
     coherent = excitation
-    diffuse_before_gain = fdn.rir * late_weight
-    target_energy, extrapolation_metadata = extrapolated_path_tail_energy_target(
-        signal,
-        start,
-        int(sample_rate),
-        target_rt60_s_by_hz,
+    # The coherent part runs through the crossfade, so the rendered field
+    # must be complete there; otherwise extrapolate from the last event.
+    complete_until = (
+        None if complete_until_sample is None or complete_until_sample < end
+        else min(int(complete_until_sample), signal.size)
     )
-    diffuse_gain, energy_metadata = _energy_preserving_diffuse_gain(
-        signal,
-        coherent,
-        diffuse_before_gain,
-        start,
-        target_energy=target_energy,
-    )
-    diffuse = diffuse_gain * diffuse_before_gain
+    if rir_algorithm == "v2":
+        band_gains, energy_metadata, extrapolation_metadata = _band_energy_preserving_gains(
+            signal, coherent, fdn, late_weight, start, int(sample_rate), int(filter_order),
+            complete_until,
+        )
+        diffuse = late_weight * np.sum(
+            [gain * band for gain, band in zip(band_gains, fdn.band_rirs.values())], axis=0,
+        )
+    else:
+        diffuse_before_gain = fdn.rir * late_weight
+        target_energy, extrapolation_metadata = extrapolated_path_tail_energy_target(
+            signal,
+            start,
+            int(sample_rate),
+            target_rt60_s_by_hz,
+        )
+        diffuse_gain, energy_metadata = _energy_preserving_diffuse_gain(
+            signal,
+            coherent,
+            diffuse_before_gain,
+            start,
+            target_energy=target_energy,
+        )
+        diffuse = diffuse_gain * diffuse_before_gain
+        band_gains = np.full(design.band_count, diffuse_gain)
+    if directional_decay is not None:
+        diffuse, max_gain_db = apply_directional_decay(
+            diffuse,
+            fdn.band_rirs,
+            directional_decay,
+            sample_rate=int(sample_rate),
+            transition_start=start,
+            transition_end=end,
+            mixing_time_s=mixing_time_s,
+            band_gains=band_gains,
+        )
     coupled = coherent + diffuse
     pre_transition_error = float(
         np.max(np.abs(coupled[: start + 1] - signal[: start + 1]))
@@ -363,7 +525,9 @@ def couple_path_event_rir_with_fdn(
         "crossfade": "complementary_equal_power_cosine_sine",
         "injection": "path_event_response_times_early_weight",
         "post_transition_energy_policy": (
-            "material_rt60_extrapolated_positive_quadratic_root"
+            "per_fdn_band_positive_quadratic_root_above_the_lowest_octave"
+            if rir_algorithm == "v2"
+            else "material_rt60_extrapolated_positive_quadratic_root"
         ),
         "pre_transition_max_abs_error": pre_transition_error,
         "finite_output": bool(np.all(np.isfinite(coupled))),
@@ -371,6 +535,17 @@ def couple_path_event_rir_with_fdn(
         "path_tail_extrapolation": extrapolation_metadata,
         "fdn_design": design.to_dict(include_coefficients=False),
     }
+    if rir_algorithm == "v2" and complete_until_sample is not None:
+        metadata["complete_until_sample"] = int(complete_until_sample)
+        if complete_until is None:
+            metadata["path_tail_fallback"] = "complete_image_interval_ends_before_the_crossfade_end"
+    if directional_decay is not None:
+        metadata["directional_decay"] = {
+            "policy": "six_wall_ray_energy_transport",
+            "transition_end_sample": end,
+            "max_band_gain_db": max_gain_db,
+            "post_directional_energy": float(np.dot(coupled[start:], coupled[start:])),
+        }
     return PathEventFDNCouplingResult(
         rir=np.asarray(coupled, dtype=np.float64),
         coherent_component=np.asarray(coherent, dtype=np.float64),
@@ -385,6 +560,7 @@ def couple_path_event_rir_with_fdn(
 __all__ = [
     "PATH_EVENT_FDN_COUPLING_POLICY",
     "PathEventFDNCouplingResult",
+    "complete_path_tail_energy_target",
     "couple_path_event_rir_with_fdn",
     "energy_preserving_diffuse_gain",
     "equal_power_transition_weights",

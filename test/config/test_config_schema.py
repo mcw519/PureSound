@@ -417,3 +417,11 @@ def test_dataset_kwargs_are_the_constructor_arguments_the_runner_passes():
     assert kwargs["target_sr"] == 16000 and kwargs["training_sample_length_in_seconds"] == 6.0
     assert kwargs["augmentation_noise_args"] is recipe.augmentation_noise
     assert {"min_utt_length_in_seconds", "min_utts_in_each_speaker", "audio_gain_normalized_to"} <= set(kwargs)
+
+
+@pytest.mark.parametrize("selection", [{}, {"rir_algorithm": "legacy"}, {"rir_algorithm": "v2"}])
+def test_rir_migration_profile_is_opt_in(selection):
+    from puresound.config.augmentation import ReverbAugmentation
+
+    reverb = ReverbAugmentation.model_validate({"used": False, **selection})
+    assert reverb.rir_algorithm == selection.get("rir_algorithm", "legacy")

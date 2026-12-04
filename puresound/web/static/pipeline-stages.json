@@ -39,8 +39,8 @@
       "group": "room",
       "title": {"en": "Foreground room channel", "zh": "前景房間通道"},
       "what": {
-        "en": "The foreground is convolved with a room impulse response from a near channel of the row's room: the full response for the mixture, the target window for the target (early = direct peak + 50 ms). Each response is peak-normalised, so distance survives as DRR and tail shape, not as level.",
-        "zh": "前景與該列房間的近場通道脈衝響應卷積：混音用完整響應，target 用 target 視窗（early = 直達峰 + 50 ms）。每個響應都做峰值正規化，所以距離是以 DRR 與殘響尾巴形狀保留，而不是音量。"
+        "en": "The foreground is convolved with a room impulse response from a near channel of the row's room: the full response for the mixture, the target window for the target (early keeps a 50 ms window). Each response is peak-normalised, so distance survives as DRR and tail shape, not as level.",
+        "zh": "前景與該列房間的近場通道脈衝響應卷積：混音用完整響應，target 用 target 視窗（early 使用 50 毫秒的早期視窗）。每個響應都做峰值正規化，所以距離是以 DRR 與殘響尾巴形狀保留，而不是音量。"
       },
       "model": {
         "en": "Nothing is added, yet the effective SNR drops: with an early target the late reverberation is now something the model is asked to remove.",

@@ -2,11 +2,12 @@
 
 繁體中文版本：[augmentation.zh-TW.md](augmentation.zh-TW.md)
 
-`AudioEffectAugmentor` is the per-dataset toolbox the synthesis pipeline draws
-on: noise pools, RIR sources (a folder, the on-the-fly simulator, or a
-pre-generated bank), two RIR-channel augmentations, and the level, speed,
-pitch, filter, codec and packet-loss operators. The dataset layer builds one
-instance per split in `init_augmentor` (`puresound/dataset/dynamic_base.py`);
+`AudioEffectAugmentor` (`AudioEffectAugmentor(*, rir_algorithm="legacy")`) is the
+per-dataset toolbox the synthesis pipeline draws on: noise pools, RIR sources
+(a folder, the on-the-fly simulator, or a pre-generated bank), two RIR-channel
+augmentations, and the level, speed, pitch, filter, codec and packet-loss
+operators. The dataset layer builds one instance per split in `init_augmentor`
+(`puresound/dataset/dynamic_base.py`, passing `augmentation_reverb.rir_algorithm`);
 the task datasets, `NoiseStage` and `DeviceChain` call its methods. Where each
 operator sits in a training row is described in
 [data augmentation](../augmentation/index.md).
@@ -110,7 +111,8 @@ then skips the call.)
 1. **Bank** (`room_bank` set, `rir_id is None`): reuses `room_scene` if it is a
    bank scene (`room_scene["_bank"]`), else draws one; selects a channel for
    `source_role`, closest to `distance_range_override` if given; resamples to
-   `sr`; applies the channel augmentations; caches it as `bank-<n>`.
+   `sr` (with `rir_algorithm="v2"`, scales `direct_sample` and recomputes
+   `drr_db`); applies the channel augmentations; caches it as `bank-<n>`.
 2. **Simulator** (`room_simulator` set, `rir_id is None`): `generate(sr, scene,
    source_role, distance_range_override)`, the override honoured exactly;
    channel augmentations; cached as `simulated-<n>`.
@@ -121,7 +123,8 @@ then skips the call.)
 The paired-target pattern is two calls: the first with `rir_id=None` and
 `rir_mode="full"` returns an id; the second passes that id with the recipe's
 `target_rir_type`. `apply_source_level_target_reverb` in the dataset layer does
-exactly this.
+exactly this. When `rir_algorithm="v2"`, `wav_apply_rir`, `_apply_drr_contrast`,
+and `_apply_direct_smear` all anchor on `rir_metadata.get("direct_sample")`.
 
 Returns `RirApplied(wav, RirDetail(rir_id, {"mode": rir_mode, "metadata": ...}))`,
 two nested `NamedTuple`s, so `wav, (rir_id, info) = aug.apply_rir(...)` unpacks.

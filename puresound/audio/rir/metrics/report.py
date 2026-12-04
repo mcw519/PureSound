@@ -6,6 +6,8 @@ from typing import Any, Iterable, Optional
 
 import numpy as np
 
+from puresound.audio.rir.contracts import RIRAlgorithm, validate_rir_algorithm
+
 from puresound.audio.rir.metrics.core import (
     _as_mono_numpy,
     _decay_dict,
@@ -40,8 +42,11 @@ def analyze_rir(
     echo_density_hop_ms: float = 1.0,
     echo_density_threshold: float = 0.9,
     echo_density_minimum_sustain_ms: float = 10.0,
+    *,
+    rir_algorithm: RIRAlgorithm = "legacy",
 ) -> dict[str, Any]:
     """Compute a JSON-safe set of broadband and optional octave-band metrics."""
+    validate_rir_algorithm(rir_algorithm)
     x = _as_mono_numpy(rir)
     if sample_rate <= 0:
         raise ValueError("sample_rate must be positive")
@@ -60,9 +65,15 @@ def analyze_rir(
             sample_rate=sample_rate,
             direct_index=peak,
         )
-    edt = _fit_decay_curve(decay_curve, sample_rate, 0.0, -10.0)
-    t20 = _fit_decay_curve(decay_curve, sample_rate, -5.0, -25.0)
-    t30 = _fit_decay_curve(decay_curve, sample_rate, -5.0, -35.0)
+    edt = _fit_decay_curve(
+        decay_curve, sample_rate, 0.0, -10.0, rir_algorithm=rir_algorithm
+    )
+    t20 = _fit_decay_curve(
+        decay_curve, sample_rate, -5.0, -25.0, rir_algorithm=rir_algorithm
+    )
+    t30 = _fit_decay_curve(
+        decay_curve, sample_rate, -5.0, -35.0, rir_algorithm=rir_algorithm
+    )
     result: dict[str, Any] = {
         "sample_rate": int(sample_rate),
         "num_samples": int(x.size),
@@ -113,9 +124,15 @@ def analyze_rir(
                     sample_rate=sample_rate,
                     direct_index=band_peak,
                 )
-            band_edt = _fit_decay_curve(band_curve, sample_rate, 0.0, -10.0)
-            band_t20 = _fit_decay_curve(band_curve, sample_rate, -5.0, -25.0)
-            band_t30 = _fit_decay_curve(band_curve, sample_rate, -5.0, -35.0)
+            band_edt = _fit_decay_curve(
+                band_curve, sample_rate, 0.0, -10.0, rir_algorithm=rir_algorithm
+            )
+            band_t20 = _fit_decay_curve(
+                band_curve, sample_rate, -5.0, -25.0, rir_algorithm=rir_algorithm
+            )
+            band_t30 = _fit_decay_curve(
+                band_curve, sample_rate, -5.0, -35.0, rir_algorithm=rir_algorithm
+            )
             octave_metrics[f"{center:g}"] = {
                 "center_hz": center,
                 "drr_db": _finite_or_none(

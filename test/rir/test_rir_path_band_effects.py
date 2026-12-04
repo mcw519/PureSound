@@ -5,25 +5,51 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from puresound.audio.rir.contracts import HybridRIRConfig
 from puresound.audio.rir.path_events import (
+    band_filter,
     PathBandGain,
     PathEvent,
     apply_fresnel_kirchhoff_occlusion,
+    causal_fractional_delay_kernel,
     directivity_band_gain,
     directivity_pressure_gain,
     fractional_read,
     generate_scene_shoebox_path_events,
     material_absorption_relaxation_models,
     minimum_phase_band_filter,
+    receiver_support_reflector,
     render_path_events,
     screen_insertion_gain,
     windowed_sinc_kernel,
 )
 from puresound.audio.rir.path_events.directivity import SPEECH_DIRECTIVITY_RELATIVE_DB
-from puresound.audio.rir.scene.schema import Pose, SceneObject
+from puresound.audio.rir.path_events.fractional_delay import (
+    WINDOWED_SINC_HALF_WIDTH,
+    causal_wideband_kernel,
+)
+from puresound.audio.rir.physics.impedance.admittance import FirstOrderRelaxationAdmittance
+from puresound.audio.rir.render.high_frequency import PathEventHighFrequencyBackend
+from puresound.audio.rir.scene.sampling import (
+    HybridRIRScene,
+    PolygonObstacle,
+    upgrade_hybrid_scene_to_v2,
+)
+from puresound.audio.rir.scene.schema import MaterialSpectrum, Pose, SceneObject
 from puresound.audio.rir.scene.world_presets import world_preset
 
 SR = 16000
+
+
+def test_band_filter_grid_is_read_only_and_each_response_is_a_fresh_copy():
+    bands = (125.0, 1000.0)
+    _, *grid_arrays = band_filter._design_grid(bands, SR, band_filter.BAND_FILTER_TAPS)
+    assert all(not array.flags.writeable for array in grid_arrays)
+    gain = PathBandGain(list(bands), [1.0, 0.5], "test")
+    fir = minimum_phase_band_filter(gain, SR)
+    expected = fir.copy()
+    fir[:] = 0.0
+    assert minimum_phase_band_filter(gain, SR).tobytes() == expected.tobytes()
 
 
 def magnitude_db(taps, frequency, offsets=None):
@@ -51,6 +77,143 @@ def test_windowed_sinc_is_flat_for_every_fraction():
         offsets = np.arange(kernel.size) + start - (50 + fraction)
         for frequency in (500, 4000, 7000):
             assert abs(magnitude_db(kernel, frequency, offsets)) < 0.02
+
+
+def test_diffuse_admittance_matches_angle_integrated_power():
+    room = world_preset("turn").room
+    nodes, weights = np.polynomial.legendre.leggauss(128)
+    cosine = (nodes + 1) / 2
+    for loss in (0.0, 0.045, 0.665, 0.9, 0.99):
+        materials = {
+            name: replace(
+                material,
+                absorption=MaterialSpectrum.constant(loss, material.absorption.center_frequencies_hz),
+                transmission=MaterialSpectrum.constant(0, material.transmission.center_frequencies_hz),
+            )
+            for name, material in room.materials.items()
+        }
+        models, metadata = material_absorption_relaxation_models(
+            replace(room, materials=materials), rir_algorithm="v2"
+        )
+        admittance = models["west"].normalized_admittance(1000).real
+        reflection = (cosine - admittance) / (cosine + admittance)
+        integrated_loss = (weights * cosine) @ (1 - reflection**2)
+        endpoints = metadata["boundaries"]["west"]["endpoint_properties"]
+        assert all(endpoint["diffuse_loss_clamped"] == (loss == 0.99) for endpoint in endpoints)
+        assert integrated_loss == pytest.approx(min(loss, 0.951222), abs=1e-7)
+
+
+def test_diffuse_admittance_fits_octaves_of_a_known_passive_boundary():
+    room = world_preset("turn").room
+    known = FirstOrderRelaxationAdmittance(0.02, 0.19, 380.0)
+    nodes, weights = np.polynomial.legendre.leggauss(128)
+    mu = ((nodes + 1) / 2)[:, None]
+    centers = next(iter(room.materials.values())).absorption.center_frequencies_hz
+    admittance = np.array([known.normalized_admittance(f) for f in centers])
+    reflection = (mu - admittance) / (mu + admittance)
+    target = (weights * mu[:, 0]) @ (1 - np.abs(reflection) ** 2)
+    materials = {
+        key: replace(
+            material,
+            absorption=MaterialSpectrum(centers, target.tolist()),
+            transmission=MaterialSpectrum.constant(0.0, centers),
+        )
+        for key, material in room.materials.items()
+    }
+    models, _ = material_absorption_relaxation_models(
+        replace(room, materials=materials), rir_algorithm="v2",
+    )
+    np.testing.assert_allclose(
+        [models["west"].normalized_admittance(f) for f in centers],
+        admittance,
+        atol=1e-6,
+    )
+
+
+def test_v2_scene_interactions_keep_wall_reflections_specular():
+    room = world_preset("turn").room
+    boundaries, _ = material_absorption_relaxation_models(room, rir_algorithm="v2")
+    generation = dict(max_order=2, boundary_admittance_models=boundaries, rir_algorithm="v2")
+    plain = generate_scene_shoebox_path_events(room, **generation).events
+    interactions = generate_scene_shoebox_path_events(
+        room, include_scene_interactions=True, **generation,
+    ).events
+    reflections = [event for event in plain if event.path_type == "specular_reflection"]
+    assert reflections and all(event in interactions for event in reflections)
+    assert not any(event.path_type == "scattering" for event in interactions)
+
+
+def test_arrival_safe_sinc_changes_only_reflections_outside_direct_window():
+    room = world_preset("turn").room
+    events = generate_scene_shoebox_path_events(room, max_order=1).events
+    direct = next(event for event in events if event.path_type == "direct")
+    reflection = next(event for event in events if event.path_type == "specular_reflection")
+    onset = int(np.floor(direct.delay_s * SR))
+    direct = replace(direct, visible=False)
+    options = dict(sample_rate_hz=SR, num_samples=onset + 100)
+    for gap, reference in (
+        (WINDOWED_SINC_HALF_WIDTH - 1, "causal_wideband"),
+        (WINDOWED_SINC_HALF_WIDTH, "windowed_sinc"),
+    ):
+        delay = (onset + gap + 0.5) / SR
+        event = replace(
+            reflection, delay_s=delay, distance_m=delay * reflection.sound_speed_m_s,
+            visible=True,
+        )
+        actual = render_path_events(
+            [direct, event], fractional_delay="arrival_safe_sinc", **options
+        )
+        expected = render_path_events([event], fractional_delay=reference, **options)
+        np.testing.assert_array_equal(actual, expected)
+        assert not actual[:onset].any()
+        assert actual[onset + gap - WINDOWED_SINC_HALF_WIDTH + 1 : onset + gap].any() == (
+            reference == "windowed_sinc"
+        )
+
+
+def test_wideband_fractional_delay_improves_complex_response_with_causal_support():
+    fractions = (np.arange(257) + 0.5) / 257
+    frequencies = np.linspace(0.0, SR / 2, 513)
+    omega = 2 * np.pi * frequencies / SR
+    ideal_removal = np.exp(1j * fractions[:, None] * omega)
+    responses = []
+    for kernel in (causal_fractional_delay_kernel, causal_wideband_kernel):
+        delays_and_taps = [kernel(11 + fraction) for fraction in fractions]
+        assert all(start == 11 for start, _ in delays_and_taps)
+        taps = np.stack([taps for _, taps in delays_and_taps])
+        indices = np.arange(taps.shape[-1])
+        np.testing.assert_allclose(taps.sum(axis=-1), 1.0, atol=1e-13, rtol=0)
+        np.testing.assert_allclose(taps @ indices, fractions, atol=1e-12, rtol=0)
+        responses.append((taps @ np.exp(-1j * indices[:, None] * omega)) * ideal_removal)
+
+    old, new = responses
+    passband = frequencies <= 7000
+    crossover = (frequencies >= 700) & (frequencies <= 1300)
+    assert np.linalg.norm(new[:, passband] - 1) < 0.55 * np.linalg.norm(old[:, passband] - 1)
+    assert np.max(np.abs(np.angle(new[:, passband], deg=True))) < 34
+    assert np.max(np.abs(np.angle(new[:, crossover], deg=True))) < 0.55
+    assert np.max(np.abs(20 * np.log10(np.abs(new[:, crossover])))) < 0.075
+    assert np.max(np.abs(20 * np.log10(np.abs(new[:, passband])))) < 2.6
+    assert np.max(np.abs(new)) < 10 ** (1.51 / 20)
+
+    start, taps = causal_wideband_kernel(11.0)
+    assert start == 11 and taps[0] == 1.0 and not taps[1:].any()
+
+
+def test_path_event_backend_only_enables_wideband_delay_in_v2():
+    room = world_preset("turn").room
+    backend = PathEventHighFrequencyBackend(max_order=0, air_absorption=False)
+    config = HybridRIRConfig(sample_rate=SR, duration=0.1)
+    options = dict(sample_rate_hz=SR, num_samples=config.num_samples)
+    legacy = backend.simulate(room, config)[0]
+    v2 = backend.simulate(room, replace(config, rir_algorithm="v2"))[0]
+    events = generate_scene_shoebox_path_events(room, max_order=0)
+    expected = render_path_events(events, fractional_delay="arrival_safe_sinc", **options)
+    np.testing.assert_array_equal(legacy, render_path_events(events, **options).astype("float32"))
+    np.testing.assert_array_equal(v2, expected.astype("float32"))
+    first = int(np.floor(events.events[0].delay_s * SR))
+    assert not np.any(v2[:first])
+    assert not np.array_equal(v2, legacy)
 
 
 def test_fractional_read_is_zero_away_from_the_signal():
@@ -218,3 +381,87 @@ def test_interaction_paths_carry_the_speech_directivity_of_their_own_departure()
         )
         assert event.band_gain is not None, event.event_id
         np.testing.assert_allclose(event.band_gain.magnitude, expected.magnitude)
+
+
+def test_a_microphone_above_a_table_also_hears_each_arrival_off_the_table_top():
+    top, height, source = 0.75, 0.22, np.array([3.6, 2.8, 1.25])
+    table = PolygonObstacle(
+        footprint=[[2.0, 2.0], [4.0, 2.0], [4.0, 3.6], [2.0, 3.6]],
+        z_min=0.0, z_max=top, material="table", absorption=0.5, scattering=0.0,
+    )
+
+    def scene(mic_height):
+        geometry = HybridRIRScene(
+            room_dim=[7.0, 6.0, 3.2], rt60=0.5, mic_pos=[3.0, 2.8, top + mic_height],
+            source_pos=[source.tolist()], source_labels=["near_0"], obstacles=[table],
+        )
+        room = upgrade_hybrid_scene_to_v2(geometry, seed=5, room_type="office")
+        return replace(
+            room,
+            sources=[replace(room.sources[0], directivity_id="omnidirectional")],
+            objects=[replace(room.objects[0], absorption=0.5, scattering=0.0, transmission=0.0)],
+        )
+
+    room = scene(height)
+    mic = np.asarray(room.mic_pos)
+    image = np.array([mic[0], mic[1], 2 * top - mic[2]])
+    direct, bounce = np.linalg.norm(source - mic), np.linalg.norm(source - image)
+    assert len(generate_scene_shoebox_path_events(room, max_order=0).events) == 1
+    event_set = generate_scene_shoebox_path_events(room, max_order=0, rir_algorithm="v2")
+    events = event_set.events
+    assert [event.distance_m for event in events] == pytest.approx([direct, bounce])
+    # The bounces are complete only as far as the image's own lattice reaches:
+    # the first path it omits runs from the source's floor image.
+    assert event_set.metadata["first_image_above_max_order_distance_m"] == pytest.approx(
+        np.linalg.norm(source * [1, 1, -1] - image)
+    )
+    assert events[1].surface_ids == ["object_000:top"] and events[1].visible
+    assert receiver_support_reflector(scene(0.5)) is None
+
+    # Every reflection of a higher-order render bounces on the top, inside it.
+    for event in generate_scene_shoebox_path_events(room, max_order=2, rir_algorithm="v2").events:
+        if event.event_id.endswith(":support"):
+            point = event.interaction_points_m[-1]
+            assert point[2] == pytest.approx(top, abs=1e-5) and table.contains_xy(point)
+
+    # The two arrivals interfere as a locally reacting plane predicts.
+    config = HybridRIRConfig(
+        sample_rate=SR, duration=0.25, num_near_sources=1, num_far_sources=0,
+        output_mode="calibrated", rir_algorithm="v2",
+    )
+    rir = PathEventHighFrequencyBackend(
+        max_order=0, air_absorption=False, include_scene_interactions=False
+    ).simulate(room, config)[0]
+    admittance = receiver_support_reflector(room)[2].normalized_admittance(1000.0).real
+    cosine = (source[2] - image[2]) / bounce
+    reflection = (cosine - admittance) / (cosine + admittance)
+    assert 0.5 < reflection < 0.9
+    frequency = np.fft.rfftfreq(16384, 1 / SR)
+    band = (frequency > 150) & (frequency < 2500)
+    phase = -2j * np.pi * frequency[band] / room.environment.sound_speed_m_s
+    expected = np.abs(np.exp(phase * direct) / direct + reflection * np.exp(phase * bounce) / bounce)
+    rendered = np.abs(np.fft.rfft(rir, 16384))[band]
+    assert np.max(np.abs(20 * np.log10(rendered / expected))) < 0.5
+
+
+@pytest.mark.parametrize("mic_height", [0.20, 0.21])
+def test_a_low_top_whose_mirror_image_leaves_the_room_keeps_the_other_paths(mic_height):
+    # The bounce mirrors the microphone in the top: 2 * 0.10 - 0.20 m is the floor.
+    platform = PolygonObstacle(
+        footprint=[[2.0, 2.0], [4.0, 2.0], [4.0, 3.6], [2.0, 3.6]],
+        z_min=0.0, z_max=0.10, material="table", absorption=0.5, scattering=0.0,
+    )
+
+    def events(height, rir_algorithm):
+        geometry = HybridRIRScene(
+            room_dim=[7.0, 6.0, 3.2], rt60=0.5, mic_pos=[3.0, 2.8, height],
+            source_pos=[[3.6, 2.8, 1.25]], source_labels=["near_0"], obstacles=[platform],
+        )
+        room = upgrade_hybrid_scene_to_v2(geometry, seed=5, room_type="office")
+        return generate_scene_shoebox_path_events(room, max_order=1, rir_algorithm=rir_algorithm)
+
+    assert events(0.19, "v2").metadata["receiver_support_reflection"]["event_count"] > 0
+    skipped = events(mic_height, "v2")
+    assert skipped.events == events(mic_height, "legacy").events
+    assert skipped.metadata["receiver_support_reflection"]["event_count"] == 0
+    assert "floor" in skipped.metadata["receiver_support_reflection"]["skipped"]

@@ -85,8 +85,10 @@ symlink，保留它們不花任何成本。完整參數與直譯器要求見
 # 產生：寫出 <out>/path-events-m4_bank/（item）與 <out>/path-events-m4_release/
 PYTHONPATH=. .venv/bin/python egs/rir_generation/generate_m6_bank.py \
     --output-dir /your/scratch/hybrid_rir_16k \
+    --rir-algorithm v2 \
+    --mic-placement table=0.5 free=0.35 wall=0.15 \
     --backend path-events-m4 --n-rooms 1000 --rir-per-room 4 \
-    --num-workers 8 --seed 1337 --sample-rate 16000 --duration 1.6 \
+    --num-workers 8 --qc-workers 8 --seed 1337 --sample-rate 16000 --duration 1.6 \
     --scene-version v1 --room-type mixed --output-mode calibrated \
     --record-realized-metrics
 
@@ -96,11 +98,17 @@ PYTHONPATH=. .venv/bin/python egs/rir_generation/tools/bank/build_bank_view.py l
     /your/scratch/hybrid_rir_16k_levels
 ```
 
-產生器預設用 `--low-backend pytard-material` 算低頻段，這需要你自行安裝的
-[pytARD](https://github.com/gpuard/pytARD) checkout（AGPL-3.0，不在 PyPI 上；把
-`PURESOUND_PYTARD_ROOT` 指向它——見[相依套件](../rir_generation/README.zh-TW.md#相依套件)）。
-若要避開這個相依，加上 `--low-backend analytic-material`：它是不需安裝任何東西的矩形房間模態
-模型，因此做出的 bank 與預設產生的不會完全相同。
+在 `--rir-algorithm v2` 下，預設的 `--low-backend pytard-material` 完全內建於
+PureSound，不需要安裝外部求解器。`--mic-placement table=0.5 free=0.35 wall=0.15`
+會讓一半的房間把麥克風放在桌面上方、35% 懸空、15% 貼近牆面（未納入 `ceiling`，因本
+recipe 的近場距離上限 `0.95 m` 在較高房間內無法從天花板向下觸及）。搭配在訓練
+recipe YAML 中設定 `augmentation_reverb.rir_algorithm: v2`，可讓截窗與 DRR 錨定至
+物理直達樣本。
+
+若省略 `--rir-algorithm v2` 而以 `legacy` 預設搭配 `pytard-material` 建庫，則須將
+`PURESOUND_PYTARD_ROOT` 指向本機的 [pytARD](https://github.com/gpuard/pytARD)
+checkout（見[相依套件](../rir_generation/README.zh-TW.md#相依套件)），或改用
+`--low-backend analytic-material`。
 
 `levels` 量測每個 item 的 RT60 與最壞情況的近/遠 DRR 差距（`min(DRR_near) - max(DRR_far)`），
 而且等級是累積的，curriculum 可以依序走過：
@@ -136,7 +144,8 @@ PYTHONPATH=. .venv/bin/python egs/rir_generation/tools/measured/real_rir_to_bank
 
 每個語料各做一次，再用 `build_bank_view.py merge --source TAG=PATH ... --output DIR` 把各
 bank 合成一個訓練 view，並把 `real` 成員指向它。腳本的 `--help` 記載了每個語料的幾何與
-距離處理方式。BUT ReverbDB 不要放進訓練 bank：benchmark 的第 7b 與第 8 關是用它建的。
+距離處理方式。BUT ReverbDB 與 ACE 不要放進訓練 bank：benchmark 的第 7b 與第 8 關是用
+BUT 建的，而且兩者是合成 bank 驗收時用來比對的保留房間。
 請自行確認每個語料的授權是否適用你的用途。
 
 ## 5. 投入 GPU 之前先檢查

@@ -7,6 +7,8 @@ from typing import Any, Optional
 
 import numpy as np
 
+from puresound.audio.rir.contracts import RIRAlgorithm, validate_rir_algorithm
+
 from puresound.audio.rir.metrics.core import (
     DecayEstimate,
     NoiseFloorEstimate,
@@ -354,8 +356,10 @@ def _fit_decay_curve(
     end_db: float,
     min_fit_ms: float = 10.0,
     min_points: int = 8,
+    *,
+    rir_algorithm: RIRAlgorithm = "legacy",
 ) -> Optional[DecayEstimate]:
-    """Fit one interval of an already-computed Schroeder curve."""
+    """Fit a Schroeder interval with enough recorded decay past its endpoint."""
     if curve.size == 0 or not np.any(np.isfinite(curve)):
         return None
     indices = np.flatnonzero(
@@ -375,6 +379,12 @@ def _fit_decay_curve(
         return None
     slope = float(np.dot(centered_t, values_db - float(values_db.mean())) / denominator)
     if not np.isfinite(slope) or slope >= 0.0:
+        return None
+    # A finite backward integral always falls at the record boundary. Require
+    # another 10 dB of headroom at the fitted rate so a boundary-driven slope
+    # cannot by itself qualify as a measured decay interval.
+    remaining_s = (curve.size - 1 - indices[-1]) / float(sample_rate)
+    if rir_algorithm == "v2" and remaining_s * -slope < 10.0:
         return None
     intercept = float(values_db.mean() - slope * time_s.mean())
     predicted = slope * time_s + intercept
@@ -404,6 +414,8 @@ def estimate_decay_time(
     min_fit_ms: float = 10.0,
     min_points: int = 8,
     noise_compensation: bool = True,
+    *,
+    rir_algorithm: RIRAlgorithm = "legacy",
 ) -> Optional[DecayEstimate]:
     """Extrapolate RT60 from a decay-curve interval.
 
@@ -411,6 +423,7 @@ def estimate_decay_time(
     ``(-5, -35)`` for T30.  ``None`` means the response does not contain enough
     usable decay or that the fitted decay is non-negative.
     """
+    validate_rir_algorithm(rir_algorithm)
     if sample_rate <= 0:
         raise ValueError("sample_rate must be positive")
     if not (start_db > end_db and start_db <= 0.0):
@@ -434,4 +447,5 @@ def estimate_decay_time(
         end_db=end_db,
         min_fit_ms=min_fit_ms,
         min_points=min_points,
+        rir_algorithm=rir_algorithm,
     )

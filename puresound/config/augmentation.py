@@ -13,6 +13,8 @@ from typing import Annotated, Literal
 
 from pydantic import Field, StrictBool, field_validator, model_validator
 
+from puresound.audio.rir.contracts import RIRAlgorithm
+
 from .base import (
     FloatRange,
     IntRange,
@@ -368,6 +370,7 @@ class DirectSmearConfig(StrictConfig):
 
 class ReverbAugmentation(StrictConfig):
     used: StrictBool
+    rir_algorithm: RIRAlgorithm = "legacy"
     prob: Probability | None = None
     target_rir_type: Literal["full", "early", "direct", "anechoic"] | None = None
     rir_folder: str | None = None

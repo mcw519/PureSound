@@ -63,8 +63,12 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--seed", type=int, default=1337)
+    parser.add_argument("--rir-algorithm", choices=("legacy", "v2"), default="legacy")
     parser.add_argument("--sample-rate", type=int, default=16000)
-    parser.add_argument("--duration", type=float, default=1.6)
+    parser.add_argument(
+        "--duration", type=float, default=1.6,
+        help="Output duration in seconds. With v2 it is a per-scene minimum.",
+    )
     parser.add_argument(
         "--low-backend",
         default="pytard-material",
@@ -95,6 +99,13 @@ def _build_parser() -> argparse.ArgumentParser:
             "to build a boundary-coverage bank for that gap."
         ),
     )
+    # Scene options forwarded to the generator only when set, like the distances.
+    parser.add_argument("--mic-height", nargs=2, type=float, metavar=("MIN", "MAX"))
+    parser.add_argument("--source-height", nargs=2, type=float, metavar=("MIN", "MAX"))
+    parser.add_argument("--mic-placement", nargs="+", metavar="KIND=WEIGHT")
+    parser.add_argument("--mic-surface-offset", nargs=2, type=float, metavar=("MIN", "MAX"))
+    parser.add_argument("--source-directivity")
+    parser.add_argument("--source-facing", nargs=2, type=float, metavar=("WITHIN_M", "MAX_DEG"))
     parser.add_argument("--scene-version", choices=("v0", "v1"), default="v1")
     parser.add_argument(
         "--room-type",
@@ -199,6 +210,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
     bank_id = args.m6_bank_id or f"puresound-m6-{args.backend}-{args.seed}"
+    if args.m6_bank_id is None and args.rir_algorithm == "v2":
+        bank_id += "-rir-v2"
     release_id = args.release_id or bank_id
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -230,6 +243,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.output_mode,
         "--low-backend",
         args.low_backend,
+        "--rir-algorithm",
+        args.rir_algorithm,
         "--high-backend",
         args.backend,
         "--num-workers",
@@ -241,6 +256,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         bank_id,
     ]
     generate_command.extend(_distance_flags(args.near_dist, args.far_dist))
+    for name in (
+        "mic_height", "source_height", "mic_placement", "mic_surface_offset",
+        "source_directivity", "source_facing",
+    ):
+        value = getattr(args, name)
+        if value is not None:
+            values = value if isinstance(value, list) else [value]
+            generate_command.extend([f"--{name.replace('_', '-')}", *map(str, values)])
     if args.gpu_devices:
         generate_command.extend(["--gpu-devices", args.gpu_devices])
     generate_command.append(
@@ -256,6 +279,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         [
             python,
             str(RUN_QC),
+            "--rir-algorithm",
+            args.rir_algorithm,
             "--bank",
             str(bank_dir),
             "--workers",

@@ -87,6 +87,7 @@ CROSS_PACKAGE_PRIVATE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
         ("puresound.audio.rir.bank.production", "_recipe_semantics_valid"),
         ("puresound.audio.rir.path_events.geometry", "_object_bounds"),
         ("puresound.audio.rir.path_events.geometry", "_segment_misses_bounds"),
+        ("puresound.audio.rir.render.directional_decay", "_systematic_resample"),
         ("puresound.audio.rir.render.dynamic", "_emission"),
     }
 )
