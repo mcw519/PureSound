@@ -68,8 +68,9 @@ is the cascade `H_0 ⋯ H_{k−1} L_k` of Butterworth high-passes and one low-pa
 (the lowest band is `L_0`, the highest `H_0 ⋯ H_{n−1}`). This binary split is
 power-complementary for Butterworth pairs and reaches from DC to Nyquist, so the
 late energy has no spectral hole at the band edges or below `fs/2`.
-`fdn_filterbank_power_response` returns the summed power response; rendering
-records its ripple.
+`fdn_filterbank_power_response` returns the summed power response (and
+`fdn_band_power_weights` returns the per-band frequency quadrature weights used
+by directional ray-energy transport); rendering records the summed ripple.
 
 Everything is seeded: identical inputs render byte-identical tails.
 

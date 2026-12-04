@@ -15,6 +15,7 @@ per-source selection) so the dataset code path is the same for both.
 from __future__ import annotations
 
 import json
+import math
 import random
 from collections import OrderedDict
 from pathlib import Path
@@ -34,6 +35,7 @@ from puresound.audio.rir.bank.release import (
     RIRBankReleaseManifest,
     audit_m6_variant_release,
 )
+from puresound.audio.rir.contracts import RIRAlgorithm, resolve_sound_speed, validate_rir_algorithm
 
 
 class PreGeneratedRoomBank:
@@ -52,7 +54,10 @@ class PreGeneratedRoomBank:
         manifest_name: str = "rir_bank_manifest.json",
         include_failed_qc: bool = False,
         allow_legacy_layout: bool = True,
+        rir_algorithm: RIRAlgorithm = "legacy",
     ):
+        validate_rir_algorithm(rir_algorithm)
+        self._rir_algorithm = rir_algorithm
         self.folder = Path(folder)
         self.near_labels = tuple(near_labels)
         self.far_labels = tuple(far_labels)
@@ -197,6 +202,24 @@ class PreGeneratedRoomBank:
         try:
             scene = meta.get("scene", {})
             channel_map = scene.get("channel_map") or []
+            origin = scene.get("origin")
+            sound_speed = None
+            measured_onsets = {}
+            if self._rir_algorithm == "v2":
+                if origin == "real":
+                    alignment = meta.get("measured_alignment") or {}
+                    measured_onsets = {
+                        record["channel"]: (
+                            record["detected_onset_sample"] + record["shift_samples"]
+                        )
+                        for record in alignment.get("channels", [])
+                        if record.get("status") == "aligned"
+                    }
+                else:
+                    try:
+                        sound_speed = resolve_sound_speed(meta)
+                    except ValueError:  # Older bank files may have no time origin.
+                        pass
             channels: list[dict] = []
             for entry in channel_map:
                 distance = entry.get("distance_m")
@@ -209,10 +232,14 @@ class PreGeneratedRoomBank:
                         "distance": float(distance),
                     }
                 )
+                if self._rir_algorithm == "v2":
+                    channels[-1]["direct_sample"] = measured_onsets.get(int(entry["channel"]))
+                    channels[-1]["arrival_time_s"] = (
+                        float(distance) / sound_speed if sound_speed is not None else None
+                    )
             if not channels:
                 return None
             rt60 = scene.get("rt60")
-            origin = scene.get("origin")
             return {
                 "id": str(item_id),
                 "wav_path": str(wav_path),
@@ -289,9 +316,21 @@ class PreGeneratedRoomBank:
                 f"for room {scene['room_id']!r}"
             )
         impulse = rir[idx : idx + 1].clone()
+        direct_sample = chosen.get("direct_sample")
+        arrival_time = chosen.get("arrival_time_s")
+        if (
+            direct_sample is None
+            and arrival_time is not None
+            and math.isfinite(arrival_time)
+        ):
+            direct_sample = math.floor(arrival_time * sr)
+        if direct_sample is not None and not 0 <= direct_sample < impulse.shape[-1]:
+            direct_sample = None
         metadata = {
             "source_receiver_distance": float(chosen["distance"]),
-            "drr_db": compute_drr_db(impulse, sr, self.drr_window_ms),
+            "drr_db": compute_drr_db(
+                impulse, sr, self.drr_window_ms, direct_index=direct_sample
+            ),
             "rt60": scene["rt60"],
             "label": chosen["label"],
             "room_id": scene["room_id"],
@@ -304,6 +343,8 @@ class PreGeneratedRoomBank:
             "qc_report_path": scene.get("qc_report_path"),
             "qc_report_sha256": scene.get("qc_report_sha256"),
         }
+        if self._rir_algorithm == "v2":
+            metadata.update(direct_sample=direct_sample, drr_window_ms=self.drr_window_ms)
         return impulse, metadata, sr
 
     @staticmethod

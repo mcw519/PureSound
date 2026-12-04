@@ -13,6 +13,7 @@ from dataclasses import replace
 
 import numpy as np
 
+from puresound.audio.rir.contracts import RIRAlgorithm, validate_rir_algorithm
 from puresound.audio.rir.path_events.directivity import (
     FREQUENCY_DEPENDENT_DIRECTIVITIES,
     directivity_band_gain,
@@ -22,6 +23,7 @@ from puresound.audio.rir.path_events.geometry import (
     _ordered_shoebox_image_path,
     _validate_shoebox_position,
     apply_scene_object_visibility,
+    shoebox_first_image_above_order_distance,
 )
 from puresound.audio.rir.path_events.interactions import (
     _gain_spectrum,
@@ -31,12 +33,18 @@ from puresound.audio.rir.path_events.occlusion import (
     apply_fresnel_kirchhoff_occlusion,
 )
 from puresound.audio.rir.path_events.schema import (
+    ComplexPathGainSpectrum,
     NormalizedAdmittanceModel,
     PathEvent,
     PathEventSet,
     _finite_float_list,
+    _real_admittance_from_diffuse_absorption,
+    locally_reacting_reflection_coefficient,
 )
-from puresound.audio.rir.scene.schema import RoomSceneV2, SHOEBOX_BOUNDARIES
+from puresound.audio.rir.physics.impedance.admittance import (
+    FirstOrderRelaxationAdmittance,
+)
+from puresound.audio.rir.scene.schema import RoomSceneV2, SceneObject, SHOEBOX_BOUNDARIES
 
 
 def generate_shoebox_path_events(
@@ -244,6 +252,9 @@ def generate_shoebox_path_events(
             "max_order": int(max_order),
             "dimensions_m": dimensions.astype(float).tolist(),
             "enumerated_image_count": 1 + len(reflection_orders),
+            "first_image_above_max_order_distance_m": shoebox_first_image_above_order_distance(
+                dimensions, source, receiver, max_order,
+            ),
             "excluded_edge_or_corner_image_orders": (
                 excluded_degenerate_orders
             ),
@@ -267,6 +278,7 @@ def generate_scene_shoebox_path_events(
     object_visibility_tolerance_m: float = 1e-10,
     occlusion_model: str = "visibility",
     include_scene_interactions: bool = False,
+    rir_algorithm: RIRAlgorithm = "legacy",
     boundary_admittance_models: (
         Mapping[str, NormalizedAdmittanceModel] | None
     ) = None,
@@ -287,6 +299,8 @@ def generate_scene_shoebox_path_events(
     (``path_events.occlusion``).  A ``speech_human`` source attaches its
     frequency-dependent directivity as a band gain.
     """
+    validate_rir_algorithm(rir_algorithm)
+    reflection_frequencies_hz = tuple(reflection_frequencies_hz)
     if occlusion_model not in {"visibility", "fresnel_kirchhoff"}:
         raise ValueError("occlusion_model must be visibility or fresnel_kirchhoff")
     if occlusion_model == "fresnel_kirchhoff" and include_scene_interactions:
@@ -432,11 +446,193 @@ def generate_scene_shoebox_path_events(
             event_set,
             scene,
             boundary_admittance_models=surface_models,
+            # v2 keeps wall reflections fully specular. Scattered energy reaches
+            # the receiver at about the specular arrival time, and v2 has no
+            # incoherent field before the FDN transition or below the crossover
+            # to carry it: retention would drop that energy, and nearby branch
+            # paths add coherently. The FDN's directional decay keeps scattering.
+            include_scattering=rir_algorithm == "legacy",
+            rir_algorithm=rir_algorithm,
         )
-    return event_set
+    support = (
+        receiver_support_reflector(scene, receiver_list_index)
+        if rir_algorithm == "v2" else None
+    )
+    if support is None:
+        return event_set
+
+    # Every arrival also reaches the receiver by one bounce off the surface it
+    # rests on. Those are the arrivals at its mirror image in that surface,
+    # found with the surface's object taken out of the way.
+    obstacle, surface_id, model = support
+    position = receiver.pose.position_m
+    if 2.0 * obstacle.z_max - position[2] <= 0.0:
+        # At least the top's height above a low top, the mirror image lies on
+        # or below the floor, outside the shoebox whose images build the paths.
+        return replace(event_set, metadata={
+            **event_set.metadata,
+            "receiver_support_reflection": {
+                "object_id": obstacle.object_id,
+                "surface_id": surface_id,
+                "event_count": 0,
+                "skipped": "receiver image in the top lies on or below the floor",
+            },
+        })
+    image = replace(
+        receiver,
+        pose=replace(
+            receiver.pose,
+            position_m=[position[0], position[1], 2.0 * obstacle.z_max - position[2]],
+        ),
+    )
+    mirrored = replace(
+        scene,
+        receivers=[
+            image if index == receiver_list_index else other
+            for index, other in enumerate(scene.receivers)
+        ],
+        objects=[other for other in scene.objects if other is not obstacle],
+    )
+    reflected = generate_scene_shoebox_path_events(
+        mirrored,
+        source_index=source_index,
+        receiver_index=receiver_index,
+        max_order=max_order,
+        edge_corner_policy=edge_corner_policy,
+        resolve_object_visibility=resolve_object_visibility,
+        object_visibility_tolerance_m=object_visibility_tolerance_m,
+        occlusion_model=occlusion_model,
+        include_scene_interactions=include_scene_interactions,
+        rir_algorithm=rir_algorithm,
+        boundary_admittance_models=boundary_admittance_models,
+        reflection_frequencies_hz=reflection_frequencies_hz,
+    )
+    specular = 1.0 - float(obstacle.scattering)
+    bounced: list[PathEvent] = []
+    for event in reflected.events:
+        last = np.asarray(
+            event.interaction_points_m[-1] if event.interaction_points_m
+            else event.source_position_m,
+            dtype=np.float64,
+        )
+        target = np.asarray(event.receiver_position_m, dtype=np.float64)
+        if last[2] <= obstacle.z_max:
+            continue
+        hit = last + (target - last) * (last[2] - obstacle.z_max) / (last[2] - target[2])
+        if not obstacle.contains_xy(hit[:2]):
+            continue
+        arrival = [
+            event.arrival_direction_unit[0],
+            event.arrival_direction_unit[1],
+            -event.arrival_direction_unit[2],
+        ]
+        gain = np.asarray(event.gain_spectrum.values) * math.sqrt(specular) * np.array([
+            locally_reacting_reflection_coefficient(
+                model.normalized_admittance(frequency), abs(arrival[2])
+            )
+            for frequency in event.gain_spectrum.frequencies_hz
+        ])
+        bounced.append(
+            replace(
+                event,
+                event_id=f"{event.event_id}:support",
+                path_type=(
+                    "specular_reflection" if event.path_type == "direct" else event.path_type
+                ),
+                receiver_position_m=list(position),
+                arrival_direction_unit=arrival,
+                surface_ids=[*event.surface_ids, surface_id],
+                interaction_types=[*event.interaction_types, "reflection"],
+                interaction_group_ids=[
+                    *event.interaction_group_ids,
+                    max(event.interaction_group_ids, default=-1) + 1,
+                ],
+                # A hair above the top, so the closed-prism visibility test
+                # does not read the bounce as passing through the object.
+                interaction_points_m=[
+                    *event.interaction_points_m,
+                    [float(hit[0]), float(hit[1]), float(obstacle.z_max) + 1e-6],
+                ],
+                incidence_cosines=[*event.incidence_cosines, abs(arrival[2])],
+                gain_spectrum=ComplexPathGainSpectrum(
+                    frequencies_hz=list(event.gain_spectrum.frequencies_hz),
+                    real=gain.real.tolist(),
+                    imag=gain.imag.tolist(),
+                    provenance=f"{event.gain_spectrum.provenance}; support reflection",
+                    quantity=event.gain_spectrum.quantity,
+                    interpolation=event.gain_spectrum.interpolation,
+                ),
+                receiver_directivity_gain=float(
+                    directivity_pressure_gain(
+                        receiver.directivity_id,
+                        receiver.pose.orientation_ypr_deg,
+                        -np.asarray(arrival, dtype=np.float64),
+                    )
+                ),
+                energy_partition_fraction=event.energy_partition_fraction * specular,
+                # No longer an image of the empty room.
+                image_order_xyz=[],
+            )
+        )
+    # Earlier legs of a bounced path can still cross the supporting object.
+    bounced = apply_scene_object_visibility(
+        replace(reflected, events=bounced), [obstacle],
+        tolerance_m=object_visibility_tolerance_m,
+    ).events
+    return replace(
+        event_set,
+        events=[*event_set.events, *bounced],
+        metadata={
+            **event_set.metadata,
+            # The bounced paths come from the mirror image's own lattice.
+            "first_image_above_max_order_distance_m": min(
+                event_set.metadata["first_image_above_max_order_distance_m"],
+                reflected.metadata["first_image_above_max_order_distance_m"],
+            ),
+            "receiver_support_reflection": {
+                "object_id": obstacle.object_id,
+                "surface_id": surface_id,
+                "event_count": len(bounced),
+            },
+        },
+    )
+
+
+#: A receiver this close above an object top rests on it, acoustically.
+_SUPPORT_REFLECTION_MAX_HEIGHT_M = 0.30
+
+
+def receiver_support_reflector(
+    scene: RoomSceneV2,
+    receiver_index: int = 0,
+) -> tuple[SceneObject, str, NormalizedAdmittanceModel] | None:
+    """The object top a receiver rests on, as a locally reacting reflector.
+
+    The top behaves as an infinite plane wherever the reflection point falls
+    on it. That holds while the first Fresnel zone, of radius about
+    ``sqrt(wavelength * height / sin(elevation))``, fits on the top.
+    """
+    position = scene.receivers[receiver_index].pose.position_m
+    below = [
+        item for item in scene.objects
+        if 0.0 < position[2] - item.z_max <= _SUPPORT_REFLECTION_MAX_HEIGHT_M
+        and item.contains_xy(position[:2])
+    ]
+    if not below:
+        return None
+    obstacle = max(below, key=lambda item: item.z_max)
+    admittance, _ = _real_admittance_from_diffuse_absorption(
+        min(1.0, float(obstacle.absorption) + float(obstacle.transmission))
+    )
+    return obstacle, f"{obstacle.object_id}:top", FirstOrderRelaxationAdmittance(
+        normalized_admittance_infinite=admittance,
+        normalized_admittance_relaxation=0.0,
+        relaxation_frequency_hz=1000.0,
+    )
 
 
 __all__ = [
     "generate_scene_shoebox_path_events",
     "generate_shoebox_path_events",
+    "receiver_support_reflector",
 ]

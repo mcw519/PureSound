@@ -2,117 +2,123 @@
 
 繁體中文版本：[modal_damping.zh-TW.md](modal_damping.zh-TW.md)
 
-`puresound.audio.rir.render.low_frequency.modal_damping` gives every
-rectangular room mode its own decay rate, computed from the frequency-dependent
-absorption of the six walls instead of one room-wide RT60. The pytARD and
-analytic low-frequency backends use it when material damping is enabled. The
-loss law is not validated against measured rooms, so this path is
-infrastructure for experiments, not a production default.
+`puresound.audio.rir.render.low_frequency.modal_damping` computes the decay
+rate of every rectangular room mode directly from the six boundaries'
+frequency-dependent losses rather than imposing one broadband RT60 envelope.
+Both the pytARD and analytic low-frequency backends use it when material damping
+is enabled.
 
-## Selecting it
+## Usage
 
-`egs/rir_generation/generate_hybrid_rir.py --low-backend` accepts
-`analytic-material`, `pytard-material` and `pytard-cupy-material`. These set
-`material_modal_damping=True` on `AnalyticModalLowFrequencyBackend`,
-`GpuARDPytARDBackend` or `GpuARDPytARDCuPyBackend`, and require
-`--scene-version v1` (a `RoomSceneV2` with surface materials). The plain
-`analytic`, `pytard` and `pytard-cupy` backends keep the shared RT60 decay
-envelope, so both paths stay independently comparable.
+Select a `*-material` low-frequency backend alongside a material-first scene
+(`--scene-version v1`, `RoomSceneV2`):
 
-## Boundary participation
+```bash
+PYTHONPATH=. .venv/bin/python egs/rir_generation/generate_hybrid_rir.py \
+  --output-dir <out> --scene-version v1 --rir-algorithm v2 \
+  --low-backend pytard-material --high-backend path-events-m4
+```
+
+In Python, pass `material_modal_damping=True` on `GpuARDPytARDBackend`,
+`GpuARDPytARDCuPyBackend`, or `AnalyticModalLowFrequencyBackend`. Without that
+flag (`pytard`, `pytard-cupy`, `analytic`), the solver renders lossless modes
+and applies a single broadband RT60 envelope starting at the direct arrival.
+
+`--material-modal-loss-scale` (`material_modal_loss_scale`, default `1.0`)
+scales all modal decay rates uniformly for sensitivity diagnostics; the CLI
+rejects non-default values unless a `*-material` backend is selected.
+
+## Physical model (`diffuse_sabine`)
 
 The rigid-wall pressure eigenfunctions of an $L_x \times L_y \times L_z$ room
 are
 
-$$\phi_n(x,y,z) = \cos\frac{n_x\pi x}{L_x}\cos\frac{n_y\pi y}{L_y}\cos\frac{n_z\pi z}{L_z}.$$
+$$\phi_n(x,y,z) = \cos\frac{n_x\pi x}{L_x}\cos\frac{n_y\pi y}{L_y}\cos\frac{n_z\pi z}{L_z}, \qquad \omega_n = \pi c \sqrt{\left(\frac{n_x}{L_x}\right)^2 + \left(\frac{n_y}{L_y}\right)^2 + \left(\frac{n_z}{L_z}\right)^2}.$$
 
-Along one axis the volume norm is $I = L$ for index zero and $I = L/2$
-otherwise. `material_modal_decay_rates(scene, nx, ny, nz, omega_rad_s,
-sound_speed, loss_scale=1.0)` interpolates the six effective boundary
-absorption spectra (log-frequency, held constant beyond the end bands) at each
-mode frequency and computes
+`material_modal_decay_rates(scene, nx, ny, nz, omega_rad_s, sound_speed,
+loss_scale=1.0, rir_algorithm="v2")` interpolates each boundary's effective
+absorption and outward transmission spectra linearly in $\log_2 f$ (clamped at
+the end bands) at $f_n = \omega_n / (2\pi)$, giving the boundary loss fraction
+$l_i = \min(1, \alpha_i + \tau_i)$.
 
-$$P_n = \frac{\alpha_\text{west} + \alpha_\text{east}}{I_x} + \frac{\alpha_\text{south} + \alpha_\text{north}}{I_y} + \frac{\alpha_\text{floor} + \alpha_\text{ceiling}}{I_z}$$
+In `rir_algorithm="v2"` (`diffuse_sabine`), every mode receives the diffuse
+Sabine amplitude decay rate evaluated at its own modal frequency:
 
-$$\gamma_n = \frac{s_\text{loss}\,c\,P_n}{8},\qquad \zeta_n = \frac{\gamma_n}{\omega_n},\qquad \mathrm{RT60}_n = \frac{\ln 1000}{\gamma_n},\qquad Q_n = \frac{\omega_n}{2\gamma_n}.$$
+$$A(f_n) = \sum_{i=1}^{6} S_i\,l_i(f_n), \qquad P_n = \sum_{\text{axis}} \frac{l_- + l_+}{L_{\text{axis}}/2} = \frac{2 A(f_n)}{V}$$
 
-$cP_n/4$ is the first-order Sabine energy-loss rate; modal amplitude decays at
-half of it, $\gamma_n$ (1/s). A mode with a nonzero index along an axis has
-twice the participation of that wall pair, so changing one surface affects
-modes differently, which a single RT60 cannot express. $\gamma_n$ is capped
-at $0.95\,\omega_n$ to keep every mode underdamped, and near-DC modes get no
-damping.
+$$\gamma_n = \frac{s_\text{loss}\,c\,P_n}{16} = \frac{s_\text{loss}\,c\,A(f_n)}{8V}, \qquad \mathrm{RT60}_n = \frac{\ln 1000}{\gamma_n}, \qquad Q_n = \frac{\omega_n}{2\gamma_n}.$$
 
-$s_\text{loss}$ (`--material-modal-loss-scale`, default 1.0) is the
-uncalibrated physical prior. It exists for controlled diagnostics, is
-serialized with every result, and the CLI rejects a non-default value unless
-a `*-material` backend is selected. It is not an accepted physical constant.
+Here $V = L_x L_y L_z$ is room volume, $c A / (4V)$ is the diffuse Sabine
+energy-loss rate, and pressure amplitude decays at half the energy rate.
+Using the diffuse participation $L_{\text{axis}}/2$ for all modes—rather than
+halving the loss on axes with $n_{\text{axis}} = 0$—assumes furnished, patched
+enclosures mix energy across directions and keeps low-band decay continuous with
+the Sabine rate used by the late FDN above the crossover.
 
-## Analytic probe: source/receiver coupling
-
-`AnalyticModalLowFrequencyBackend` (defaults `num_modes_per_axis=5`,
-`max_modes=256`, `physical_mode_coupling=True`) excites and observes each mode
-with its eigenfunction value at the actual endpoints:
-
-$$A_n \propto (2-\delta_{n_x0})(2-\delta_{n_y0})(2-\delta_{n_z0})\;\phi_n(\text{source})\,\phi_n(\text{receiver})\;\frac{f_1}{f_n}$$
-
-The factors in parentheses are the inverse cosine-mode volume norms. A source
-or receiver on a modal node suppresses that mode, and swapping source and
-receiver leaves the response unchanged. Each mode starts at zero phase at the
-geometric direct-arrival time, so the finite expansion has no pre-arrival
-tail; a $1/\max(d, 0.1)$ direct impulse is added at that time.
-
-The probe enumerates every index triplet from 0 to `num_modes_per_axis` whose
-rigid frequency lies in `[low_fmin_hz, low_fmax_hz]`. The 256-mode cap is a
-safety limit above the 215 non-DC triplets of a 0–5 index range, so no mode
-in the band is dropped by the cap.
+To ensure every recurrence remains strictly underdamped, $\gamma_n$ is capped at
+$0.95\,\omega_n$; near-DC modes ($\omega_n \le 10^{-7}\text{ rad/s}$) receive
+zero damping. Damping begins at emission ($t = 0$).
 
 ## Exact damped recurrence in pytARD
 
-The pytARD solve diagonalizes the room into independent modes. With material
-damping, `solve_modal_ard` integrates each mode
+When material damping is active, `solve_modal_ard` integrates each uncoupled
+modal coordinate
 
 $$\ddot q_n + 2\gamma_n\dot q_n + \omega_n^2 q_n = f_n$$
 
-with its exact sampled poles. For time step $\Delta t$:
+using exact discrete-time poles at time step $\Delta t$:
 
-$$r = e^{-\gamma_n\Delta t},\quad \omega_d = \sqrt{\omega_n^2 - \gamma_n^2},\quad a_1 = 2r\cos(\omega_d\Delta t),\quad a_2 = -r^2,\quad b = \frac{1 - a_1 - a_2}{\omega_n^2}$$
+$$r_n = e^{-\gamma_n\Delta t}, \qquad \omega_{d,n} = \sqrt{\max(\omega_n^2 - \gamma_n^2, 0)},$$
 
-$$q[k+1] = a_1 q[k] + a_2 q[k-1] + b f[k].$$
+$$a_{1,n} = 2 r_n \cos(\omega_{d,n}\Delta t), \qquad a_{2,n} = -r_n^2.$$
 
-At $\gamma_n = 0$ this is exactly the undamped pytARD recurrence. The material
-path does not apply `apply_rt60_decay_envelope`, and its metadata records
+In `v2`, a unit velocity impulse produces the exact sampled impulse response
+$r_n^{k} \sin(k \omega_{d,n} \Delta t) / \omega_{d,n}$ (scaled by $\Delta t$
+via `impulse_gain = dt * r_n * sinc(omega_d * dt / pi)`), while `legacy` uses
+the forward-forced step input $b_n = (1 - a_{1,n} - a_{2,n}) / \omega_n^2$.
+Because damping is applied inside the modal recurrence, the broadband RT60
+envelope (`apply_rt60_decay_envelope`) is skipped and metadata sets
 `global_rt60_envelope_applied: false`.
 
-## Metadata
+## Analytic modal probe
 
-`material_modal_damping_metadata(scene, config, max_mode_index=16,
-max_modes=128, loss_scale=1.0)` records, under model
-`surface_participation_sabine`: each mode's indices, frequency, amplitude
-decay rate, predicted RT60 and Q; the min/median/max RT60 and Q across modes;
-the loss scale; and the absence of a global envelope.
+`AnalyticModalLowFrequencyBackend` (`num_modes_per_axis=5`, `max_modes=256`,
+`physical_mode_coupling=True`) enumerates non-DC index triplets up to
+`num_modes_per_axis` inside `[low_fmin_hz, low_fmax_hz]` and weights each mode
+reciprocally at the source and receiver coordinates:
 
-## Tests
+$$A_n \propto (2-\delta_{n_x0})(2-\delta_{n_y0})(2-\delta_{n_z0})\;\phi_n(\text{source})\,\phi_n(\text{receiver})\;\frac{f_1}{f_n}.$$
 
-- `test/rir/test_rir_scene_v2.py`: damping depends on surface and mode
-  (a west-wall change affects an x-axial mode twice as much as a mode with
-  zero x index); the loss scale changes decay rate and Q reciprocally; the
-  material backends drop the global RT60 envelope; the exact pytARD recurrence
-  decays faster for absorbing boundaries.
-- `test/rir/test_hybrid_rir.py`: the analytic probe obeys modal nodes,
-  causality and source/receiver reciprocity.
-- `test/rir/test_fdtd_reference.py`: the independent FDTD reference
-  recovers the first axial modes' frequency and boundary Q, and the peak/Q
-  estimator recovers a damped sinusoid ([modal validation](modal_validation.md)).
+The parenthesized factors are the inverse cosine volume norms. Each mode starts
+with zero phase at the geometric arrival time (eliminating pre-arrival ringing)
+alongside a $1/\max(d, 0.1)$ direct impulse.
 
-## Limits
+## Metadata and legacy profile
 
-- The boundary loss is a first-order absorption/participation model: no
-  reflection phase, no angle dependence, no mode coupling from non-shoebox
-  geometry.
-- Complex impedance phase is handled by the separate impedance modal backend
-  and the FDTD reference ([complex impedance](impedance_measurements.md)),
-  not by this recurrence.
-- A scalar loss scale does not correct the shape of the damping distribution;
-  making this backend a default needs installed-material impedance evidence
-  and downstream tests.
+`material_modal_damping_metadata` records the active model (`diffuse_sabine`
+for `v2`, `surface_participation_sabine` for `legacy`), `material_modal_loss_scale`,
+the min/median/max RT60 and $Q$ across retained modes, and per-mode entries. In
+`v2`, `generate_hybrid_rir` also records `direct_travel_decay_db_at_max_modal_rt60`
+(`60 · (d / c) / RT60_max`), indicating the decay of the slowest mode across the
+direct-path travel time.
+
+With `rir_algorithm="legacy"` (`surface_participation_sabine`):
+
+- The wall loss counts absorption only ($l_i = \alpha_i$, excluding transmission).
+- Each axis norm is $I = L$ when $n_{\text{axis}} = 0$ and $L/2$ otherwise, and
+  $\gamma_n = s_\text{loss}\,c\,P_n / 8$. Axial/tangential modes therefore
+  halve the loss of their zero-index wall pairs, while oblique modes decay at
+  twice the diffuse Sabine amplitude rate.
+
+## Verification and scope limits
+
+- **Tests:** `test/rir/test_rir_modal_reference.py` checks `v2` Sabine decay
+  and transmission inclusion against `legacy` surface participation;
+  `test/rir/test_rir_scene_v2.py` checks surface selectivity and loss scaling;
+  `test/rir/test_hybrid_rir.py` checks analytic modal nodes, causality, and
+  source/receiver reciprocity; `test/rir/test_fdtd_reference.py` validates
+  low-frequency resonance against an independent 3-D FDTD solver.
+- **Limits:** Scalar absorption/transmission omits reflection phase, angle
+  dependence, and inter-mode scattering from furniture. Complex boundary phase is
+  handled separately by `ImpedanceModalLowFrequencyBackend`
+  ([impedance measurements](impedance_measurements.md)).

@@ -8,12 +8,18 @@ time.
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass, field
+from itertools import count
 from typing import Any, Optional
 
 import numpy as np
 
 from puresound.audio.rir.contracts import HybridRIRConfig
+from puresound.audio.rir.path_events.fractional_delay import WINDOWED_SINC_HALF_WIDTH
+from puresound.audio.rir.path_events.geometry import nearest_shoebox_image_distance
+from puresound.audio.rir.path_events.renderer import render_path_events
+from puresound.audio.rir.path_events.schema import NormalizedAdmittanceModel, PathEventSet
 from puresound.audio.rir.render.high_frequency.path_event import (
     PathEventHighFrequencyBackend,
 )
@@ -24,6 +30,7 @@ from puresound.audio.rir.render.coupling import (
     PATH_EVENT_FDN_COUPLING_POLICY,
     couple_path_event_rir_with_fdn,
 )
+from puresound.audio.rir.render.directional_decay import estimate_directional_decay
 from puresound.audio.rir.metrics import valid_octave_centers
 
 
@@ -46,6 +53,9 @@ class PathEventFDNHighFrequencyBackend(PathEventHighFrequencyBackend):
         init=False,
         repr=False,
     )
+    last_coherent_transition: dict[int, tuple[np.ndarray, np.ndarray]] = field(
+        default_factory=dict, init=False, repr=False,
+    )
 
     def _target_rt60_s_by_hz(
         self,
@@ -54,7 +64,9 @@ class PathEventFDNHighFrequencyBackend(PathEventHighFrequencyBackend):
     ) -> dict[float, float]:
         predicted = {
             float(center): float(rt60_s)
-            for center, rt60_s in scene.predicted_octave_rt60_s().items()
+            for center, rt60_s in scene.predicted_octave_rt60_s(
+                include_transmission=config.rir_algorithm == "v2",
+            ).items()
         }
         if self.air_absorption:
             predicted = {
@@ -99,6 +111,7 @@ class PathEventFDNHighFrequencyBackend(PathEventHighFrequencyBackend):
         scene: HybridRIRScene | RoomSceneV2,
         config: HybridRIRConfig,
     ) -> np.ndarray:
+        self.last_coherent_transition = {}
         if not isinstance(scene, RoomSceneV2):
             raise ValueError(
                 "PathEventFDNHighFrequencyBackend requires a v2 material-first "
@@ -113,39 +126,102 @@ class PathEventFDNHighFrequencyBackend(PathEventHighFrequencyBackend):
             raise ValueError(
                 "FDN transition_duration_s must be finite and positive"
             )
-        coherent = np.asarray(super().simulate(scene, config), dtype=np.float64)
-        targets = self._target_rt60_s_by_hz(scene, config)
         distances = scene.source_distances()
         sound_speed = float(scene.environment.sound_speed_m_s)
+        direct_samples = [
+            int(round(distance / max(sound_speed, 1e-9) * float(config.sample_rate)))
+            for distance in distances
+        ]
+        first_excluded_image_distances: dict[int, float | None] = {}
+        complete_until_samples: dict[int, int] = {}
+        supports_spatially_matched_pressure = (
+            config.rir_algorithm == "v2"
+            and not scene.objects
+            and scene.receivers[0].directivity_id == "omnidirectional"
+        )
+        coherent_sources = {
+            index for index, source in enumerate(scene.sources)
+            if supports_spatially_matched_pressure and source.directivity_id == "omnidirectional"
+        }
+        directional_sources = coherent_sources if self.include_scene_interactions else set()
+        surface_models: dict[str, NormalizedAdmittanceModel] = {}
+        rendered_channels = count()
+
+        def render_and_record_geometry(event_set: PathEventSet, **options: Any) -> np.ndarray:
+            channel = next(rendered_channels)
+            # The first image the order bound omits would start its sinc kernel
+            # here; every earlier sample is the full image sum.
+            complete_until_samples[channel] = math.floor(
+                event_set.metadata["first_image_above_max_order_distance_m"]
+                / sound_speed * config.sample_rate
+            ) - (WINDOWED_SINC_HALF_WIDTH - 1)
+            if directional_sources and not surface_models:
+                surface_models.update(options["surface_admittance_models"])
+            if channel in coherent_sources:
+                first_excluded_image_distances[channel] = nearest_shoebox_image_distance(
+                    np.asarray(scene.dimensions_m),
+                    np.asarray(scene.source_pos[channel]),
+                    np.asarray(scene.mic_pos),
+                    np.asarray(event_set.metadata["excluded_edge_or_corner_image_orders"]),
+                )
+            return render_path_events(event_set, **options)
+
+        if config.rir_algorithm == "v2":
+            coherent = self._simulate(scene, config, render_and_record_geometry)
+        else:
+            coherent = super().simulate(scene, config)
+        coherent = np.asarray(coherent, dtype=np.float64)
+        targets = self._target_rt60_s_by_hz(scene, config)
         outputs: list[np.ndarray] = []
         channel_metadata: list[dict[str, Any]] = []
         for source_index, channel in enumerate(coherent):
-            direct_sample = int(
-                round(
-                    distances[source_index]
-                    / max(sound_speed, 1e-9)
-                    * float(config.sample_rate)
+            directional_decay = (
+                estimate_directional_decay(
+                    scene,
+                    sample_rate=config.sample_rate,
+                    duration_s=config.num_samples / config.sample_rate,
+                    centers_hz=tuple(targets),
+                    filter_order=self.fdn_filter_order,
+                    minimum_center_hz=config.crossover_hz,
+                    source_index=source_index,
+                    surface_models=surface_models,
+                    include_scattering=self.include_scene_interactions,
+                    air_absorption=self.air_absorption,
                 )
+                if source_index in directional_sources and max(targets) >= config.crossover_hz
+                else None
             )
             result = couple_path_event_rir_with_fdn(
                 channel,
                 sample_rate=int(config.sample_rate),
-                direct_sample=direct_sample,
+                direct_sample=direct_samples[source_index],
                 target_rt60_s_by_hz=targets,
                 mixing_time_s=float(self.mixing_time_s),
                 transition_duration_s=float(self.transition_duration_s),
                 delay_line_count=int(self.delay_line_count),
                 seed=self._channel_seed(scene, source_index),
                 filter_order=int(self.fdn_filter_order),
+                directional_decay=directional_decay,
+                rir_algorithm=config.rir_algorithm,
+                complete_until_sample=complete_until_samples.get(source_index),
             )
             outputs.append(result.rir)
-            channel_metadata.append(
-                {
-                    "channel": int(source_index),
-                    "source_id": scene.sources[source_index].transducer_id,
-                    **dict(result.metadata),
-                }
-            )
+            report = {
+                "channel": int(source_index),
+                "source_id": scene.sources[source_index].transducer_id,
+                **result.metadata,
+            }
+            if source_index in coherent_sources:
+                report["first_excluded_edge_or_corner_image_distance_m"] = (
+                    first_excluded_image_distances[source_index]
+                )
+                window = slice(
+                    report["transition_start_sample"], report["transition_end_sample"],
+                )
+                self.last_coherent_transition[source_index] = (
+                    result.coherent_component[window].copy(), result.early_weight[window].copy(),
+                )
+            channel_metadata.append(report)
         self.last_late_field_metadata = {
             "policy": PATH_EVENT_FDN_COUPLING_POLICY,
             "renderer": "path_event_early_multiband_fdn_late",

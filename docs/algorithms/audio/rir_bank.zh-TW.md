@@ -24,7 +24,7 @@ PreGeneratedRoomBank(
     folder, near_labels=("near_0", "near_1"), far_labels=("far_0", "far_1", "far_2"),
     drr_window_ms=2.5, wav_name="rir_5ch.wav", meta_name="metadata.json",
     cache_size=64, split=None, manifest_name="rir_bank_manifest.json",
-    include_failed_qc=False, allow_legacy_layout=True,
+    include_failed_qc=False, allow_legacy_layout=True, rir_algorithm="legacy",
 )
 ```
 
@@ -50,9 +50,13 @@ channel 分成近場池與遠場池；沒有 label 相符時，以距離中位�
 從遠場池抽，其他角色從全部 channel 抽，並避免在同一個 scene 內重複使用 channel。
 `distance_range_override` 只保留範圍內的 channel，沒有時退而取最接近範圍中心的
 channel。回傳的 metadata 帶有聲源–receiver 距離、在 `drr_window_ms` 上計算的
-DRR、RT60、label、房間與 split 身分、origin、renderer profile 與 QC 報告。WAV 以
-容量 `cache_size` 個房間的 LRU cache 保存。增強器會用透明的重採樣器把 impulse
-轉到資料集的取樣率。
+DRR、RT60、label、房間與 split 身分、origin、renderer profile 與 QC 報告。
+當 `rir_algorithm="v2"` 時，`select_channel` 還會解析 `direct_sample`
+（`origin="real"` 取自 `measured_alignment`，合成項目則由
+`resolve_sound_speed` 計算 `floor(distance / sound_speed * sr)`）、將
+`compute_drr_db` 錨定於該樣本，並於 metadata 寫入 `direct_sample` 與
+`drr_window_ms`。WAV 以容量 `cache_size` 個房間的 LRU cache 保存。增強器會用
+透明的重採樣器把 impulse 轉到資料集的取樣率。
 
 ## `PreGeneratedReleaseBank`
 

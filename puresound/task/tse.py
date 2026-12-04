@@ -51,7 +51,9 @@ class TargetSpeakerExtractDataset(DynamicBaseDataset):
         self.device_chain = device_chain_from_blocks(self.augmentor, self)
 
     def init_enroll_augmentor(self):
-        self.enroll_augmentor = AudioEffectAugmentor()
+        self.enroll_augmentor = AudioEffectAugmentor(
+            rir_algorithm=self.enroll_speech_args.add_reverb.rir_algorithm
+        )
         if self.enroll_speech_args.add_noise.used:
             self.enroll_augmentor.load_bg_noise_from_folder(
                 self.enroll_speech_args.add_noise.noise_folder

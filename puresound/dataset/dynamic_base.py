@@ -506,7 +506,10 @@ class DynamicBaseDataset(torch.utils.data.Dataset):
         return meta, gender_meta, gender_spks, sr_meta
 
     def init_augmentor(self):
-        self.augmentor = AudioEffectAugmentor()
+        reverb = self.augmentation_reverb_args
+        self.augmentor = AudioEffectAugmentor(
+            rir_algorithm=reverb.rir_algorithm if reverb is not None else "legacy"
+        )
         if self.augmentation_noise_args is not None:
             if self.augmentation_noise_args.noise_sources:
                 self.augmentor.load_bg_noise_sources(

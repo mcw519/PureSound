@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from scipy.signal import firwin2, lfilter, minimum_phase
@@ -13,6 +14,7 @@ from scipy.signal import firwin2, lfilter, minimum_phase
 #: whenever the attenuation model changes, so renders made with different
 #: models are never treated as comparable.
 AIR_ABSORPTION_POLICY = "puresound.iso9613_1.minimum_phase_direct.v2"
+PATH_AIR_ABSORPTION_POLICY = "puresound.iso9613_1.minimum_phase_path.v1"
 
 
 def atmospheric_absorption_db_per_m(
@@ -164,6 +166,39 @@ def minimum_phase_air_absorption_filter(
         },
     }
     return causal, metadata
+
+
+def make_path_air_absorption_filter(
+    sample_rate: int,
+    *,
+    temperature_c: float,
+    relative_humidity_percent: float,
+    pressure_pa: float,
+    num_taps: int = 129,
+) -> Callable[[float], np.ndarray]:
+    """Interpolate causal FIRs at adjacent metre marks within one scene."""
+
+    @lru_cache(maxsize=128)
+    def at_metre(distance_m: int) -> np.ndarray:
+        coefficients, _ = minimum_phase_air_absorption_filter(
+            sample_rate,
+            distance_m,
+            temperature_c=temperature_c,
+            relative_humidity_percent=relative_humidity_percent,
+            pressure_pa=pressure_pa,
+            num_taps=num_taps,
+        )
+        return coefficients
+
+    def at_distance(distance_m: float) -> np.ndarray:
+        lower = math.floor(distance_m)
+        fraction = distance_m - lower
+        first = at_metre(lower)
+        if fraction == 0.0:
+            return first
+        return (1.0 - fraction) * first + fraction * at_metre(lower + 1)
+
+    return at_distance
 
 
 def apply_air_absorption(

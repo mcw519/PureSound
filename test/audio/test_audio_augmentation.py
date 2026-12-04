@@ -128,3 +128,31 @@ def test_a_returned_noise_id_can_be_replayed(tmp_path, write_tone_wav, as_list):
 
     assert replayed_id in (noise_id, [noise_id])
     assert replay[0].shape == first[0].shape
+
+
+def test_rir_targets_share_the_direct_arrival_and_full_response_scale():
+    from puresound.audio.impulse_response import wav_apply_rir
+
+    excitation = torch.zeros(1, 1600)
+    excitation[0, 400] = 1.0
+    impulse = torch.zeros(1, 1200)
+    impulse[0, 100] = -1.0
+    impulse[0, 500] = 2.0  # Reflection 25 ms after the direct arrival.
+
+    full = wav_apply_rir(excitation, impulse, 16000, direct_index=100, rir_algorithm="v2")
+    early = wav_apply_rir(excitation, impulse, 16000, "early", direct_index=100, rir_algorithm="v2")
+    direct = wav_apply_rir(excitation, impulse, 16000, "direct", direct_index=100, rir_algorithm="v2")
+
+    expected_direct = -0.5 * excitation
+    torch.testing.assert_close(direct, expected_direct, atol=1e-6, rtol=0)
+    torch.testing.assert_close(early, full)
+    assert full[0, 800].item() == pytest.approx(1.0)
+
+    legacy = wav_apply_rir(excitation, impulse, 16000, "direct")
+    explicit_legacy = wav_apply_rir(
+        excitation, impulse, 16000, "direct", rir_algorithm="legacy"
+    )
+    expected_legacy = excitation.clone()
+    expected_legacy[0, 0] = -0.5
+    torch.testing.assert_close(legacy, expected_legacy, atol=1e-6, rtol=0)
+    torch.testing.assert_close(legacy, explicit_legacy, atol=0, rtol=0)

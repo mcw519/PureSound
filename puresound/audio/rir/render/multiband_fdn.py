@@ -242,6 +242,26 @@ def _fdn_partition_sos(
     return np.vstack(sections)
 
 
+def fdn_band_power_weights(
+    sample_rate: int,
+    centers_hz: tuple[float, ...],
+    filter_order: int,
+    frequency_count: int = 2048,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return frequencies and quadrature weights for each band's output power."""
+    if frequency_count < 2:
+        raise ValueError("frequency_count must be at least two")
+    frequencies = np.linspace(0.0, 0.5 * sample_rate, frequency_count)
+    weights = np.ones((len(centers_hz), frequency_count), dtype=np.float64)
+    for index in range(len(centers_hz)):
+        sos = _fdn_partition_sos(sample_rate, centers_hz, index, filter_order)
+        if sos is not None:
+            _, response = sosfreqz(sos, worN=frequencies, fs=sample_rate)
+            weights[index] = np.abs(response) ** 2
+    weights[:, [0, -1]] *= 0.5
+    return frequencies, weights / (frequency_count - 1)
+
+
 def fdn_filterbank_power_response(
     sample_rate: int,
     centers_hz: Any,

@@ -14,7 +14,10 @@ from typing import Any, Callable, Sequence
 import numpy as np
 import soundfile as sf
 
-from egs.rir_generation.phases.m6_bank.scripts.validate_m6_reproducible_generation import _run_generator
+from egs.rir_generation.phases.m6_bank.scripts.validate_m6_reproducible_generation import (
+    FIXTURE_DURATION_S,
+    _run_generator,
+)
 from puresound.audio.rir.bank.loader import PreGeneratedRoomBank
 from puresound.audio.rir.bank.schema import (
     RIRBankItem,
@@ -22,7 +25,12 @@ from puresound.audio.rir.bank.schema import (
     audit_rir_bank_manifest,
     sha256_file,
 )
-from puresound.audio.rir.bank.qc import audit_rir_bank_qc_release, run_rir_bank_qc
+from puresound.audio.rir.bank.qc import (
+    RIR_BANK_QC_V2_POLICY_ID,
+    RIRBankQCPolicy,
+    audit_rir_bank_qc_release,
+    run_rir_bank_qc,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -96,7 +104,7 @@ def _build_negative_controls(root: Path) -> dict[str, str]:
     silent_id = by_split["train"][0].item_id
     prearrival_id = by_split["validation"][0].item_id
     sparse_id = by_split["test"][0].item_id
-    late_arrival_id = by_split["train"][1].item_id
+    late_arrival_id = by_split["test"][1].item_id
 
     def silent(rir: np.ndarray, _metadata: dict[str, Any], _sr: int) -> None:
         rir.fill(0.0)
@@ -159,8 +167,9 @@ def build_report(output_root: Path = DEFAULT_OUTPUT_ROOT) -> dict[str, Any]:
     for destination in (positive_a_root, positive_b_root, negative_root):
         shutil.copytree(raw_root, destination)
 
-    positive_a_summary = run_rir_bank_qc(positive_a_root)
-    positive_b_summary = run_rir_bank_qc(positive_b_root)
+    policy = RIRBankQCPolicy(policy_id=RIR_BANK_QC_V2_POLICY_ID)
+    positive_a_summary = run_rir_bank_qc(positive_a_root, policy=policy)
+    positive_b_summary = run_rir_bank_qc(positive_b_root, policy=policy)
     positive_a_manifest = RIRBankManifest.from_json(
         (positive_a_root / "rir_bank_manifest.json").read_text(encoding="utf-8")
     )
@@ -172,7 +181,7 @@ def build_report(output_root: Path = DEFAULT_OUTPUT_ROOT) -> dict[str, Any]:
     positive_reports = _read_reports(positive_a_root, positive_a_manifest)
 
     negative_ids = _build_negative_controls(negative_root)
-    negative_summary = run_rir_bank_qc(negative_root)
+    negative_summary = run_rir_bank_qc(negative_root, policy=policy)
     negative_manifest = RIRBankManifest.from_json(
         (negative_root / "rir_bank_manifest.json").read_text(encoding="utf-8")
     )
@@ -200,7 +209,7 @@ def build_report(output_root: Path = DEFAULT_OUTPUT_ROOT) -> dict[str, Any]:
                 include_failed_qc=True,
             )
         )
-        == 1
+        == 2
     )
 
     shutil.copytree(positive_a_root, tampered_root)
@@ -299,7 +308,7 @@ def build_report(output_root: Path = DEFAULT_OUTPUT_ROOT) -> dict[str, Any]:
             "source": "actual M6.2 generator output",
             "room_count": 6,
             "sample_rate": 8000,
-            "duration_s": 0.2,
+            "duration_s": FIXTURE_DURATION_S,
             "positive_roots": [
                 _display_path(positive_a_root),
                 _display_path(positive_b_root),

@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -6,6 +7,7 @@ import rir_generator
 import torch
 
 from puresound.audio.impulse_response import compute_drr_db
+from puresound.audio.rir.contracts import RIRAlgorithm, validate_rir_algorithm
 
 
 def _sample_range(bounds: list[float]) -> float:
@@ -44,6 +46,10 @@ class RoomImpulseResponseSimulator:
     nsample: Optional[int] = None
     order: int = -1
     hp_filter: bool = True
+    rir_algorithm: RIRAlgorithm = "legacy"
+
+    def __post_init__(self) -> None:
+        validate_rir_algorithm(self.rir_algorithm)
 
     def sample_scene(self) -> dict:
         room_dim = _sample_room_dim(self.room_dim_range)
@@ -176,13 +182,21 @@ class RoomImpulseResponseSimulator:
             hp_filter=bool(self.hp_filter),
         )
         rir = torch.as_tensor(rir.T, dtype=torch.float32)
+        distance = float(np.linalg.norm(source - receiver))
+        direct_sample = None
+        if self.rir_algorithm == "v2":
+            arrival = math.floor(distance / self.sound_speed * sample_rate)
+            if arrival < rir.shape[-1]:
+                direct_sample = arrival
         metadata = {
             "room_dim": room_dim.tolist(),
             "receiver": receiver.tolist(),
             "source": source.tolist(),
             "rt60": rt60,
             "source_role": source_role,
-            "source_receiver_distance": float(np.linalg.norm(source - receiver)),
-            "drr_db": compute_drr_db(rir, int(sample_rate)),
+            "source_receiver_distance": distance,
+            "drr_db": compute_drr_db(rir, int(sample_rate), direct_index=direct_sample),
         }
+        if self.rir_algorithm == "v2":
+            metadata["direct_sample"] = direct_sample
         return rir, metadata

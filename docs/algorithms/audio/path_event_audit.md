@@ -1,89 +1,109 @@
-# Known limitations of the PathEvent stack
+# PathEvent design choices and modeling limits
 
 Traditional Chinese: [path_event_audit.zh-TW.md](path_event_audit.zh-TW.md)
 
-Limitations of the shared RIR code that both the static renderer and the
-[moving-source renderer](dynamic_scene.md) build on. Each lists a measurement,
-its reach and, where one exists, the opt-in correction. The shared defaults keep
-the uncorrected behaviour: the static renderer and scene sampling feed the
-training banks, and changing them changes the synthesis distribution. Adopting a
-correction for training is a separate decision with its own retraining
-comparison.
+Design details, physical assumptions, and selectable options for
+`puresound.audio.rir.path_events`, shared by the static PathEvent backends
+(`path-events-m3`, `path-events-m4`), the [spatial renderer](spatial_rir.md),
+and the [moving-source renderer](dynamic_scene.md).
 
-## 1. Third-order Lagrange delay colours high frequencies by fraction
+## 1. Fractional-delay kernels
 
-`path_events/renderer.py`, default `render_path_events(fractional_delay="lagrange", fractional_delay_order=3)`.
-The forward kernel keeps the strict causal support (nothing before
-`floor(delay · fs)`), at the cost of a magnitude that depends on the
-fractional part of each path's delay:
+`path_events/renderer.py`, `path_events/fractional_delay.py`.
 
-| | 4 kHz | 6 kHz | 7 kHz |
-| --- | --- | --- | --- |
-| Spread over fractions | −0.1 … +0.7 dB | −3.2 … +1.3 dB | −8.4 … +1.4 dB |
+Evaluating a path arriving at continuous delay `τ · fs = N + μ` requires
+choosing between strict pre-arrival support (zero samples before `N`) and flat
+high-frequency magnitude/phase up to Nyquist:
 
-Every path of a static RIR gets its own pseudo-random high-band error, up to
-several dB above 6 kHz.
+| Method | Support start | Properties | Where used |
+|---|---|---|---|
+| `"lagrange"` (order 3) | `N` | Causal forward support; high-frequency roll-off/ripple varies with `μ` above `~0.4 × Nyquist` | `legacy` static PathEvents |
+| `"causal_wideband"` (40 taps) | `N` | Causal constrained least-squares FIR matching the first four moments and transitioning smoothly to an all-pass target near Nyquist; controls phase and magnitude across the crossover | Near-direct paths in `"arrival_safe_sinc"` |
+| `"windowed_sinc"` (32 taps, Kaiser `β = 6.0`) | `N − 15` | Flat within ±0.01 dB up to `0.875 × Nyquist` for every `μ`; symmetric kernel rings for 15 samples before `N` | Moving-source renderer and later paths in `"arrival_safe_sinc"` |
+| `"arrival_safe_sinc"` | `≥ N_direct` | Uses `"causal_wideband"` for the direct path and reflections with `N − N_direct < 16`, and switches to `"windowed_sinc"` for all later reflections | `v2` static PathEvents (`PathEventHighFrequencyBackend`, `PathEventFDNHighFrequencyBackend`) |
 
-- **Reach:** every PathEvent-based RIR (path-event and FDN high-frequency
-  backends, spatial renderer).
-- **Available:** `fractional_delay="windowed_sinc"` (32-tap Kaiser sinc,
-  ±0.01 dB to 7 kHz; about 1 ms of pre-ringing instead of strict support, so a
-  bank QC rule that relies on exact zeros before the arrival bin must tolerate
-  the pre-ringing).
+Because `arrival_safe_sinc` switches based on `N − N_direct ≥ 16`, the full
+RIR remains strictly zero before the geometric direct arrival bin `N_direct`
+while giving all reflections ≥ 16 samples after direct arrival the flat
+response of the windowed sinc. Pinned by `test/rir/test_rir_path_band_effects.py`.
 
-## 2. `speech_cardioid` is an ideal cardioid
+## 2. Source and receiver directivity
 
-`path_events/directivity.py` and `render/high_frequency/pyroomacoustics.py`
-(`CardioidFamily(p=0.5)`). The pattern is frequency-independent with a null
-directly behind the talker (−∞ dB at every frequency). Measured speech
-(Monson et al. 2012) is −3.6 dB behind at 125 Hz, −6 dB at 1 kHz and −19 to
-−26 dB at 4–8 kHz.
+`path_events/directivity.py`.
 
-- **Reach:** training scene sampling uses it (`scene/sampling.py`) and draws
-  talker yaw uniformly over ±180°, so talkers facing away from the microphone
-  are sampled.
-- **Available:** `directivity_id="speech_human"` (measured octave-band table,
-  realized as a minimum-phase band filter). PathEvent backends only; the
-  Pyroomacoustics backend rejects it.
+- **First-order patterns** (`cardioid`, `speech_cardioid`, `hypercardioid`,
+  `figure_eight`): frequency-independent real gain
+  `α + (1 − α) · (forward · direction)`. Note that `speech_cardioid` (`α = 0.5`)
+  places an idealized `-∞ dB` null directly behind the talker at every frequency.
+- **Measured speech directivity** (`speech_human`): horizontal-plane octave-band
+  measurements from Monson, Hunter & Story (JASA 2012, Table I) across 125 Hz –
+  8 kHz (interpolated in 15° steps and treated as axisymmetric around the mouth
+  axis). Attached as a `PathBandGain` and realized as a 128-tap causal
+  minimum-phase FIR (`path_events/band_filter.py`).
 
-## 3. Discrete diffraction switches at the shadow boundary
+Supported by all PathEvent backends; `PyroomacousticsHighFrequencyBackend`
+accepts only the first-order patterns and rejects `speech_human`. In
+`generate_hybrid_rir.py --rir-algorithm v2` with a PathEvent high backend,
+`speech_human` is the default `--source-directivity`.
 
-`path_events/interactions.py` (`include_scene_interactions=True`):
+## 3. Object occlusion, diffraction, and support reflection
 
-1. Diffraction paths are created only while the direct segment is blocked. On
-   the shadow boundary the direct path (gain 1) disappears and edge paths
-   appear at `0.5 · sqrt(1 − α − τ) ≤ 0.5`: a step of at least 6 dB, audible
-   for a moving source.
-2. Only vertical edges are candidates; the top edge of a low object (sofa,
-   desk screen) is never a diffraction path.
-3. The edge coefficient `0.5 / sqrt(1 + v²)` is evaluated at one reference
-   frequency (1 kHz), so diffraction does not depend on frequency.
-4. Reflections that cross an object are hidden, not attenuated.
+`path_events/geometry.py`, `path_events/interactions.py`,
+`path_events/occlusion.py`.
 
-- **Available:** `occlusion_model="fresnel_kirchhoff"` — a continuous,
-  frequency-dependent Fresnel–Kirchhoff screen model on every leg of every
-  path, including top and side edges (exclusive with
-  `include_scene_interactions`).
+Two mutually exclusive models handle interior objects (`SceneObject` vertical
+prisms):
 
-## 4. The renderer realizes frequency-dependent gains only for walls
+| Option | Behaviour | Limits |
+|---|---|---|
+| `include_scene_interactions=True` (static default) | Hard visibility blocks intersecting reflections (`visible=False`). Blocked direct paths spawn a straight-through transmission path (`√Πτ`) and up to two shortest vertical-edge diffraction paths (`0.5 √(1 − α − τ) / √(1 + v²)` evaluated at 1 kHz) | Step discontinuity at shadow boundaries; ignores top-edge diffraction and frequency dependence of `v` |
+| `occlusion_model="fresnel_kirchhoff"` (dynamic renderer, opt-in static) | Evaluates Babinet's rectangular-screen Fresnel–Kirchhoff diffraction on every leg of every path, octave-averaged over each third-octave center and realized as a continuous `PathBandGain` | Models each object as a thin rectangular screen; omits reflections off object side faces and overstates attenuation well below ~250 Hz |
 
-`render_path_events` accepts a frequency-dependent gain spectrum only through
-boundary admittance filters (`ComplexPathGainSpectrum.constant_real_value`
-raises otherwise). This is why items 2 and 3.3 are frequency-independent.
+**Receiver support reflection (`receiver_support_reflector`).** In `v2` static
+PathEvents, when a receiver sits within `0.30 m` vertically above an object's
+footprint, every arrival whose preceding leg comes from above `z_max` and hits
+inside the footprint also generates one bounce off that top surface (via a
+mirrored receiver). Because the top is treated as a locally reacting plane of
+admittance derived from `min(1, α + τ)`, low frequencies whose first Fresnel
+zone `√(λ · h / sin θ)` exceeds the tabletop are overstated relative to a
+finite-plate wave solution.
 
-- **Available:** `PathEvent.band_gain` (`PathBandGain`), a real magnitude per
-  frequency realized as a minimum-phase FIR (`path_events/band_filter.py`);
-  absent by default, so existing events render unchanged.
+## 4. Boundary admittance priors and wall scattering
 
-## 5. The coupling target vanishes at low image order
+`path_events/schema.py`, `path_events/interactions.py`.
 
-`render/coupling.py`, `extrapolated_path_tail_energy_target`. The late energy
-is extrapolated from the last active window of the PathEvent tail. With
-`max_order=0` there is no tail after the transition and the FDN gain is 0 (no
-late field); with order 1 the estimate rests on a handful of reflections. The
-coupling does not warn when its target comes from too few paths.
+- **Boundary phase prior.** Room materials supply scalar absorption and
+  transmission spectra, which leave reflection phase undetermined.
+  `material_absorption_relaxation_models` constructs a passive, causal one-pole
+  admittance prior (`FirstOrderRelaxationAdmittance`):
+  - `v2` interprets `min(1, α + τ)` as diffuse-incidence reflection loss,
+    initializes via the Paris relation (bounded at the theoretical local-reaction
+    maximum `≈ 0.9512` at `y ≈ 0.6382`), and fits the angle-integrated octave
+    losses using 48-point Gauss–Legendre quadrature.
+  - `legacy` sets real endpoints from normal-incidence `1 − α − τ` with
+    relaxation at `reference_frequency_hz`.
+- **Wall scattering.** In `v2`, `generate_scene_shoebox_path_events` disables
+  PathEvent wall scattering (`include_scattering=False`) so specular early
+  reflections keep full energy, while `PathEventFDNHighFrequencyBackend` models
+  diffuse scattering in the late ray-transport / FDN stage. In `legacy`,
+  `include_scattering=True` splits first-order wall reflections into `(1 − s)`
+  specular and `N` deterministic `(s / N)` scatter branches, and applies
+  `Π(1 − s_i)` retention to higher-order reflections without rendering their
+  diffuse share.
 
-- **Reach:** any caller of `couple_path_event_rir_with_fdn` with a low-order
-  path field.
-- **Handled:** the moving-source renderer always derives the late field from a
-  second-order path field (`LATE_FIELD_ORDER`).
+## 5. Reflection order and FDN target completeness
+
+`path_events/geometry.py`, `render/coupling.py`.
+
+A finite `max_order` enumerates all shoebox images completely only up to the
+closest omitted image on the `max_order + 1` shell
+(`shoebox_first_image_above_order_distance`). Calling
+`couple_path_event_rir_with_fdn` with too low a `max_order` (for example `0` or
+`1`) leaves few or no events after the mixing transition; in `v2`, pass
+`complete_until_sample` (as `PathEventFDNHighFrequencyBackend` does) so target
+energies integrate only over the guaranteed-complete interval and extrapolate
+analytically thereafter. The moving-source renderer derives its late field from a
+second-order path field (`LATE_FIELD_ORDER = 2`) regardless of `max_order`.
+
+Pinned by `test/rir/test_rir_path_band_effects.py` and
+`test/rir/test_rir_path_events.py`.

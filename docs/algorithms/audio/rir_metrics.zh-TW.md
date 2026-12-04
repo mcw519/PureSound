@@ -19,6 +19,7 @@ report = analyze_rir(
     octave_centers_hz=DEFAULT_OCTAVE_CENTERS_HZ,
     noise_compensation=True,            # 經 Lundeby 修正的 Schroeder 曲線
     echo_density=True,
+    rir_algorithm="v2",                 # "v2" 額外檢查擬合終點後尚有 10 dB 尾段餘裕
 )
 report["t20"]["rt60_s"], report["drr_db"], report["octave_bands"]["1000"]["t20_s"]
 ```
@@ -41,7 +42,7 @@ metadata 會傳入幾何到達時間 `round(d / c · fs)`。
 | C50、C80 | `clarity_db` | 同樣形式，分界在 `n_d` 後 50 或 80 ms |
 | Schroeder 衰減 | `schroeder_decay_db` | 從 `n_d` 起算 `10 log10(∫_t^∞ h² / ∫_0^∞ h²)`，下限 −120 dB |
 | 噪音補償衰減 | `noise_compensated_schroeder_decay_db` | 在 Lundeby 交點截斷、扣除預期噪音能量並保持單調的 Schroeder 積分；找不到可靠噪音底時退回原始曲線 |
-| EDT／T20／T30 | `estimate_decay_time` → `DecayEstimate` | 在衰減曲線 0…−10、−5…−25、−5…−35 dB 區間做最小平方直線；`RT60 = −60 / slope`；需 ≥ 8 點且跨 ≥ 10 ms |
+| EDT／T20／T30 | `estimate_decay_time` → `DecayEstimate` | 在衰減曲線 0…−10、−5…−25、−5…−35 dB 區間做最小平方直線；`RT60 = −60 / slope`；需 ≥ 8 點且跨 ≥ 10 ms。設為 `rir_algorithm="v2"` 時，擬合終點後剩餘的記錄長度依擬合斜率須足以再衰減至少 `10 dB`（`remaining_s * (-slope) >= 10`），避免結尾有限截斷造成斜率偏差 |
 | 噪音底 | `estimate_noise_floor_lundeby` → `NoiseFloorEstimate` | 以 10 ms 區塊能量做 Lundeby 迭代：尾端噪音底、其上的衰減擬合、交點、再精修 |
 | 頻譜斜率 | `spectral_tilt_db_per_octave` | `20 log10 |H(f)|` 對 `log2 f` 的最小平方斜率，200 Hz – 4 kHz |
 | Octave 頻帶 | `octave_band_rir`、`valid_octave_centers` | `[f_c/√2, f_c·√2]` 的因果四階 Butterworth 帶通；上緣超過 0.99 × Nyquist 的中心頻率會被剔除 |

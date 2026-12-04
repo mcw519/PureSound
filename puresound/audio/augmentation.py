@@ -18,6 +18,7 @@ from puresound.audio.impulse_response import (
 )
 from puresound.audio.io import AudioIO
 from puresound.audio.noise import add_bg_noise, add_bg_white_noise
+from puresound.audio.rir.contracts import RIRAlgorithm, validate_rir_algorithm
 from puresound.audio.room_simulator import RoomImpulseResponseSimulator
 from puresound.audio.volume import rand_gain_distortion, wav_clipping
 from puresound.utils import iter_files_recursive
@@ -81,7 +82,9 @@ class AudioEffectAugmentor:
         wav = augmentor.apply_rir(wav)
     """
 
-    def __init__(self):
+    def __init__(self, *, rir_algorithm: RIRAlgorithm = "legacy"):
+        validate_rir_algorithm(rir_algorithm)
+        self._rir_algorithm = rir_algorithm
         self.bg_noise = {}
         # [(keys, weight)] when noise comes from weighted sources; None = draw
         # uniformly over every file in `bg_noise`.
@@ -148,7 +151,9 @@ class AudioEffectAugmentor:
         simulator_config.pop("used", None)
         simulator_config.pop("source_level", None)
         simulator_config.pop("pregenerated", None)
-        self.room_simulator = RoomImpulseResponseSimulator(**simulator_config)
+        self.room_simulator = RoomImpulseResponseSimulator(
+            rir_algorithm=self._rir_algorithm, **simulator_config
+        )
 
     def init_room_bank(self, config: dict):
         """Initialize a room bank, a release-recipe bank, or a union of banks.
@@ -227,7 +232,7 @@ class AudioEffectAugmentor:
                 raise ValueError(
                     "release pregenerated split must match its dataset usage_role"
                 )
-            bank = PreGeneratedReleaseBank(**bank_config)
+            bank = PreGeneratedReleaseBank(rir_algorithm=self._rir_algorithm, **bank_config)
         else:
             release_only = {
                 "recipe_id",
@@ -244,7 +249,7 @@ class AudioEffectAugmentor:
                     "room pregenerated bank received release-only options: "
                     + ", ".join(invalid)
                 )
-            bank = PreGeneratedRoomBank(**bank_config)
+            bank = PreGeneratedRoomBank(rir_algorithm=self._rir_algorithm, **bank_config)
         self._last_bank_kind = bank_type
         return bank
 
@@ -326,6 +331,28 @@ class AudioEffectAugmentor:
         self.direct_smear = {"prob": float(prob),
                              "smear_ms_range": (float(span[0]), float(span[1]))}
 
+    def _resample_rir(
+        self,
+        impulse: torch.Tensor,
+        origin_sr: int,
+        target_sr: int,
+        metadata: Optional[dict],
+    ) -> tuple[torch.Tensor, Optional[dict]]:
+        impulse, _ = wav_resampling(
+            wav=impulse, origin_sr=origin_sr, target_sr=target_sr, backend="sox"
+        )
+        if metadata is not None and self._rir_algorithm == "v2":
+            metadata = dict(metadata)
+            direct = metadata.get("direct_sample")
+            if direct is not None:
+                direct = round(direct * target_sr / origin_sr)
+                direct = min(direct, impulse.shape[-1] - 1)
+                metadata["direct_sample"] = direct
+            metadata["drr_db"] = compute_drr_db(
+                impulse, target_sr, metadata.get("drr_window_ms", 2.5), direct_index=direct
+            )
+        return impulse, metadata
+
     def _apply_direct_smear(self, impaulse, sample_rate, rir_metadata):
         """Scramble the direct arrival's timing on a fraction of impulses.
 
@@ -344,9 +371,16 @@ class AudioEffectAugmentor:
             return impaulse, rir_metadata
         low, high = self.direct_smear["smear_ms_range"]
         smear_ms = random.uniform(low, high)
-        impaulse = smear_direct_arrival(impaulse, sample_rate, smear_ms=smear_ms)
         meta = dict(rir_metadata or {})
+        direct = meta.get("direct_sample")
+        impaulse = smear_direct_arrival(
+            impaulse, sample_rate, smear_ms=smear_ms, direct_index=direct
+        )
         meta["direct_smear_ms"] = smear_ms
+        if direct is not None:
+            meta["drr_db"] = compute_drr_db(
+                impaulse, sample_rate, meta.get("drr_window_ms", 2.5), direct_index=direct
+            )
         return impaulse, meta
 
     def _apply_drr_contrast(
@@ -394,8 +428,10 @@ class AudioEffectAugmentor:
             if shift_db == 0.0:
                 return impulse, metadata
         window_ms = self.drr_contrast["direct_window_ms"]
-        peak = int(impulse.abs().argmax())
-        tail_start = peak + max(1, int(round(window_ms * 1e-3 * float(sr))))
+        direct = (metadata or {}).get("direct_sample")
+        if direct is None:
+            direct = int(impulse.abs().argmax())
+        tail_start = direct + max(1, int(round(window_ms * 1e-3 * float(sr))))
         if tail_start >= impulse.shape[-1]:
             return impulse, metadata
         shifted = impulse.clone()
@@ -403,7 +439,14 @@ class AudioEffectAugmentor:
         if isinstance(metadata, dict):
             metadata = dict(metadata)
             metadata["drr_contrast_shift_db"] = float(shift_db)
-            metadata["drr_db"] = compute_drr_db(shifted, sr, window_ms)
+            if self._rir_algorithm == "v2":
+                metadata["direct_sample"] = direct
+                metadata["drr_window_ms"] = window_ms
+                metadata["drr_db"] = compute_drr_db(
+                    shifted, sr, window_ms, direct_index=direct
+                )
+            else:
+                metadata["drr_db"] = compute_drr_db(shifted, sr, window_ms)
         return shifted, metadata
 
     def _load_wav_folder(self, folder: str, suffix: str = ".wav"):
@@ -612,8 +655,8 @@ class AudioEffectAugmentor:
             wav: input waveform tensor with time dimension in the last tensor shape, i.e., [..., L]
             rir_mode:
                 full: the whole impulse response
-                direct: the impulse response from its peak to peak + 6ms
-                early: the impulse response from its peak to peak + 50ms
+                direct: arrivals through 6 ms after the direct sound
+                early: arrivals through 50 ms after the direct sound
             sr: sample rate of ``wav``
             rir_id: replay this impulse response (a cached simulated/bank one, or a folder key)
                 instead of drawing a new one
@@ -642,8 +685,8 @@ class AudioEffectAugmentor:
                 distance_range_override=distance_range_override,
             )
             if rir_file_sr != sr:
-                impaulse, _ = wav_resampling(
-                    wav=impaulse, origin_sr=rir_file_sr, target_sr=sr, backend="sox"
+                impaulse, rir_metadata = self._resample_rir(
+                    impaulse, rir_file_sr, sr, rir_metadata
                 )
             impaulse, rir_metadata = self._apply_drr_contrast(
                 impaulse, sr, source_role, rir_metadata
@@ -683,8 +726,8 @@ class AudioEffectAugmentor:
             rir_metadata = cached_rir["metadata"]
             rir_sr = cached_rir["sample_rate"]
             if rir_sr != sr:
-                impaulse, _ = wav_resampling(
-                    wav=impaulse, origin_sr=rir_sr, target_sr=sr, backend="sox"
+                impaulse, rir_metadata = self._resample_rir(
+                    impaulse, rir_sr, sr, rir_metadata
                 )
         else:
             if rir_id is None:
@@ -692,12 +735,17 @@ class AudioEffectAugmentor:
 
             impaulse, rir_sr = AudioIO.open(self.rir[rir_id]["wav_path"])
             if rir_sr != sr:
-                impaulse, _ = wav_resampling(
-                    wav=impaulse, origin_sr=rir_sr, target_sr=sr, backend="sox"
+                impaulse, rir_metadata = self._resample_rir(
+                    impaulse, rir_sr, sr, rir_metadata
                 )
 
         reverb_wav = wav_apply_rir(
-            wav=wav, impaulse=impaulse, sample_rate=sr, rir_mode=rir_mode
+            wav=wav,
+            impaulse=impaulse,
+            sample_rate=sr,
+            rir_mode=rir_mode,
+            direct_index=(rir_metadata or {}).get("direct_sample"),
+            rir_algorithm=self._rir_algorithm,
         )
         self._last_rir_meta = rir_metadata
         return RirApplied(

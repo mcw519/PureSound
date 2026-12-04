@@ -2,137 +2,137 @@
 
 繁體中文版本：[rir_realism_algorithm.zh-TW.md](rir_realism_algorithm.zh-TW.md)
 
-This page maps the RIR generation pipeline to the modules that implement it and
-links the page that explains each stage. Commands are in the
-[RIR generation guide](../../../egs/rir_generation/README.md); the package
-layering and import rules are in [RIR package layout](rir_package_layout.md).
+This page maps the room impulse response (RIR) generation stack to the modules
+that implement it and links the detailed page for each stage. CLI commands and
+recipes live in the [RIR generation guide](../../../egs/rir_generation/README.md);
+package layering and import boundaries live in
+[RIR package layout](rir_package_layout.md).
 
 ## Pipeline
 
 ```text
-RoomSceneV2 (geometry, materials, environment, transducers)
-  ├─ low-frequency backend  (wave / modal)          ─┐
-  ├─ high-frequency backend (image sources / PathEvents [+ FDN]) ─┤
-  └─ causality clip, energy match, LR4 crossover, output level ◄──┘
-       ├─ optional: receiver array, FOA, BRIR (spatial renderer)
-       └─ WAV + JSON item → bank manifest → QC → release → training loader
+RoomSceneV2 (dimensions, surface materials, environment, transducers, objects)
+  ├─ Low-frequency backend   (modal / wave)                    ─┐
+  ├─ High-frequency backend  (PathEvents [+ FDN] | image/ray)  ─┤
+  └─ Causality clip, convention/energy check, LR4 crossover     ◄┘
+       ├─ Optional: receiver array, FOA, BRIR (spatial renderer)
+       └─ 32-bit float WAV + JSON sidecar → manifest → QC → release → loader
 ```
 
-| Stage | Module | Page |
+| Stage | Module | Reference |
 |---|---|---|
-| Data contracts, `HybridRIRConfig`, array layout | `puresound.audio.rir.contracts` | [hybrid RIR](hybrid_rir.md) |
-| Scene schema, material catalog, scene sampling | `puresound.audio.rir.scene` | [scene schema](rir_scene_v2.md) |
-| Air absorption, impedance, wave reference | `puresound.audio.rir.physics` | below; [impedance priors](impedance_priors.md), [modal validation](modal_validation.md) |
-| Coherent reflection paths | `puresound.audio.rir.path_events` | below |
-| Backends, crossover, coupling, spatial assembly | `puresound.audio.rir.render` | [hybrid RIR](hybrid_rir.md), [late coupling](rir_late_coupling.md), [FDN](multiband_fdn.md), [spatial](spatial_rir.md) |
-| Acoustic metrics and attribution | `puresound.audio.rir.metrics` | [metrics](rir_metrics.md), [attribution](rir_attribution.md) |
-| Measured-room calibration | `puresound.audio.rir.calibration` | [measurement campaign](rir_measurement_campaign.md) |
-| Bank format, QC, release, loaders | `puresound.audio.rir.bank` | [bank format](rir_bank_v2.md), [loaders](rir_bank.md) |
+| Data contracts, `HybridRIRConfig`, array layout | `puresound.audio.rir.contracts` | [Hybrid RIR](hybrid_rir.md) |
+| Scene schema, material catalog, sampling | `puresound.audio.rir.scene` | [Scene schema](rir_scene_v2.md) |
+| Air absorption, impedance, wave reference | `puresound.audio.rir.physics` | Below; [impedance priors](impedance_priors.md), [modal validation](modal_validation.md) |
+| Coherent reflection paths | `puresound.audio.rir.path_events` | Below; [PathEvent choices & limits](path_event_audit.md) |
+| Backends, crossover, coupling, spatial assembly | `puresound.audio.rir.render` | [Hybrid RIR](hybrid_rir.md), [late coupling](rir_late_coupling.md), [multiband FDN](multiband_fdn.md), [spatial RIR](spatial_rir.md) |
+| Acoustic metrics and attribution | `puresound.audio.rir.metrics` | [RIR metrics](rir_metrics.md), [attribution](rir_attribution.md) |
+| Measured-room calibration | `puresound.audio.rir.calibration` | [Measurement campaign](rir_measurement_campaign.md) |
+| Bank format, QC, release, training loaders | `puresound.audio.rir.bank` | [Bank format](rir_bank_v2.md), [bank loaders](rir_bank.md) |
 
-Only `bank.loader` is imported by training; everything else runs offline when a
-bank is built.
+Training imports only `puresound.audio.rir.bank.loader`; generation, QC, and
+packaging run offline.
 
-## Scene
+## Scene representation
 
-`RoomSceneV2` stores causes, and RT60 is derived from them: seven-octave
-material spectra (125 Hz – 8 kHz), area-weighted patches, sound speed from
-temperature and humidity, and a Sabine prediction per octave. The Sabine
-estimate assumes a diffuse field and counts only boundaries; it is least
-reliable when absorption is concentrated on one surface or furniture dominates.
-See [scene schema](rir_scene_v2.md).
+`RoomSceneV2` defines a room by its physical causes rather than a requested
+RT60: seven-octave surface spectra (125 Hz – 8 kHz), area-weighted wall
+patches (windows, doors), environment conditions (temperature, humidity,
+pressure, derived sound speed), transducer poses/directivities/SPL, and interior
+vertical-prism objects. Sabine octave RT60 predictions are derived from the
+effective boundary losses. See [Scene schema](rir_scene_v2.md).
 
-## Physics
+## Physics primitives
 
-- **Air absorption** (`physics/propagation.py`). ISO 9613-1 attenuation in dB/m
-  from temperature, humidity and pressure. `apply_air_absorption` filters a
-  channel with a causal minimum-phase FIR for the direct distance (policy
-  `puresound.iso9613_1.minimum_phase_direct.v2`). `num_taps` (129 by default)
-  sizes the linear-phase prototype; its minimum-phase half has
-  `(num_taps + 1) // 2` taps, 65 by default.
-  `air_adjusted_rt60_s` combines material decay with the loss along a path that
-  grows at `c`: `60 / (60 / RT60 + a(f) · c)`.
-- **Impedance** (`physics/impedance/`). Passive admittance models, phase-aware
-  priors, tube reduction, measurement ingestion and fitting, rectangular
-  impedance modes. See [impedance priors](impedance_priors.md),
-  [impedance measurements](impedance_measurements.md) and
-  [impedance-tube protocol](impedance_tube_protocol.md).
-- **Wave reference** (`physics/wave/`). A small 3-D FDTD solver used to validate
-  modal backends, low-frequency resonance metrics, and the free-field `1/r`
-  source convention shared by the bands. See [modal validation](modal_validation.md).
+- **Atmospheric propagation (`physics/propagation.py`).** Computes ISO 9613-1
+  attenuation in dB/m from temperature, relative humidity, and pressure.
+  `minimum_phase_air_absorption_filter` designs a causal minimum-phase FIR (default
+  65 taps from a 129-tap linear-phase prototype). `make_path_air_absorption_filter`
+  interpolates adjacent 1 m FIRs per path distance (used by `v2` PathEvent
+  rendering), while `apply_air_absorption` filters a channel at its direct-path
+  distance. `air_adjusted_rt60_s` combines boundary decay with propagation loss:
+  `60 / (60 / RT60 + a(f) · c)`.
+- **Boundary impedance (`physics/impedance/`).** Passive rational admittance
+  models (`FirstOrderRelaxationAdmittance`), phase-aware priors, impedance-tube
+  reduction, measurement ingestion, and separable 3-D Robin eigenproblems. See
+  [impedance priors](impedance_priors.md) and
+  [impedance measurements](impedance_measurements.md).
+- **Wave reference (`physics/wave/`).** A 3-D staggered-grid FDTD reference
+  solver used to validate modal backends and calibrate the shared `1/r`
+  free-field source convention (`source_convention.py`). See
+  [modal validation](modal_validation.md).
 
 ## Path events
 
-A `PathEvent` is one physical arrival — distance, fractional delay, ordered
-surfaces, complex gain spectrum — that stays inspectable until the waveform is
-assembled; delay and gain are stored separately so propagation phase is never
-counted twice.
+`puresound.audio.rir.path_events` keeps every geometric path explicit—travel
+distance, fractional delay, ordered surface reflections, incidence cosines,
+complex pressure gain spectrum, and optional frequency-dependent band gains—so
+propagation delay and boundary phase are never double-counted:
 
-| Step | Module |
-|---|---|
-| Ordered shoebox image-source lattice, angle-aware complex boundary gains | `path_events/generator.py` |
-| Visibility against vertical-prism objects | `path_events/geometry.py` (`puresound.closed_vertical_prism_segment_visibility.v1`) |
-| Opt-in continuous occlusion: each object a Fresnel–Kirchhoff screen on every path leg (`occlusion_model="fresnel_kirchhoff"`) | `path_events/occlusion.py` (`puresound.fresnel_kirchhoff_screen.v1`) |
-| Object transmission, bounded knife-edge diffraction, diffuse scattering split `(1 − s)` / `s / N` | `path_events/interactions.py` |
-| First-order source/receiver directivity; measured frequency-dependent talker pattern `speech_human` as a band gain | `path_events/directivity.py` |
-| Band gains (`PathEvent.band_gain`) realized as minimum-phase FIRs | `path_events/band_filter.py` |
-| Rendering with causal forward-Lagrange fractional delays (samples before `floor(delay · fs)` are exactly zero) and passive digital boundary filters; opt-in windowed-sinc delays (`path_events/fractional_delay.py`) | `path_events/renderer.py` (`puresound.causal_forward_lagrange.v1`) |
+| Step | Module | Behaviour |
+|---|---|---|
+| Image-source lattice | `generator.py` | Enumerates ordered shoebox images through `max_order` with angle-aware complex boundary gains; in `v2`, mirrors receivers within 0.30 m above an object top (`receiver_support_reflector`) |
+| Boundary phase prior | `schema.py` | `material_absorption_relaxation_models` fits a passive one-pole `FirstOrderRelaxationAdmittance` to diffuse octave losses via the Paris relation (`v2`) or normal-incidence endpoints (`legacy`) |
+| Object visibility & occlusion | `geometry.py`, `occlusion.py` | Hard segment-prism visibility (`puresound.closed_vertical_prism_segment_visibility.v1`) or continuous Fresnel–Kirchhoff third-octave screen attenuation (`occlusion_model="fresnel_kirchhoff"`) |
+| Interactions | `interactions.py` | Object transmission and bounded knife-edge diffraction; `legacy` splits first-order wall reflections into `(1 − s)` specular and `s / N` scatter branches, while `v2` keeps wall reflections specular and delegates diffuse transport to the FDN |
+| Directivity | `directivity.py` | First-order pressure patterns (`cardioid`, `hypercardioid`, `figure_eight`) and the Monson et al. (2012) measured octave-band talker pattern (`speech_human`) |
+| Band filters | `band_filter.py` | Converts `PathEvent.band_gain` into a causal 128-tap minimum-phase FIR |
+| Path rendering | `renderer.py`, `fractional_delay.py` | Renders events using `arrival_safe_sinc` in `v2` (40-tap causal FIR near direct arrival, 32-tap Kaiser sinc thereafter) or causal forward Lagrange (`legacy`), passive digital boundary filters, and per-path air absorption |
 
-Boundary filters come from `material_absorption_relaxation_models`: a passive,
-causal one-pole admittance fitted to each material's low- and high-frequency
-absorption. Absorption alone does not determine reflection phase, so this is a
-declared phase prior, not a measured impedance. Known limitations of this
-stack and the opt-in corrections are listed in
-[Known limitations of the PathEvent stack](path_event_audit.md);
-moving sources are rendered by [`render/dynamic.py`](dynamic_scene.md).
+See [PathEvent choices and limits](path_event_audit.md) for trade-offs and
+opt-in models, and [Moving-source rendering](dynamic_scene.md) for keyframed
+trajectories (`render/dynamic.py`).
 
 ## Low-frequency backends
 
-`render/low_frequency/`:
+`puresound.audio.rir.render.low_frequency`:
 
-| Backend | Model |
-|---|---|
-| `pytard.py` (`GpuARDPytARDBackend`, CuPy variant) | pytARD adaptive-rectangular-decomposition solve at an internal rate (16 kHz by default) with a Green-delta source, resampled to the output rate. Its raw amplitude is peak-normalized and `1/r` re-imposed (`calibrate_pytard_signal`), so the crossover energy match sets its level. The lossless solve gets either a broadband RT60 envelope from the direct arrival or, with material damping, a decay per mode |
-| `analytic_modal.py` | Rectangular-room modes with reciprocal source/receiver coupling; fast fallback for tests |
-| `impedance_modal.py` | Separable complex-impedance modes for passive rational wall admittances, residues calibrated against FDTD |
-| `modal_damping.py` | Per-mode amplitude decay rate from boundary participation, `γ = s · c · Σ_axes (α₋ + α₊) / N_axis / 8` with `N_axis = L` for mode index 0 and `L/2` otherwise, capped at 0.95 ω; the recurrence uses the damped frequency `√(ω² − γ²)` and pole radius `exp(−γ Δt)` |
-
-The material-damping law is not validated against measurements and is an
-opt-in model; see [modal damping](modal_damping.md).
+| Backend | Class | Model |
+|---|---|---|
+| `pytard`, `pytard-cupy` | `GpuARDPytARDBackend`, `GpuARDPytARDCuPyBackend` | Integrates retained shoebox cosine modes (with continuous point evaluation and `4πc² / fs` unit-monopole scaling in `v2`, or voxel DCT + peak calibration in `legacy`) plus an optional global RT60 envelope |
+| `pytard-material`, `pytard-cupy-material` | Same, `material_modal_damping=True` | Replaces the global RT60 envelope with per-mode damping derived from the room's surface materials ([Modal damping](modal_damping.md)) |
+| `analytic`, `analytic-material` | `AnalyticModalLowFrequencyBackend` | Lightweight reciprocal rectangular-eigenfunction modal probe for tests and smoke checks |
+| `analytic-impedance` | `ImpedanceModalLowFrequencyBackend` | Complex-impedance Robin modes from an explicit six-wall admittance configuration |
 
 ## High-frequency backends
 
-| Backend | Model |
-|---|---|
-| `pyroomacoustics.py` | Image sources plus ray tracing with the effective per-boundary absorption and scattering spectra; fixed filter delay removed; furniture applied afterwards as an attenuation ramp over `obstacle_occlusion_recovery_ms` and a scatter tap (`obstacles.py`). Reproducible only with `set_rng_seed` |
-| `path_event.py` | Coherent PathEvents up to order 12 with interactions, directivity and air absorption; objects affect individual paths, not the whole channel |
-| `fdn.py` | PathEvent early field coupled to a multiband FDN late field ([late coupling](rir_late_coupling.md)) |
+`puresound.audio.rir.render.high_frequency`:
 
-## Assembly
+| Backend | Class | Model |
+|---|---|---|
+| `pyroomacoustics` | `PyroomacousticsHighFrequencyBackend` | Shoebox image sources + stochastic ray tracing from effective boundary spectra; removes constant filter latency (`v2`) or median direct offset (`legacy`) and applies post-hoc furniture attenuation/scatter (`obstacles.py`). Reproducible only when `set_rng_seed` pins both NumPy and libroom |
+| `path-events-m3` | `PathEventHighFrequencyBackend` | Deterministic PathEvent rendering up to `max_order` with causal boundary filters, directivity, interactions, and air absorption |
+| `path-events-m4` | `PathEventFDNHighFrequencyBackend` | PathEvent early field coupled to a deterministic multiband FDN late field ([Late coupling](rir_late_coupling.md), [Multiband FDN](multiband_fdn.md)) |
 
-`render/crossover.py` clips each band at the physical arrival, aligns the
-Pyroomacoustics direct path, matches the low band to the high band around the
-crossover and applies the causal fourth-order Linkwitz–Riley crossover;
-`render/hybrid.py::generate_hybrid_rir` orchestrates it and applies the tail
-fade and output level (`calibrated` or `peak_normalized`). See
-[hybrid RIR](hybrid_rir.md). Synchronized arrays, FOA and BRIR are
-`render/spatial.py`, `render/spatial_late_field.py` and `render/binaural.py`
-([spatial](spatial_rir.md)).
+## Hybrid assembly
+
+`render/hybrid.py::generate_hybrid_rir` orchestrates low and high rendering,
+clips numerical precursors before `floor(d / c · fs)` (`render/crossover.py`),
+applies `RoomSceneV2` transducer gains, optionally shares the coherent early
+PathEvent field across the crossover when `v2` source conventions match, joins
+both bands through a causal 4th-order Linkwitz–Riley crossover, applies a
+raised-cosine-squared tail fade, and writes either `calibrated` or
+`peak_normalized` float32 output. See [Hybrid RIR](hybrid_rir.md).
+
+Synchronized receiver arrays, first-order Ambisonics (FOA), and binaural room
+impulse responses (BRIRs) are rendered separately via
+`render/spatial.py` ([Spatial RIR](spatial_rir.md)).
 
 ## Policy strings
 
-Strings such as `puresound.iso9613_1.minimum_phase_direct.v2` are stamped into
-item metadata and name an observable behaviour. Changing what a stage computes
-requires a new string, so a bank records which behaviour produced it.
+Versioned policy strings are stamped into item metadata so every rendered RIR
+records the exact physical model behind it:
 
-| Policy | Where |
+| Policy | Scope |
 |---|---|
 | `rir_scene.v2`, `puresound-materials.v1` | Scene schema and material catalog |
-| `puresound.iso9613_1.minimum_phase_direct.v2` | Air absorption |
-| `puresound.causal_forward_lagrange.v1` | PathEvent fractional delay |
-| `puresound.fresnel_kirchhoff_screen.v1` | Opt-in continuous object occlusion |
-| `puresound.dynamic_geometric_fdn.v2` | Moving-source renderer |
-| `puresound.pytard.green_delta.v1` | pytARD excitation |
-| `puresound.multiband_fdn.v2`, `puresound.path_event_fdn_coupling.v1` | FDN and coupling |
-| `puresound.spatial_room_rir.v1`, `puresound.spatial_late_field.v1`, `puresound.ambisonic_binaural_decoder.v1` | Spatial renderer |
-| `puresound.rir_bank.v2`, `puresound.m6_split.sha256_acoustic_space.v1`, `puresound.rir_bank_qc.physical.v1`, `puresound.rir_bank_release.v1` | Bank format |
-| `puresound.measured_time_origin.iso3382_onset_to_geometric_arrival.v1` | Measured-RIR ingest |
+| `puresound.iso9613_1.minimum_phase_direct.v2`, `puresound.iso9613_1.minimum_phase_path.v1` | Direct-distance and per-path air absorption FIRs |
+| `puresound.causal_forward_lagrange.v1`, `puresound.causal_wideband_least_squares.v1`, `puresound.path_event_arrival_safe_sinc.v1` | PathEvent fractional-delay kernels |
+| `puresound.material_absorption_relaxation_prior.v1`, `puresound.diffuse_absorption_relaxation_prior.v3` | Passive one-pole boundary priors |
+| `puresound.closed_vertical_prism_segment_visibility.v1`, `puresound.fresnel_kirchhoff_screen.v1` | Object visibility and continuous occlusion |
+| `puresound.dynamic_geometric_fdn.v2.1` | Moving-source renderer |
+| `puresound.pytard.green_delta.v1` | Modal solver impulse excitation |
+| `puresound.multiband_fdn.v2`, `puresound.path_event_fdn_coupling.v1` | Multiband FDN and early/late coupling |
+| `puresound.spatial_room_rir.v1`, `puresound.spatial_late_field.v1`, `puresound.ambisonic_binaural_decoder.v1` | Spatial array, FOA, and BRIR rendering |
+| `puresound.rir_bank.v2`, `puresound.m6_split.sha256_acoustic_space.v1`, `puresound.rir_bank_qc.physical.v1`, `puresound.rir_bank_qc.physical.v2`, `puresound.rir_bank_release.v1` | Bank manifest, room-disjoint splitting, QC, and release |
+| `puresound.measured_time_origin.iso3382_onset_to_geometric_arrival.v1` | Measured-RIR time-origin alignment |

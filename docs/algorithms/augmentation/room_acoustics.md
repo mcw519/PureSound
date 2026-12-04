@@ -69,17 +69,25 @@ windows (§4) and the DRR window (§5).
 
 ### 3. What `wav_apply_rir` does around the convolution
 
-`wav_apply_rir(wav, impaulse, sample_rate, rir_mode)` takes `wav` `[C, L]`, an
-RIR `[R, L_h]` and `rir_mode ∈ {full, early, direct}`, and returns a signal of
-the input length `L` (a multi-channel RIR requires a mono `wav` and returns
-`R` channels). Three steps around the FFT convolution are not neutral.
+`wav_apply_rir(wav, impaulse, sample_rate, rir_mode, *, direct_index=None, rir_algorithm="legacy")`
+takes `wav` `[C, L]`, an RIR `[R, L_h]`, and `rir_mode ∈ {full, early, direct}`,
+and returns a signal of the input length `L` (a multi-channel RIR requires a
+mono `wav` and returns `R` channels). Three steps around the FFT convolution are
+not neutral.
+
+Set `augmentation_reverb.rir_algorithm: v2` in the recipe YAML to anchor window
+slicing, DRR measurement, and alignment to the physical direct-arrival sample
+(`direct_index`, derived from scene geometry or aligned measured onset) rather
+than the global absolute peak (`legacy`, default for existing recipes). This
+option governs how the RIR is applied during augmentation; which bank is loaded
+is still configured independently under `simulator.pregenerated`.
 
 #### 3.1 Window cut
 
 ```
-peak   = argmax h              (largest positive sample)
-direct: h ← h[:, 0 : peak + 6 ms]
-early:  h ← h[:, 0 : peak + 50 ms]
+arrival = direct_index (in v2: geometric arrival or aligned measured onset; fallback: argmax |h[0]|)
+direct: h ← h[:, 0 : arrival + 6 ms]
+early:  h ← h[:, 0 : arrival + 50 ms]
 full:   h unchanged
 ```
 
@@ -90,8 +98,8 @@ h ← h / max|h|
 ```
 
 This keeps the wet signal at roughly the input level. Each source is convolved
-with its own single-channel RIR, so each source is normalised by its own
-direct-path peak. In a free field the direct peak is proportional to `1/d`: a
+with its own single-channel RIR and normalised by that full response's peak.
+In a free field the direct peak is proportional to `1/d`: a
 3 m RIR peaks about 9.5 dB below a 1 m one on disk, and after normalisation both
 peak at 1.0. **The level difference due to distance is removed.**
 
@@ -108,21 +116,21 @@ Consequences:
 
 #### 3.3 Propagation delay removal
 
-After convolution the output is `y[delay : delay + L]` with
-`delay = argmax|h|` of the first RIR channel. The wet signal is sample-aligned
-with the dry one, which is what a training pair needs, but the relative time of
-flight between sources is removed: a source at 3 m should arrive about 7.3 ms
-after one at 0.5 m (`2.5 m / 343 m/s`), and after alignment both start at the
-same instant. Timing cues survive only inside the RIR, after its peak.
+After convolution, `v2` slices the output to `y[..., arrival : arrival + L]`
+(using `direct_index`, or channel 0's peak when absent). Synthetic banks compute
+`arrival = floor(distance / sound_speed · fs)` (using `resolve_sound_speed`),
+aligned measured banks use their stored onset (`detected_onset_sample + shift_samples`),
+and `AudioEffectAugmentor._resample_rir` scales `direct_sample` proportionally
+across sample-rate conversions. The wet signal is sample-aligned with the dry
+source (while preserving inter-channel delays for multi-channel RIRs), removing
+inter-source time-of-flight differences.
 
 #### 3.4 The three modes share one normalisation factor
 
-Truncation keeps the direct-path peak, so `max|h|` is the same for `full`,
-`early` and `direct` on the same RIR. The `full` mixture and the `early` target
-therefore have identical direct-path levels and differ only in reverberant
-energy. This is what makes "the target is the near-field part of the mixture"
-hold; renormalising after truncation would add an unknown gain between target
-and mixture and ask the model to correct gain as well as remove reverberation.
+All three modes normalize by `max|h|` from the **full** response before slicing
+the target window. Even when a strong early reflection or furniture bounce
+exceeds the direct arrival, the mixture (`full`) and target (`early`/`direct`)
+share the exact same gain and time alignment.
 
 ### 4. The target window
 
@@ -132,8 +140,8 @@ keeps:
 | Setting | Target | What the model is asked to do |
 |---|---|---|
 | `full` | Full RIR convolution | Separate and denoise, no dereverberation |
-| `early` | `peak + 50 ms` | Remove late reverberation, keep early reflections |
-| `direct` | `peak + 6 ms` | Keep only the direct path and the closest reflections |
+| `early` | `arrival + 50 ms` | Remove late reverberation, keep early reflections |
+| `direct` | `arrival + 6 ms` | Keep only the direct path and the closest reflections |
 | `anechoic` | Dry source | Full dereverberation |
 
 The target is built by re-fetching the mixture's RIR by its `rir_id` and
@@ -146,11 +154,11 @@ reflections hugging the direct sound, such as from a desk or floor.
 ### 5. DRR: the direct-to-reverberant ratio
 
 ```
-DRR_dB = 10 · log10( Σ_{peak ≤ n < peak+w} h[n]²  /  Σ_{n ≥ peak+w} h[n]² )
+DRR_dB = 10 · log10( Σ_{arrival ≤ n < arrival+w} h[n]²  /  Σ_{n ≥ arrival+w} h[n]² )
 ```
 
 `compute_drr_db(rir, sample_rate, direct_window_ms=2.5)` implements it with
-`peak = argmax|h|` and `w = round(2.5 ms · fs)`. Energy before the peak is
+`w = round(2.5 ms · fs)` and the same arrival used for convolution. Earlier energy is
 ignored; the result is `+inf` when the tail is empty (anechoic or truncated
 RIR). Every RIR the simulator or a bank serves carries its `drr_db` in its
 metadata.
@@ -351,6 +359,7 @@ constructors, so their own defaults apply to the rest (simulator:
 ```yaml
 augmentation_reverb:
   used: true
+  rir_algorithm: v2             # "v2" uses physical direct-arrival anchor; default "legacy"
   prob: 1.0
   target_rir_type: early
   simulator:
@@ -394,10 +403,6 @@ augmentation_reverb:
 * The cache holds 32 entries. A flow that inserted many other `apply_rir` calls
   between the foreground and its target re-fetch could evict the entry and give
   the target a freshly drawn RIR. The current call order never does.
-* Window cuts anchor on `argmax h`, normalisation and alignment on
-  `argmax |h|`. They agree when the direct arrival is the largest positive
-  sample, as it is for simulated RIRs; an RIR with inverted polarity gets its
-  target window anchored on a later sample.
 * `_last_rir_meta` holds only the most recent call's metadata and is for REPL
   inspection. Library code takes metadata from the return value,
   `RirApplied.detail.metadata`; the side channel mis-attributes as soon as

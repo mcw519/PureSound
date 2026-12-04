@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
+from scipy.optimize import brentq, least_squares
 
+from puresound.audio.rir.contracts import RIRAlgorithm
 from puresound.audio.rir.physics.impedance.admittance import FirstOrderRelaxationAdmittance
 from puresound.audio.rir.scene.schema import RoomSceneV2
 from puresound.audio.rir.physics.wave.source_convention import (
@@ -25,6 +27,11 @@ from puresound.audio.rir.physics.wave.source_convention import (
 PATH_GAIN_SCHEMA_VERSION = "puresound.path_gain_spectrum.v1"
 PATH_EVENT_SCHEMA_VERSION = "puresound.path_event.v1"
 PATH_EVENT_SET_SCHEMA_VERSION = "puresound.path_event_set.v1"
+HIGHER_ORDER_SPECULAR_RETENTION = "puresound.multi_order_specular_retention_fdn_diffuse.v1"
+_PARIS_PEAK_ADMITTANCE = 0.638193
+_DIFFUSE_NODES, _DIFFUSE_WEIGHTS = np.polynomial.legendre.leggauss(48)
+_DIFFUSE_COSINES = (_DIFFUSE_NODES + 1.0)[:, None] * 0.5
+_DIFFUSE_INTEGRATION_WEIGHTS = _DIFFUSE_WEIGHTS * _DIFFUSE_COSINES[:, 0]
 
 
 class NormalizedAdmittanceModel(Protocol):
@@ -34,21 +41,80 @@ class NormalizedAdmittanceModel(Protocol):
         """Return dimensionless locally reacting surface admittance."""
 
 
+def _paris_absorption(admittance: float) -> float:
+    if admittance == 0.0:
+        return 0.0
+    y = admittance
+    return 8.0 * y * (1.0 + y / (1.0 + y) - 2.0 * y * math.log1p(1.0 / y))
+
+
+def _real_admittance_from_diffuse_absorption(absorption: float) -> tuple[float, bool]:
+    # The maximum occurs at normalized resistance ~1.567. Use the smaller
+    # admittance root, continuous from a rigid boundary at zero absorption.
+    limit = _paris_absorption(_PARIS_PEAK_ADMITTANCE)
+    if absorption >= limit:
+        return _PARIS_PEAK_ADMITTANCE, absorption > limit
+    return brentq(
+        lambda y: _paris_absorption(y) - absorption, 0.0, _PARIS_PEAK_ADMITTANCE,
+    ), False
+
+
+def _diffuse_absorption(admittance: np.ndarray) -> np.ndarray:
+    mu = _DIFFUSE_COSINES
+    loss = 4.0 * mu * admittance.real / np.abs(mu + admittance) ** 2
+    return _DIFFUSE_INTEGRATION_WEIGHTS @ loss
+
+
+def _fit_diffuse_relaxation(
+    prior: FirstOrderRelaxationAdmittance,
+    frequencies: np.ndarray,
+    reflected_energy_loss: np.ndarray,
+) -> FirstOrderRelaxationAdmittance:
+    """Fit diffuse power with nonnegative real admittance asymptotes."""
+    target = np.minimum(reflected_energy_loss, _paris_absorption(_PARIS_PEAK_ADMITTANCE))
+    if np.ptp(target) <= 1e-12:
+        admittance, _ = _real_admittance_from_diffuse_absorption(float(target[0]))
+        return FirstOrderRelaxationAdmittance(admittance, 0.0, prior.relaxation_frequency_hz)
+
+    def residual(parameters: np.ndarray) -> np.ndarray:
+        low, high, log_frequency = parameters
+        response = 1.0 / (1.0 + 1j * frequencies / np.exp(log_frequency))
+        return _diffuse_absorption(low * response + high * (1.0 - response)) - target
+
+    low_bound, high_bound = np.log(frequencies[[0, -1]])
+    lower = [0.0, 0.0, low_bound]
+    upper = [_PARIS_PEAK_ADMITTANCE, _PARIS_PEAK_ADMITTANCE, high_bound]
+    initial = np.clip([
+        prior.normalized_admittance_zero,
+        prior.normalized_admittance_infinite,
+        np.log(prior.relaxation_frequency_hz),
+    ], lower, upper)
+    result = least_squares(
+        residual, initial,
+        bounds=(lower, upper),
+    )
+    if not result.success:
+        return prior
+    low, high, log_frequency = result.x
+    return FirstOrderRelaxationAdmittance(
+        float(high), float(low - high), float(np.exp(log_frequency)),
+    )
+
+
 def material_absorption_relaxation_models(
     scene: RoomSceneV2,
     *,
     reference_frequency_hz: float = 1000.0,
+    rir_algorithm: RIRAlgorithm = "legacy",
 ) -> tuple[
     dict[str, FirstOrderRelaxationAdmittance],
     dict[str, Any],
 ]:
-    """Build a passive causal broad-band prior from material endpoints.
+    """Build a passive one-pole phase prior from material absorption.
 
-    Absorption magnitude alone does not determine reflection phase.  This
-    helper therefore makes that missing evidence explicit: low- and
-    high-frequency absorption endpoints determine the two real admittance
-    endpoints of a positive-real one-pole model.  The model is deliberately a
-    conservative phase prior, not a claim of measured complex impedance.
+    Legacy uses real admittance endpoints derived from normal incidence.
+    V2 initializes them by diffuse inversion and fits the diffuse losses at
+    the material's octave centers. Absorption alone leaves phase undetermined.
     """
 
     reference = float(reference_frequency_hz)
@@ -76,15 +142,22 @@ def material_absorption_relaxation_models(
                 (1.0 - pressure_reflection)
                 / max(1.0 + pressure_reflection, 1e-12)
             )
+            endpoint = {
+                "frequency_hz": float(frequency_hz),
+                "absorption": float(absorption),
+                "transmission": float(transmission),
+            }
+            if rir_algorithm == "v2":
+                normalized_admittance, clamped = _real_admittance_from_diffuse_absorption(
+                    1.0 - reflected_energy
+                )
+                endpoint.update(
+                    diffuse_loss_target=float(1.0 - reflected_energy),
+                    diffuse_loss_clamped=clamped,
+                )
             endpoint_admittance.append(float(normalized_admittance))
-            endpoint_properties.append(
-                {
-                    "frequency_hz": float(frequency_hz),
-                    "absorption": float(absorption),
-                    "transmission": float(transmission),
-                    "normalized_admittance": float(normalized_admittance),
-                }
-            )
+            endpoint["normalized_admittance"] = float(normalized_admittance)
+            endpoint_properties.append(endpoint)
         low_admittance, high_admittance = endpoint_admittance
         model = FirstOrderRelaxationAdmittance(
             normalized_admittance_infinite=high_admittance,
@@ -93,12 +166,36 @@ def material_absorption_relaxation_models(
             ),
             relaxation_frequency_hz=reference,
         )
+        if rir_algorithm == "v2":
+            material_centers = [
+                f for f in material.absorption.center_frequencies_hz
+                if low_frequency_hz < f < high_frequency_hz
+            ]
+            fit_frequencies = np.array([low_frequency_hz, *material_centers, high_frequency_hz])
+            fit_target = np.array([material.reflection_loss_at(f) for f in fit_frequencies])
+            model = _fit_diffuse_relaxation(model, fit_frequencies, fit_target)
         models[boundary] = model
         boundaries[boundary] = {
             "material_id": material.material_id,
             "endpoint_properties": endpoint_properties,
             "model": model.metadata(),
         }
+        if rir_algorithm == "v2":
+            frequencies = (250.0, 500.0, 1000.0, 2000.0, 4000.0)
+            losses = _diffuse_absorption(
+                np.array([model.normalized_admittance(f) for f in frequencies])
+            )
+            boundaries[boundary]["fitted_frequencies_hz"] = fit_frequencies.tolist()
+            boundaries[boundary]["diffuse_octave_loss"] = [
+                {
+                    "frequency_hz": frequency,
+                    "material_loss": min(
+                        1.0, material.absorption.at(frequency) + material.transmission.at(frequency)
+                    ),
+                    "continuous_model_loss": float(loss),
+                }
+                for frequency, loss in zip(frequencies, losses)
+            ]
     metadata = {
         "policy": "puresound.material_absorption_relaxation_prior.v1",
         "phase_evidence": (
@@ -107,6 +204,9 @@ def material_absorption_relaxation_models(
         "reference_frequency_hz": reference,
         "boundaries": boundaries,
     }
+    if rir_algorithm == "v2":
+        metadata["policy"] = "puresound.diffuse_absorption_relaxation_prior.v3"
+        metadata["phase_evidence"] = "passive_causal_one_pole_prior_from_diffuse_octave_losses"
     return models, metadata
 
 

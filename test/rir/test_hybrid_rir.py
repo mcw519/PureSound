@@ -9,6 +9,7 @@ import torch
 
 from puresound.audio.rir.bank.storage import write_hybrid_rir_dataset_item
 from puresound.audio.rir.contracts import HybridRIRConfig
+from puresound.audio.rir.path_events.directivity import orientation_forward_unit
 from puresound.audio.rir.render.crossover import (
     align_high_band_direct as _align_high_band_direct,
     clip_rir_before_physical_arrival as _clip_rir_before_physical_arrival,
@@ -48,6 +49,7 @@ from puresound.audio.rir.scene.sampling import (
     min_feasible_rt60 as _min_feasible_rt60,
     obstacle_floor_coverage as _obstacle_floor_coverage,
     sample_hybrid_rir_scene,
+    sample_source_in_horizontal_shell,
     upgrade_hybrid_scene_to_v2,
 )
 from puresound.audio.rir.physics.impedance.admittance import (
@@ -905,3 +907,223 @@ def test_band_alignment_and_clip_remove_only_energy_before_the_physical_arrival(
     clipped = _clip_rir_before_physical_arrival(low, same_distance, config)
     assert np.count_nonzero(clipped[:, :10]) == 0
     assert np.all(clipped[:, 10] == 2.0)
+
+
+def test_modal_ard_is_finite_at_corner_and_continuous_across_cell_edges():
+    parameters = SimpleNamespace(
+        c=343, delta_t=1 / 16000, number_of_samples=960,
+        spatial_samples_per_wave_length=2, max_simulation_frequency=1200,
+    )
+    center = 8 * 4 / 27
+    impulse = np.zeros(parameters.number_of_samples)
+    impulse[0] = 1
+    corner, left, right = _solve_modal_ard(
+        parameters, np.array([4.0, 4.0, 3.0]), np.array([2.24, 2.37, 1.34]),
+        np.array([[0.05, 0.05, 0.05], [center - 0.00005, 1.0, 1.0],
+                  [center + 0.00005, 1.0, 1.0]]),
+        impulse, np, None, rir_algorithm="v2",
+    )
+    assert np.all(np.isfinite(corner))
+    assert np.linalg.norm(corner) > 0
+    assert np.linalg.norm(left - right) < 0.01 * np.linalg.norm(left)
+
+
+def test_crossover_matches_identical_inputs_and_reports_phase_cancellation():
+    config = HybridRIRConfig(
+        sample_rate=16000, duration=0.25, crossover_hz=1000,
+        num_near_sources=1, num_far_sources=0, tail_fade_ms=0,
+        output_mode="calibrated", rir_algorithm="v2",
+    )
+    impulse = np.zeros((1, config.num_samples))
+    impulse[0, 100] = 1
+    reference = hybrid_crossover(impulse, impulse, replace(config, match_crossover_energy=False))
+    matched, metadata = _hybrid_crossover_with_metadata(impulse, impulse, config)
+    np.testing.assert_allclose(matched, reference, atol=1e-7)
+    assert metadata["low_band_gain_by_channel"] == pytest.approx([1.0])
+    assert metadata["interference_db_at_crossover_by_channel"] == pytest.approx([0.0])
+
+    _, delayed_meta = _hybrid_crossover_with_metadata(impulse, np.roll(impulse, 8, axis=-1), config)
+    assert delayed_meta["interference_db_at_crossover_by_channel"][0] < -60.0
+
+
+def test_modal_ard_matches_the_analytic_single_mode_impulse():
+    parameters = SimpleNamespace(
+        c=340, delta_t=1 / 1000, number_of_samples=64,
+        spatial_samples_per_wave_length=2, max_simulation_frequency=85,
+    )
+    # The y and z fundamentals are above the 500 Hz solver Nyquist limit.
+    room = np.array([2.0, 0.3, 0.25])
+    source = np.array([0.5, 0.15, 0.125])
+    mic = np.array([1.5, 0.15, 0.125])
+    response = _solve_modal_ard(
+        parameters, room, mic, source[None, :], np.array([1.0]), np, None,
+        rir_algorithm="v2",
+    )[0]
+    omega = 2 * np.pi * 85
+    time = np.arange(parameters.number_of_samples) * parameters.delta_t
+    coupling = 2 / np.prod(room) * np.cos(np.pi / 4) * np.cos(3 * np.pi / 4)
+    np.testing.assert_allclose(response, coupling * np.sin(omega * time) / omega, atol=1e-15)
+
+
+def test_modal_ard_excludes_cartesian_grid_corners_above_nyquist():
+    parameters = SimpleNamespace(
+        c=340, delta_t=1 / 500, number_of_samples=64,
+        spatial_samples_per_wave_length=2, max_simulation_frequency=240,
+    )
+    room = np.array([0.9, 0.9, 0.3])
+    source = np.array([0.2, 0.2, 0.15])
+    mic = np.array([0.6, 0.6, 0.15])
+    response = _solve_modal_ard(
+        parameters, room, mic, source[None, :], np.array([1.0]), np, None,
+        rir_algorithm="v2",
+    )[0]
+    # The two axial modes are retained. Their diagonal combination exceeds Nyquist.
+    omega = np.pi * parameters.c / room[0]
+    time = np.arange(parameters.number_of_samples) * parameters.delta_t
+    coupling = 4 / np.prod(room) * np.cos(np.pi * source[0] / room[0]) * np.cos(
+        np.pi * mic[0] / room[0]
+    )
+    np.testing.assert_allclose(response, coupling * np.sin(omega * time) / omega, atol=1e-15)
+
+
+@pytest.mark.parametrize("material_damping", [False, True])
+@pytest.mark.parametrize("velocity_impulse", [False, True])
+def test_shared_modal_projection_matches_the_pressure_capture_path(material_damping, velocity_impulse):
+    config = HybridRIRConfig(
+        room_dim_range=((5.0, 5.0), (4.0, 4.0), (3.0, 3.0)),
+        num_obstacles_range=(0, 0),
+    )
+    scene = sample_hybrid_rir_scene(config, seed=4)
+    material_scene = upgrade_hybrid_scene_to_v2(scene, seed=4) if material_damping else None
+    parameters = SimpleNamespace(
+        c=343, delta_t=1 / 8000, number_of_samples=1601 if velocity_impulse else 257,
+        spatial_samples_per_wave_length=2, max_simulation_frequency=1000,
+    )
+    kwargs = {
+        "sim_param": parameters,
+        "room_dim": np.asarray(scene.room_dim),
+        "mic_pos": np.asarray(scene.mic_pos),
+        "source_positions": np.asarray(scene.source_pos),
+        "impulse": np.array([1.0]) if velocity_impulse else np.r_[1.0, np.zeros(12), -0.1],
+        "xp": np,
+        "cp": None,
+        "material_scene": material_scene,
+        "rir_algorithm": "v2",
+    }
+    independent = _solve_modal_ard(**kwargs, field_capture={"max_frames": 2})
+    shared = _solve_modal_ard(**kwargs)
+    np.testing.assert_allclose(shared, independent, rtol=2e-10, atol=2e-12)
+
+
+def test_surface_placements_put_the_microphone_by_a_table_wall_or_ceiling():
+    base = HybridRIRConfig()
+    low, high = base.mic_surface_offset_range
+    for kind in ("table", "wall", "ceiling"):
+        config = replace(base, mic_placement_weights=((kind, 1.0),))
+        if kind == "ceiling":
+            config = replace(config, near_distance_range=(1.0, 2.0))
+        for seed in range(12):
+            scene = sample_hybrid_rir_scene(config, seed=seed)
+            mic, room = np.asarray(scene.mic_pos), np.asarray(scene.room_dim)
+            if kind == "table":
+                table, *others = scene.obstacles
+                assert table.material == "table" and table.contains_xy(mic)
+                assert not any(
+                    _polygons_overlap(np.asarray(other.footprint), np.asarray(table.footprint))
+                    for other in others
+                )
+                gap = mic[2] - table.z_max
+            elif kind == "wall":
+                gap = min(mic[0], mic[1], room[0] - mic[0], room[1] - mic[1])
+            else:
+                gap = room[2] - mic[2]
+                near = np.linalg.norm(np.asarray(scene.source_pos[:2]) - mic, axis=1)
+                assert np.all((near >= 1.0) & (near <= 2.0))
+                assert len({tuple(point) for point in scene.source_pos}) == 5
+            assert low - 1e-9 <= gap <= high + 1e-9
+
+    # Talkers 0.35-0.95 m away do not fit under a 3.4 m ceiling. The sampler
+    # used to put them all on one point below the microphone, out of range.
+    tall = replace(
+        base,
+        rir_algorithm="v2",
+        mic_placement_weights=(("ceiling", 1.0),),
+        room_dim_range=((5.0, 5.0), (5.0, 5.0), (3.4, 3.4)),
+    )
+    with pytest.raises(ValueError, match="no source within 0.95 m"):
+        sample_hybrid_rir_scene(tall, seed=0)
+
+    # A gap just short of the range leaves a thin cap below the microphone;
+    # every talker still gets its own point in it. A gap equal to it does not.
+    room, heights, rng = np.array([5.0, 5.0, 3.4]), (1.0, 1.8), np.random.default_rng(0)
+    below = np.array([2.5, 2.5, 2.75 - 1e-9])  # 2.75 - 1.8 == 0.95 exactly
+    talkers = [
+        sample_source_in_horizontal_shell(room, below, 0.35, 0.95, 0.5, heights, rng, rir_algorithm="v2")
+        for _ in range(5)
+    ]
+    assert len({tuple(point) for point in talkers}) == 5
+    assert np.all(np.linalg.norm(np.asarray(talkers) - below, axis=1) <= 0.95 + 1e-12)
+    with pytest.raises(ValueError, match="no source within 0.95 m"):
+        sample_source_in_horizontal_shell(
+            room, np.array([2.5, 2.5, 2.75]), 0.35, 0.95, 0.5, heights, rng, rir_algorithm="v2"
+        )
+
+    # A free-only configuration draws nothing for the placement.
+    assert sample_hybrid_rir_scene(base, seed=3) == sample_hybrid_rir_scene(
+        replace(base, mic_surface_offset_range=(0.02, 0.05)), seed=3
+    )
+    assert "mic_placement_weights" not in base.serialized_fields()
+    with pytest.raises(ValueError, match="mic_placement_weights"):
+        replace(base, mic_placement_weights=(("desk", 1.0),))
+
+
+@pytest.mark.parametrize("maximum_distance", [0.9, 1.0])
+def test_legacy_sampling_preserves_the_vertical_fallback(maximum_distance):
+    config = HybridRIRConfig(
+        room_dim_range=((4.0, 4.0), (4.0, 4.0), (3.0, 3.0)),
+        mic_height_range=(2.5, 2.5),
+        speech_source_height_range=(1.0, 1.5),
+        near_distance_range=(0.4, maximum_distance),
+        num_near_sources=1,
+        num_far_sources=0,
+    )
+    scene = sample_hybrid_rir_scene(config, seed=6172)
+    np.testing.assert_array_equal(scene.source_pos, [[*scene.mic_pos[:2], 1.5]])
+    with pytest.raises(ValueError, match="no source within"):
+        sample_hybrid_rir_scene(replace(config, rir_algorithm="v2"), seed=6172)
+
+
+def test_close_talkers_face_the_microphone_and_the_rest_of_the_scene_is_unchanged():
+    config = HybridRIRConfig(
+        near_distance_range=(0.05, 0.30),
+        mic_height_range=(1.1, 1.8),
+        speech_source_height_range=(1.1, 1.8),
+    )
+
+    def without_orientation(scene):
+        return replace(
+            scene,
+            sources=[
+                replace(source, pose=replace(source.pose, orientation_ypr_deg=[0.0, 0.0, 0.0]))
+                for source in scene.sources
+            ],
+        )
+
+    off_axis = []
+    for seed in range(40):
+        geometry = sample_hybrid_rir_scene(config, seed=seed)
+        random = upgrade_hybrid_scene_to_v2(geometry, seed=seed)
+        facing = upgrade_hybrid_scene_to_v2(geometry, seed=seed, source_facing=(0.35, 45.0))
+        assert without_orientation(facing) == without_orientation(random)
+        for before, after in zip(random.sources, facing.sources):
+            toward = np.asarray(geometry.mic_pos) - np.asarray(after.pose.position_m)
+            distance = np.linalg.norm(toward)
+            if distance >= 0.35:
+                assert after.pose.orientation_ypr_deg == before.pose.orientation_ypr_deg
+                continue
+            cosine = orientation_forward_unit(after.pose.orientation_ypr_deg) @ toward / distance
+            off_axis.append(np.degrees(np.arccos(np.clip(cosine, -1.0, 1.0))))
+    off_axis = np.asarray(off_axis)
+    assert off_axis.size == 80 and off_axis.max() <= 45.0 + 1e-6
+    # Uniform over the cone: half the solid angle lies beyond acos((1 + cos 45°) / 2).
+    assert abs(np.median(off_axis) - 31.4) < 5.0

@@ -20,6 +20,7 @@ report = analyze_rir(
     octave_centers_hz=DEFAULT_OCTAVE_CENTERS_HZ,
     noise_compensation=True,            # Lundeby-corrected Schroeder curve
     echo_density=True,
+    rir_algorithm="v2",                 # "v2" enforces 10 dB post-fit tail headroom
 )
 report["t20"]["rt60_s"], report["drr_db"], report["octave_bands"]["1000"]["t20_s"]
 ```
@@ -43,7 +44,7 @@ Hybrid-renderer metadata passes the geometric arrival `round(d / c · fs)`.
 | C50, C80 | `clarity_db` | Same form with the boundary at 50 or 80 ms after `n_d` |
 | Schroeder decay | `schroeder_decay_db` | `10 log10(∫_t^∞ h² / ∫_0^∞ h²)` from `n_d`, floored at −120 dB |
 | Noise-compensated decay | `noise_compensated_schroeder_decay_db` | Schroeder integral truncated at the Lundeby intersection with the expected noise energy subtracted, kept monotonic; falls back to the raw curve when no reliable floor is found |
-| EDT / T20 / T30 | `estimate_decay_time` → `DecayEstimate` | Least-squares line on the decay curve over 0…−10, −5…−25, −5…−35 dB; `RT60 = −60 / slope`; needs ≥ 8 points spanning ≥ 10 ms |
+| EDT / T20 / T30 | `estimate_decay_time` → `DecayEstimate` | Least-squares line on the decay curve over 0…−10, −5…−25, −5…−35 dB; `RT60 = −60 / slope`; needs ≥ 8 points spanning ≥ 10 ms. With `rir_algorithm="v2"`, the remaining recorded tail after the fit endpoint must cover at least `10 dB` at the fitted slope (`remaining_s * (-slope) >= 10`) so finite-truncation roll-off cannot pass as a valid RT60 |
 | Noise floor | `estimate_noise_floor_lundeby` → `NoiseFloorEstimate` | Lundeby iteration on 10 ms block energies: tail floor, decay fit above it, intersection, refine |
 | Spectral tilt | `spectral_tilt_db_per_octave` | Least-squares slope of `20 log10 |H(f)|` against `log2 f`, 200 Hz – 4 kHz |
 | Octave bands | `octave_band_rir`, `valid_octave_centers` | Causal fourth-order Butterworth band-pass over `[f_c/√2, f_c·√2]`; centers whose upper edge exceeds 0.99 × Nyquist are dropped |

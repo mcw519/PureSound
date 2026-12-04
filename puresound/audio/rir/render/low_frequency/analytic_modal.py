@@ -81,6 +81,7 @@ class AnalyticModalLowFrequencyBackend:
                 omega_rad_s=2.0 * math.pi * mode_frequencies,
                 sound_speed=float(config.sound_speed),
                 loss_scale=float(self.material_modal_loss_scale),
+                rir_algorithm=config.rir_algorithm,
             )
         else:
             mode_gamma = np.full(len(modes), 1.0 / tau, dtype=np.float64)

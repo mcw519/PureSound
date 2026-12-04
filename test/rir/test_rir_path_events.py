@@ -1,3 +1,4 @@
+import itertools
 from dataclasses import replace
 
 import numpy as np
@@ -18,6 +19,10 @@ from puresound.audio.rir.path_events import (
     locally_reacting_reflection_coefficient,
     render_path_events,
     segment_intersects_scene_object,
+)
+from puresound.audio.rir.path_events.geometry import (
+    nearest_shoebox_image_distance,
+    shoebox_first_image_above_order_distance,
 )
 from puresound.audio.rir.scene.schema import MaterialSpectrum, Pose, SceneObject
 
@@ -458,6 +463,19 @@ def test_shoebox_enumerates_the_image_lattice_with_exact_folded_paths(
 
         assert event.distance_m == pytest.approx(expected_distance, abs=1e-12)
         assert folded_distance == pytest.approx(expected_distance, abs=1e-12)
+
+
+def test_no_image_above_max_order_comes_closer_than_the_next_order_shell():
+    rng = np.random.default_rng(3)
+    for _ in range(20):
+        dimensions = rng.uniform([2.0, 2.0, 2.0], [9.0, 7.0, 4.0])
+        source, receiver = (rng.uniform(0.02, 0.98, 3) * dimensions for _ in range(2))
+        order = int(rng.integers(0, 6))
+        axis = np.arange(-order - 3, order + 4)
+        above = np.array([n for n in itertools.product(axis, axis, axis) if order < np.abs(n).sum() <= order + 3])
+        assert shoebox_first_image_above_order_distance(dimensions, source, receiver, order) == (
+            nearest_shoebox_image_distance(dimensions, source, receiver, above)
+        )
 
 
 def test_source_receiver_swap_reverses_every_ordered_path():

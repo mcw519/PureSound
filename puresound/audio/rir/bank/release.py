@@ -25,6 +25,7 @@ from puresound.audio.rir.bank.schema import (
     write_split_indexes,
 )
 from puresound.audio.rir.bank.qc import (
+    DEFAULT_QC_SUMMARY_NAME,
     RIRBankQCPolicy,
     audit_rir_bank_qc_release,
     run_rir_bank_qc,
@@ -511,6 +512,13 @@ def _completed_items(manifest: RIRBankManifest) -> tuple[RIRBankItem, ...]:
     return tuple(item for item in manifest.items if item.qc_status == "pass")
 
 
+def _read_qc_policy(bank_root: Path) -> RIRBankQCPolicy | None:
+    summary = bank_root / DEFAULT_QC_SUMMARY_NAME
+    if not summary.is_file():
+        return None
+    return RIRBankQCPolicy.from_dict(json.loads(summary.read_text(encoding="utf-8"))["policy"])
+
+
 def _materialize_peak_normalized_bank(
     source_root: Path,
     output_root: Path,
@@ -605,7 +613,7 @@ def _materialize_peak_normalized_bank(
         split_indexes=split_indexes,
     ).with_content_sha256()
     _atomic_json(output_root / "rir_bank_manifest.json", manifest.to_dict())
-    run_rir_bank_qc(output_root, workers=qc_workers)
+    run_rir_bank_qc(output_root, policy=_read_qc_policy(source_root), workers=qc_workers)
     return RIRBankManifest.from_json(
         (output_root / "rir_bank_manifest.json").read_text(encoding="utf-8")
     )
@@ -803,6 +811,8 @@ def prune_bank_to_qc_passed(
     temporary = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
     temporary.write_text(pruned.to_json() + "\n", encoding="utf-8")
     temporary.replace(manifest_path)
+    if qc_policy is None:
+        qc_policy = _read_qc_policy(source)
     summary = run_rir_bank_qc(output, policy=qc_policy, workers=int(qc_workers))
     audit = audit_rir_bank_qc_release(output)
     return {

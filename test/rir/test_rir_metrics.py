@@ -342,3 +342,11 @@ def test_diffuse_field_coherence_target_pair_analysis_and_input_validation():
     )
     assert short["valid"] is False
     assert short["reason"] == "insufficient_late_samples"
+
+
+def test_t20_requires_recorded_decay_beyond_the_fit():
+    rate = 16000
+    truncated = _exponential_decay(rate, 1.6, duration_s=0.4)
+    assert estimate_decay_time(truncated, rate, -5.0, -25.0) is not None
+    assert estimate_decay_time(truncated, rate, -5.0, -25.0, rir_algorithm="v2") is None
+    assert analyze_rir(truncated, rate, rir_algorithm="v2")["t20"] is None

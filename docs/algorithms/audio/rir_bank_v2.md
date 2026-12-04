@@ -2,212 +2,210 @@
 
 繁體中文版本：[rir_bank_v2.zh-TW.md](rir_bank_v2.zh-TW.md)
 
-This page is the authoritative description of the RIR bank format (the "M6"
-bank; manifest schema `puresound.rir_bank.v2`): how a bank is laid out, split,
-checked, released and promoted. How a training job reads a released bank is in
-[bank loaders](rir_bank.md).
+Authoritative specification for the RIR bank format (manifest schema
+`puresound.rir_bank.v2`): directory layout, room-disjoint splitting,
+deterministic generation, per-item quality control (QC), release packaging,
+measured-RIR ingestion, and production promotion. For training-side reading, see
+[RIR bank loaders](rir_bank.md); for CLI invocations, see the
+[RIR generation guide](../../../egs/rir_generation/README.md).
 
-A directory of WAV files cannot guarantee that train and test rooms never mix,
-that an item is the one that was generated, or that it passed any check. The
-bank format makes each of those a hash-verified, fail-closed property of the
-bank itself.
+Every invariant—that train and test rooms never mix, that an item matches its
+rendered bytes, and that failed items never enter training—is hash-verified and
+fail-closed inside the manifest and release files.
 
-## Layout
+## Directory layout
 
 ```text
 <bank>/
-├── rir_bank_manifest.json         # the source of truth
-├── rir_bank_generation_audit.json # generation run record
-├── rir_bank_qc_summary.json       # after QC
+├── rir_bank_manifest.json              # Canonical manifest and SHA-256 index
+├── rir_bank_generation_audit.json      # Generation run summary
+├── rir_bank_qc_summary.json            # Policy and pass/quarantine counts
 ├── indexes/{train,validation,test}.jsonl
-├── qc/items/<item_id>.json        # one QC report per item
-├── qc/candidate_indexes/{split}.jsonl
-├── qc/quarantine/index.jsonl
-└── room_000000/room_000000_000000.{wav,json}   # 32-bit float WAV + sidecar
+├── qc/items/<item_id>.json             # Per-item QC report
+├── qc/candidate_indexes/{split}.jsonl  # QC-passing items per split
+├── qc/quarantine/index.jsonl           # Quarantined items and failure reasons
+└── room_000000/room_000000_000000.{wav,json}
 ```
+
+Each item is a 32-bit float WAV plus a same-stem JSON sidecar. Hashes use
+canonical JSON (sorted keys, `allow_nan=False`) and
+`canonicalize_float_wav_header` so identical payloads yield identical digests.
 
 ## Manifest
 
-`RIRBankManifest` holds:
+`RIRBankManifest` records:
 
 | Field | Content |
 |---|---|
-| `bank_id`, `release_status` | Identity; status `draft`, `candidate` or `production` |
-| `split_policy` | `BankSplitPolicy`: policy id, seed, split fractions |
-| `generator` | `BankGeneratorProvenance`: generator id and version, `code_revision`, `config_sha256`, `task_plan_sha256`, seed |
-| `renderer_profiles` | `BankRendererProfile`: low and high backend, scene schema, renderer config hash, `evidence_tier` (`development`, `empirical_candidate`, `production_approved`), optional calibration, residual and approval report hashes |
-| `items` | `RIRBankItem` per item (below) |
-| `split_indexes` | Path, SHA-256 and count of each split's JSONL index |
-| `manifest_sha256` | SHA-256 of the canonical JSON of everything else |
+| `bank_id`, `release_status` | Bank identifier and status (`"draft"`, `"candidate"`, or `"production"`) |
+| `split_policy` | `BankSplitPolicy`: policy ID, seed, split fractions |
+| `generator` | `BankGeneratorProvenance`: generator ID/version, `code_revision`, `config_sha256`, `task_plan_sha256`, seed |
+| `renderer_profiles` | `BankRendererProfile`: low/high backends, scene schema, renderer config hash, `evidence_tier` (`"development"`, `"empirical_candidate"`, `"production_approved"`), optional approval/calibration hashes |
+| `items` | One `RIRBankItem` per item (`item_id`, `room_id`, `acoustic_space_id`, `scene_id`, `split`, `generation_seed`, `origin`, `renderer_profile_id`, `signal_variant`, `level_policy`, WAV/JSON paths and SHA-256, `scene_sha256`, audio header, `qc_status`, report path/SHA-256) |
+| `split_indexes` | Path, SHA-256, and item count per split JSONL |
+| `manifest_sha256` | SHA-256 over the canonical JSON of all fields above |
 
-Each `RIRBankItem` records `item_id`, `room_id`, `acoustic_space_id`,
-`scene_id`, `split`, `generation_seed`, `origin` (`synthetic`, `real`, `mixed`),
-`renderer_profile_id`, `signal_variant` (`physical`, `physical_residual`,
-`measured`), `level_policy` (`calibrated`, `peak_normalized`,
-`native_measured`), the WAV and JSON paths with their SHA-256, the SHA-256 of
-the canonical scene, the audio header (rate, channels, frames) and its QC status
-(`pending`, `pass`, `fail`) with the report path and hash.
+## Room-disjoint splits
 
-Hashes use canonical JSON (sorted keys, no NaN) and
-`canonicalize_float_wav_header` so that the same content always produces the
-same bytes.
-
-## Splits
-
-Splits are assigned per **acoustic space**, not per item
-(`puresound.m6_split.sha256_acoustic_space.v1`):
+Splits are assigned deterministically per **acoustic space** rather than per
+item (`puresound.m6_split.sha256_acoustic_space.v1`):
 
 ```text
 u = int(SHA-256(policy_id ‖ seed ‖ acoustic_space_id)[:8]) / 2^64
 split = train if u < f_train; validation if u < f_train + f_val; else test
 ```
 
-Default fractions are 0.8 / 0.1 / 0.1. For a synthetic room the acoustic space
-id hashes the room-level scene — dimensions, surfaces, materials, environment,
-objects — and excludes source and receiver placement, so every item rendered in
-one room lands in one split. The assignment depends only on the id, not on item
-order or bank size. Generation refuses a task plan that leaves any split empty.
+Default fractions are `0.8 / 0.1 / 0.1`. For synthetic rooms, `acoustic_space_id`
+hashes room-level properties (dimensions, surfaces, materials, environment,
+objects) while excluding source/receiver positions, guaranteeing that all RIRs
+from one room land in the same split regardless of bank size or item ordering.
+Manifest creation refuses any plan that leaves a split empty.
 
-`audit_rir_bank_manifest` verifies the manifest hash, that every split is
-non-empty, that each assignment matches the policy, that acoustic spaces and
-room ids are split-disjoint, that every asset exists and matches its hash and
-header, that sidecar identity and scene hash match, that the split indexes
-match the items, that the task-plan hash matches, and that a `production`
-status is backed by approved renderer profiles, passing QC and a pinned
-(non-dirty) code revision.
+`audit_rir_bank_manifest` verifies the manifest digest, non-empty splits, split
+assignment consistency, room/acoustic-space disjointness across splits, asset
+existence/hashes/headers, sidecar scene hashes, task-plan digests, and
+(for `"production"`) approved renderer profiles, passing QC, and a clean code
+revision.
 
-## Generation
+## Generation and duration planning
 
-`generate_hybrid_rir.py --emit-m6-manifest` writes the manifest, split indexes
-and generation audit after all items; `generate_m6_bank.py` wraps generation,
-QC and release packaging in one command. Every content-producing option
-(backends, scene version, rate, duration, seeds, ranges) enters the config hash,
-so changing one produces a different bank. With the same arguments two fresh
-runs produce the same `manifest_sha256`.
+- `generate_hybrid_rir.py --emit-m6-manifest` emits and audits the manifest,
+  split indexes, and generation audit; `generate_m6_bank.py` runs generation,
+  QC, and release packaging in one step. Every content-affecting flag enters
+  `config_sha256`, so identical arguments reproduce identical manifests.
+- **Per-scene duration planning (`--rir-algorithm v2`).** When generating `v2`
+  banks, `--duration` acts as a per-scene **minimum**. Each task budgets:
+  `latest_direct_s + (50 / 60) × longest_predicted_rt60_s + tail_fade_ms`,
+  where `longest_predicted_rt60_s` takes the maximum over valid octave bands
+  (and, for `*-material` low backends, the longest finite modal RT60). The
+  `50 dB` budget covers the `-35 dB` endpoint of T30, `10 dB` of post-fit
+  recorded-tail headroom required by `v2` QC, and `5 dB` of decay-curvature
+  headroom.
+- **Resume safety.** `--resume` skips an existing item only when its task
+  identity, WAV/JSON hashes, scene hash, and audio header match the current plan,
+  and raises an error if the directory contains items rendered under a different
+  `rir_algorithm` or `rir_v2_render_revision`.
 
-Resume re-uses an item only when its recorded task identity, WAV hash, scene
-hash and audio header all match the current plan; a missing or modified item is
-regenerated. A changed renderer, revision, duration or other generating input
-cannot be mixed into an existing bank.
-
-## Quality control
+## Item quality control (QC)
 
 `run_rir_bank_qc` evaluates every item under `RIRBankQCPolicy`
-(`puresound.rir_bank_qc.physical.v1`) and writes one report per item. Each check
-has one of four states:
+(`puresound.rir_bank_qc.physical.v1` for `legacy`, `puresound.rir_bank_qc.physical.v2`
+for `v2`) and classifies each gate as `pass`, `fail` (quarantined),
+`not_evaluable`, or `not_applicable`:
 
-| State | Meaning |
-|---|---|
-| `pass` | Measurable and within its bound |
-| `fail` | A hard invariant is violated; with severity `quarantine`, the item is quarantined |
-| `not_evaluable` | The signal or metadata cannot support a reliable estimate |
-| `not_applicable` | The check does not apply to this item |
+- **Structural checks:** asset existence and SHA-256 match; JSON readability,
+  identity, and `scene_sha256`; audio readability, shape, finiteness, and
+  minimum energy; level-policy peak bound (`|peak| ≤ 1` for `peak_normalized`
+  and `native_measured`; finite peak for `calibrated`); complete unique
+  `channel_map`; physical sound speed.
+- **Per-channel physical checks:**
+  - `prearrival_energy`: no energy above `maximum_prearrival_relative_peak`
+    (`1e-7`) before `floor(d / c · fs)`;
+  - `direct_arrival_timing`: detected onset within `1 ms` of `d / c`;
+  - `insufficient_tail_energy`: sufficient energy after `50 ms`;
+  - `implausible_spectral_tilt`: slope within `±18 dB/octave`;
+  - `implausible_t20`: extrapolated RT60 inside `[0.02, 20]` s, decay fit
+    `R² ≥ 0.70`, and required channel/octave coverage (`v2` also enforces
+    `10 dB` of recorded tail headroom beyond the T20/T30 fit endpoint);
+  - `insufficient_late_echo_density`: Abel normalized echo density `≥ 0.40`.
+- **Informational:** near/far DRR gap; `spatial_pair_metrics` is marked
+  `not_applicable` because bank channels are independent source positions rather
+  than synchronized receiver arrays.
 
-Missing evidence is never turned into a pass or a fail.
+Peak-normalized release variants automatically reuse the source bank's recorded
+QC policy.
 
-**Structural checks:** assets exist and match their hashes; metadata readable;
-identity and scene hash match; audio readable, of the declared shape, finite and
-non-silent; the peak obeys the level policy (`peak_normalized` and
-`native_measured` require `|peak| ≤ 1`, `calibrated` only a finite peak); the
-channel map covers every channel exactly once; the sound speed is physical.
-
-**Per-channel physical checks** (a failure quarantines the item):
-`prearrival_energy` (energy before `floor(d / c · fs)` above
-`maximum_prearrival_relative_peak` of the peak), `direct_arrival_timing`
-(detected direct path within 1 ms of `d / c`), `insufficient_tail_energy`
-(after 50 ms), `implausible_spectral_tilt` (beyond ±18 dB/octave),
-`implausible_t20` (RT60 outside 0.02–20 s), decay fit R² ≥ 0.70 and decay
-coverage, octave decay coverage, and late echo density ≥ 0.4.
-
-**Informational:** the near/far DRR relationship, and spatial pair metrics,
-which are `not_applicable` because the channels of a bank item are separate
-source-to-microphone paths, not synchronized receivers.
-
-QC writes `qc/candidate_indexes/` (passing items per split) and
-`qc/quarantine/index.jsonl`, updates each item's status and report hash in the
-manifest, and stores the policy with its content hash, so a threshold change
-produces distinguishable evidence. Failed items never enter a release index.
-
-## Release
+## Release packaging
 
 `build_m6_variant_release(source_bank, output, measured_bank_root=None, ...)`
-builds an immutable release (`rir_bank_release.json`, schema
-`puresound.rir_bank_release.v1`) from a QC'd bank. It refuses to write into an
-existing directory.
+writes an immutable release (`rir_bank_release.json`, schema
+`puresound.rir_bank_release.v1`) into a fresh directory:
 
 | Variant | Content |
 |---|---|
-| `synthetic_calibrated` | Copy of the QC'd bank (`variants/calibrated/`) |
-| `synthetic_peak_normalized` | Same items, one common gain per item to peak 0.98 (`variants/peak_normalized/`) |
-| `measured_native` | A QC-passed measured bank, when supplied (`variants/measured_native/`) |
+| `synthetic_calibrated` | Copy of the QC'd synthetic bank (`variants/calibrated/`) |
+| `synthetic_peak_normalized` | Same items scaled per item by one common factor so `max |h| = 0.98` (`variants/peak_normalized/`) |
+| `measured_native` | QC-passed measured bank when provided (`variants/measured_native/`) |
 
-| Recipe | Variants | Origin weights |
+| Recipe | Variants | Default origin weights |
 |---|---|---|
-| `synthetic_calibrated` | calibrated | synthetic 1.0 |
-| `synthetic_peak_normalized` | peak-normalized | synthetic 1.0 |
-| `real_native` | measured | real 1.0 |
-| `mixed_calibrated_real` | calibrated + measured | synthetic 0.5, real 0.5 by default |
+| `synthetic_calibrated` | `synthetic_calibrated` | `synthetic: 1.0` |
+| `synthetic_peak_normalized` | `synthetic_peak_normalized` | `synthetic: 1.0` |
+| `real_native` | `measured_native` | `real: 1.0` |
+| `mixed_calibrated_real` | `synthetic_calibrated` + `measured_native` | `synthetic: 0.5`, `real: 0.5` |
 
-Without a measured bank, `real_native` and `mixed_calibrated_real` are written
-as `blocked` with the reason. Each ready recipe has per-split indexes under
-`recipes/<recipe_id>/`, and each variant a `distribution.json` of its acoustic
-statistics. Origin stays visible per item rather than being merged into an
-unlabelled directory. `audit_m6_variant_release` re-derives every child variant
-from its parent and caches its verdict beside the release
+Without `measured_bank_root`, `real_native` and `mixed_calibrated_real` are
+recorded as `blocked`. `audit_m6_variant_release` re-derives child variants from
+their parents and caches its result beside the release
 (`.m6_release_audit_cache.json`).
 
-## Measured RIRs
+## Measured RIR ingestion
 
-`bank/measured_ingest.py` (`build_measured_m6_bank`) turns published measured
-RIRs into a `measured` bank. Published corpora reference time to the direct
-arrival, while the bank defines `t = 0` as the emission instant, so raw corpora
-fail `prearrival_energy`. The ingest re-inserts the propagation delay without
-modifying the response
-(`puresound.measured_time_origin.iso3382_onset_to_geometric_arrival.v1`):
+`bank/measured_ingest.py` (`build_measured_m6_bank`) ingests published measured
+RIRs whose raw time origin sits at the direct arrival (`t = 0` at onset rather
+than emission). Under `puresound.measured_time_origin.iso3382_onset_to_geometric_arrival.v1`:
 
-1. Find the ISO 3382-1 onset: the first sample above 20 dB below the peak that
-   also clears the noise floor by 20 dB.
-2. Shift the channel so the onset lands on `floor(d / c · fs)` for the
-   published source–receiver distance, and mute the region before it.
-3. Reject the channel instead of repairing it when a distinct earlier arrival
-   precedes the onset (`earlier_arrival`), when muting would remove more than
-   1 % of the energy (`removed_energy`), or when the shift is implausible
-   (`implausible_shift`). One rejected channel rejects the item.
+1. Locate the ISO 3382-1 onset (first sample within `20 dB` of peak and `20 dB`
+   above the noise floor).
+2. Shift the waveform so onset lands at `floor(d / c · fs)` (plus a short fade
+   margin) and mute samples before the geometric arrival.
+3. Reject channels with distinct `earlier_arrival` above noise, `removed_energy`
+   exceeding 1%, `weak_direct_path`, or `implausible_shift`. Any rejected
+   channel rejects the item.
 
-Corpora that publish no environment get an assumed 20 °C, 50 % RH, recorded in
-each item's scene so QC recomputes the arrival from the same sound speed. The
-aligned items then pass through the same QC as synthetic items. Use measured
-data only where its license and provenance allow derived training use.
+Corpora without published temperature/humidity receive `20 °C / 50 % RH`
+(`sound_speed_m_s` recorded in `scene.environment`) and go through the same QC
+gates as synthetic banks.
 
-## Production promotion
+## Measured acceptance and production promotion
 
-A technically valid bank is a `candidate`. Promotion needs evidence that unit
-tests cannot provide, collected by `evaluate_m6_release` and certified by
-`build_m6_production_decision` (`rir_bank_production_decision.json`):
+A technically valid bank is a `candidate`. Promotion to `production`
+(`evaluate_m6_release` + `build_m6_production_decision`) requires:
 
-- controlled listening at the `empirical` tier with at least
-  `MINIMUM_EMPIRICAL_PARTICIPANTS` (20) participants, hidden references and
-  degraded anchors; a run without listeners is a `contract_fixture` and does
-  not count;
-- room-disjoint downstream training and evaluation;
-- renderer profiles approved (`production_approved`) before QC, since the QC
-  summary is bound to the manifest hash;
-- all four recipes ready, all variant items passing QC, pinned revisions;
-- acoustics, ML and release sign-offs and an auditable evidence bundle.
+1. **Controlled listening** at the `empirical` tier (`≥ 20` human participants,
+   hidden references and degraded anchors; runs without human responses stay
+   `contract_fixture` and do not qualify).
+2. **Room-disjoint downstream training and evaluation.**
+3. **Held-out measured-room acceptance (`compare_bank_to_measured_reference`).**
+   Passed via `--acceptance-reference-bank` (whose acoustic spaces must not
+   appear in any release variant). Comparisons operate on **per-room medians**
+   (so multiple channels in one room are not double-counted) over synthetic rooms
+   overlapping the measured range (`volume_m3` within `1.5×`, mid-band T20
+   within `1.25×`). Four gates are evaluated across the `250, 500, 1000, 2000 Hz`
+   octave bands (and distance bins normalized by Sabine critical distance
+   $r_c = \sqrt{24\ln(10)\,V / (16\pi \cdot 343 \cdot T_{20})}$):
+   - *Band reverberation time:* T20 ratios `250/1000`, `500/1000`, `2000/1000`
+     (±15% tolerance).
+   - *Direct and clarity vs distance:* per-octave diffuse-field residuals
+     `DRR + 20 log10(d / r_c)` (±3 dB) and Barron–Lee clarity residual
+     `C50 − 10 log10(((d / r_c)^(-2) + 1 − e^(-6 ln(10)·0.05/T20)) / e^(-6 ln(10)·0.05/T20))`
+     (±2 dB).
+   - *Decay curve shape:* `T30 / T20 − 1` (±0.05) and `EDT / T20` (±15%).
+   - *Early reflection structure:* `mixing_time_ms / sqrt(volume_m3)` and
+     `late_normalized_echo_density` (±25%).
 
-The certificate is validated against the immutable release; a loader with
-`require_production=True` refuses a release without a valid, approved
-certificate. Do not bypass missing evidence or relabel a development profile to
-satisfy a production flag.
+   Each observable cell passes when the 95% bootstrap confidence interval of the
+   room-median difference lies inside tolerance and fails if the interval lies
+   outside or significantly more measured rooms fall outside the synthetic 95%
+   range (beyond tolerance) than chance allows. Cells with fewer than 3 measured
+   or 5 synthetic rooms are `not_evaluable`. All four gates must pass.
+4. **Approved renderer profiles (`production_approved`)** stamped before QC,
+   all four recipes ready, pinned code revisions, and signed acoustics/ML/release
+   evidence bundle.
 
-## Release checklist
+`PreGeneratedReleaseBank(..., require_production=True)` refuses any release
+without a valid, approved certificate.
 
-1. Generate or resume with a pinned recipe and a clean code revision.
-2. Run the manifest audit and QC.
-3. Build the release from the QC'd bank (and the pruned measured bank, if any).
-4. Audit licenses and provenance of measured sources.
-5. Record empirical evidence separately from implementation tests.
-6. Load every published split from the final release before training on it.
+## Release workflow
 
-Commands for each step are in the
+1. Generate (or resume) a bank from a pinned recipe on a clean git revision.
+2. Audit the manifest and run item QC.
+3. Build the release from the QC'd synthetic bank (and pruned measured bank).
+4. Verify third-party licenses and provenance for any measured corpora.
+5. Collect empirical listening, downstream, and held-out measured acceptance
+   evidence.
+6. Always load training, validation, and test splits from the published
+   release or split views—never from an unsplit directory.
+
+Commands for each step live in the
 [RIR generation guide](../../../egs/rir_generation/README.md).

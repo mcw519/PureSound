@@ -2,91 +2,121 @@
 
 English: [`README.md`](README.md)
 
-這個目錄放置近距／遠距語音增強所使用的房間脈衝響應（RIR）工具。
-推薦的訓練資料流程是 M6 入口：一個指令串起**確定性生成、逐項 QC 與
-release 封裝**。
+本目錄提供近距／遠距語音增強所需的房間脈衝響應（RIR）生成、稽核、檢視與發佈工具。
+演算法與架構細節見 [`docs/algorithms/audio/rir_realism_algorithm.zh-TW.md`](../../docs/algorithms/audio/rir_realism_algorithm.zh-TW.md)。
 
-本 README 只寫**使用方式**。演算法與代碼的對應見
-[`docs/algorithms/audio/rir_realism_algorithm.zh-TW.md`](../../docs/algorithms/audio/rir_realism_algorithm.zh-TW.md)；
-實驗紀錄、審查結論與計畫保留於內部。
+> **執行環境：** 請從 repo 根目錄以 `PYTHONPATH=. .venv/bin/python`（或
+> `uv run python`）執行，確保已安裝套件與原生擴充 ABI 一致。
 
-> **一律用 `.venv/bin/python`**（或已安裝 `pyroomacoustics`/`rir_generator`
-> 且 numpy ABI 相符的環境）。用錯直譯器會產生看起來像程式 bug 的
-> collection error 與 validator 失敗。
+## 單一 bank item 的格式
 
-## 一個 item 是什麼
+每個項目包含一個五聲道 32-bit float WAV 與同名 JSON sidecar：
 
-五聲道 RIR WAV + 同名 JSON sidecar：
-
-| Channel | Source | 預期距離 |
+| 聲道 | 標籤 | 預設距離範圍 |
 |---:|---|---|
-| 0 | `near_0` | 近，通常 `< 1 m` |
-| 1 | `near_1` | 近，通常 `< 1 m` |
-| 2 | `far_0` | 遠，通常 `> 2 m` |
-| 3 | `far_1` | 遠，通常 `> 2 m` |
-| 4 | `far_2` | 遠，通常 `> 2 m` |
+| 0 | `near_0` | 近場講者，預設 `0.35–0.95 m` |
+| 1 | `near_1` | 近場講者，預設 `0.35–0.95 m` |
+| 2 | `far_0` | 遠場講者，預設 `2.05–5.5 m` |
+| 3 | `far_1` | 遠場講者，預設 `2.05–5.5 m` |
+| 4 | `far_2` | 遠場講者，預設 `2.05–5.5 m` |
 
-接收端是一支麥克風；各 channel 是**獨立的 source→mic 傳輸路徑**，不是
-同步陣列。JSON sidecar 是資料契約的一部分（channel map、距離、位準
-policy、renderer provenance）——WAV 不可與 metadata 分離。M6 的
-train/validation/test 以 room 與 acoustic-space disjoint。
+五個聲道是同一個房間內的**獨立聲源→麥克風路徑**（不是同步麥克風陣列；陣列與
+BRIR 請用 `render_spatial_rir.py`）。JSON sidecar 是資料契約的一部分（記錄
+`channel_map`、距離、位準政策、聲速與出處），請勿將 WAV 與其分離。`train`、
+`validation`、`test` 依房間與聲學空間切分，確保同一房間永不跨資料集外洩。
 
-## M 字彙
+## 主要入口與選項
 
-M 是 roadmap 里程碑，不是品質分數：
+| 用途 | 工具 | 預設高頻 backend | 說明 |
+|---|---|---|---|
+| 完整建庫（生成 + QC + 發佈） | `generate_m6_bank.py` | `path-events-m4` | 訓練 bank 推薦入口（預設 `--scene-version v1`） |
+| 個別生成或自訂 manifest | `generate_hybrid_rir.py` | `pyroomacoustics` | 底層產生器（可選 `--emit-m6-manifest`） |
+| 麥克風陣列、FOA、BRIR | `render_spatial_rir.py` | `path-events-m4` | 同步空間響應 |
 
-| 里程碑 | 意義 |
-|---|---|
-| M0 | 凍結的 RT60 驅動 baseline（`v0`），僅作回歸參考 |
-| M1 | 材質先行場景抽樣（`v1`）：相關的房型/裝修/障礙成因 |
-| M2 | 複數阻抗/頻變模態損失（實驗性、opt-in） |
-| M3 | 同調 PathEvents 高頻帶（opt-in） |
-| M4 | PathEvents 早場 + 多帶 FDN 晚場——**M6 預設高頻帶** |
-| M5 | 受控實測 campaign 與反演校準（契約已凍結；empirical 證據未結） |
-| M6 | 訓練 bank 契約、QC、release、評估、產線決策 |
+### 選擇 `--rir-algorithm`（`v2` 與 `legacy`）
 
-目前的合成 release 是 **candidate**：產線升級仍卡在真人聽測與下游證據
-。
+- **`--rir-algorithm legacy`**（預設）：維持既有 bank 的逐位元組重現行為
+  （`pytard*` 需透過 `PURESOUND_PYTARD_ROOT` 指定外部 pytARD checkout）。
+- **`--rir-algorithm v2`**（新 bank 推薦）：啟用內建連續模態低頻求解與 `1/r`
+  單位單極子校準、分頻兩側共用相干早場、對齊安全寬頻分數延遲、逐路徑 ISO 9613-1
+  空氣吸收、依漫射損失擬合的邊界先驗、實測語音指向性 `speech_human`（搭配
+  PathEvent）、逐場景自動長度規劃（`--duration` 視為下限）與 v2 QC。
 
-## 生成推薦的 M6 candidate
+## 生成訓練用 RIR bank
 
-從 repo 根目錄執行。`--backend path-events-m4` 是預設值（此處顯式寫出
-只為清楚）；選它當預設，是因為它的八度衰減形狀比 pyroomacoustics 貼近實測房間得多，
-後者的高頻殘響拖得太長。
+### 推薦的 CPU 指令（`v2`）
 
 ```bash
 PYTHONPATH=. .venv/bin/python \
   egs/rir_generation/generate_m6_bank.py \
-  --output-dir egs/rir_generation/exp/rir_realism/m6/training_pilot \
+  --output-dir egs/rir_generation/exp/rir_realism/v2_bank \
+  --rir-algorithm v2 \
   --backend path-events-m4 \
+  --low-backend pytard-material \
   --n-rooms 1000 \
   --rir-per-room 4 \
   --num-workers 8 \
+  --qc-workers 8 \
   --seed 1337 \
   --sample-rate 16000 \
   --duration 1.6 \
-  --scene-version v1 \
-  --room-type mixed \
-  --output-mode calibrated \
-  --low-backend pytard-material \
-  --record-realized-metrics
+  --mic-placement table=0.5 free=0.35 wall=0.15
 ```
 
-一個指令跑完 M6.2 生成、M6.3 QC、M6.4 release 封裝：
+會在 `--output-dir` 下建立兩個目錄，且永不覆寫既有發佈目錄：
 
 ```text
 <output-dir>/
-├── path-events-m4_bank/       # WAV/JSON items、manifest、split index、QC
-└── path-events-m4_release/    # 已稽核的 training variants 與 recipes
+├── path-events-m4_bank/       # WAV/JSON 項目、manifest、split 索引與 QC 報告
+└── path-events-m4_release/    # 經稽核的 calibrated／peak-normalized variant 與 recipe
 ```
 
-中斷可用同參數重跑：resume 逐項比對 task/config/scene/audio 身份
-（綁 code revision）。release 目錄永不覆寫——新 bank 用新 `--output-dir`。
+若執行中斷，使用相同參數重新執行即可續跑（`generate_m6_bank.py` 預設開啟 `--resume`）：
+續跑僅跳過任務身分、WAV/JSON 雜湊、場景雜湊與 `rir_algorithm`/`rir_v2_render_revision`
+完全相符的項目，且拒絕將不同渲染器版本的檔案混入同一個目錄。
 
-### A/B 對照臂
+### 常用場景與擺位參數
 
-`--backend pyroomacoustics` 在同 seed、同低頻帶下渲染幾何臂。
-matched-pilot wrapper 強制這些條件且拒絕覆寫：
+| 參數 | 預設（`generate_m6_bank.py`） | 說明 |
+|---|---|---|
+| `--scene-version` | `v1` | `v1`（`RoomSceneV2` 材質優先）或 `v0`（指定寬頻 RT60） |
+| `--room-type` | `mixed` | `mixed`、`office`、`meeting_room`、`classroom` 或 `living_room`（限 `v1`） |
+| `--near-dist`、`--far-dist` | `0.35 0.95`、`2.05 5.5` | 真實三維距離範圍（m）；例如 `--far-dist 1.10 3.5` 可補齊中距空缺 |
+| `--mic-placement` | `free=1` | `free`、`table`、`wall`、`ceiling` 的抽取權重（`table` 須搭配 `--rir-algorithm v2` 與 PathEvent backend） |
+| `--mic-surface-offset` | `0.01 0.25` | 麥克風離桌面或牆面／天花板的對數均勻距離範圍（m） |
+| `--mic-height`、`--source-height` | `0.65 1.35`、`1.1 1.8` | 麥克風與講者高度範圍（m） |
+| `--source-directivity` | `speech_human`（`v2` + PathEvent）／`speech_cardioid` | `omnidirectional`、`speech_cardioid` 或 `speech_human` |
+| `--source-facing` | `0.35 90`（`v2`）／無 | 距離小於 `WITHIN_M` 時將講者口部限制於朝向麥克風 `MAX_DEG` 圓錐內 |
+| `--duration` | `1.6` | `legacy` 為固定長度；`v2` 為逐場景最短長度（自動延長以涵蓋 T30 與 10 dB 餘裕） |
+
+### 低頻帶 GPU 加速
+
+僅低頻模態求解器使用 GPU；高頻帶固定在 CPU 執行。建議每張 GPU 分配一個 worker：
+
+```bash
+uv pip install cupy-cuda12x
+
+PYTHONPATH=. .venv/bin/python egs/rir_generation/generate_m6_bank.py \
+  --output-dir <out> \
+  --rir-algorithm v2 \
+  --n-rooms 1000 --rir-per-room 4 \
+  --num-workers 2 --gpu-devices 0,1 \
+  --low-backend pytard-cupy-material \
+  --qc-workers 8 --seed 1337 --sample-rate 16000 --duration 1.6
+```
+
+### 快速冒煙檢查
+
+由於 `train`、`validation`、`test` 三個切分皆不可為空，建議至少設定 12 間房：
+
+```bash
+PYTHONPATH=. .venv/bin/python \
+  egs/rir_generation/generate_m6_bank.py \
+  --output-dir /tmp/rir_smoke \
+  --rir-algorithm v2 --n-rooms 12 --rir-per-room 1 --num-workers 1 --duration 1.6
+```
+
+### 成對 A/B 對照（`path-events-m4` vs `pyroomacoustics`）
 
 ```bash
 for backend in path-events-m4 pyroomacoustics; do
@@ -96,43 +126,11 @@ for backend in path-events-m4 pyroomacoustics; do
 done
 ```
 
-### 低頻帶用 GPU
+## 匯入實測 RIR 與建立混成發佈版本
 
-只有低頻解可上 GPU；高頻帶永遠 CPU。每張 GPU 配一個 worker
-（每個 CuPy worker 各自持有 CUDA context）：
-
-```bash
-uv pip install cupy-cuda12x
-
-PYTHONPATH=. .venv/bin/python egs/rir_generation/generate_m6_bank.py \
-  --output-dir <out> \
-  --n-rooms 1000 --rir-per-room 4 \
-  --num-workers 2 --gpu-devices 0,1 \
-  --low-backend pytard-cupy-material \
-  --seed 1337 --sample-rate 16000 --duration 1.6 \
-  --scene-version v1 --room-type mixed \
-  --output-mode calibrated --record-realized-metrics
-```
-
-### 小型 smoke run
-
-M6 需要三個 split 皆非空，至少準備幾個房間。僅驗流程，不作訓練設定：
-
-```bash
-PYTHONPATH=. .venv/bin/python \
-  egs/rir_generation/generate_m6_bank.py \
-  --output-dir <out>/smoke \
-  --n-rooms 6 --rir-per-room 1 --num-workers 1 --duration 0.4
-```
-
-預期：`status=candidate`、QC 6/6、三 split 非空；同參數兩次 fresh run
-的 `manifest_sha256` 相同。
-
-## Ingest 實測 RIR（解鎖 `real_native`）
-
-公開實測語料原樣過不了 M6 QC：其時間原點是直達音而非發聲時刻。
-ingest 把傳播延遲放回去、拒收找不到直達音的 channel，然後跑與合成
-bank 相同的 item QC：
+公開實測語料多將 `t = 0` 設於直達到達時刻。`ingest_measured_m6_variant.py` 會將
+ISO 3382-1 起始點對齊到 `floor(d / c · fs)`、隔離不合格聲道，並輸出供
+`build_m6_variant_release.py` 使用的乾淨 bank：
 
 ```bash
 PYTHONPATH=. .venv/bin/python \
@@ -142,96 +140,93 @@ PYTHONPATH=. .venv/bin/python \
   --pruned-bank <out>/measured_pruned \
   --workers 8 --code-revision "$(git rev-parse --short HEAD)" \
   --report <out>/measured_ingest.json
+
+PYTHONPATH=. .venv/bin/python \
+  egs/rir_generation/phases/m6_bank/scripts/build_m6_variant_release.py \
+  --source-bank <synthetic-qc-bank> \
+  --output-dir <out>/release \
+  --measured-bank <out>/measured_pruned \
+  --qc-workers 8
 ```
 
-`--pruned-bank` 產出 release variant 需要的無隔離副本；未剪枝 bank 留作
-「丟了什麼、為什麼」的紀錄。餵給 release builder 讓 real/mixed recipe
-變 ready：
+完成後即可解鎖 `real_native` 與 `mixed_calibrated_real` 訓練配方。
+
+## 發佈評估與上線認證
+
+使用保留實測房間（不與任何發佈 variant 共用房間）評估發佈版本：
 
 ```bash
 PYTHONPATH=. .venv/bin/python \
-  egs/rir_generation/phases/m6_bank/scripts/build_m6_variant_release.py \
-  --source-bank <synthetic-qc-bank> --output-dir <out>/release \
-  --measured-bank <out>/measured_pruned --qc-workers 8
+  egs/rir_generation/phases/m6_bank/scripts/evaluate_m6_release.py \
+  --release <release> \
+  --throughput-report <ev>/throughput.json \
+  --acceptance-reference-bank <heldout-measured-pruned> \
+  --output-report <ev>/evaluation.json
 ```
 
-## 產生 M6.6 證據鏈
-
-renderer 核准必須在 QC **之前**蓋章（QC summary 綁 manifest hash），
-所以 release 是三趟流程：
+執行三階段認證流程以產生核准簽章與上線決策報告（`evaluate` → `approve` → `attest`）：
 
 ```bash
-# 1) evaluate：throughput report + 第一趟評估（核准依據）
 PYTHONPATH=. .venv/bin/python \
   egs/rir_generation/phases/m6_bank/scripts/build_m6_evidence.py \
   --release <release_1> --evidence-root <ev> \
   --generation-audit <bank>/rir_bank_generation_audit.json --pass evaluate
 
-# 2) approve：剪枝兩個 bank、蓋 renderer 核准、重建 release
 PYTHONPATH=. .venv/bin/python \
   egs/rir_generation/phases/m6_bank/scripts/build_m6_evidence.py \
   --release <release_1> --evidence-root <ev> --pass approve \
   --synthetic-bank <bank> --measured-bank <measured_pruned> \
-  --rebuild-release <release_2> --approver-id "<誰核准>" --qc-workers 8
+  --rebuild-release <release_2> --approver-id "<核准人>" --qc-workers 8
 
-# 3) attest：聽測 assignment、簽核、bundle、產線決策
 PYTHONPATH=. .venv/bin/python \
   egs/rir_generation/phases/m6_bank/scripts/build_m6_evidence.py \
   --release <release_2> --evidence-root <ev> --pass attest \
   --generation-audit <bank>/rir_bank_generation_audit.json \
-  --reviewer-id "<誰簽核>" --participants 24 --report <ev>/summary.json
+  --reviewer-id "<審查人>" --participants 24 --report <ev>/summary.json
 ```
 
-exit 0 = production-ready；exit 3 = 仍 blocked，並逐條印出 13 項檢查。
-未給 `--listening-responses` 時聽測報告是 `contract_fixture` 乾跑——
-它驗證管線，且**正確地不算** empirical 真人證據。
+Exit code `0` 代表可上線；`3` 代表仍有條件未滿足。未傳入 `--listening-responses`
+時，聽測報告僅為 `contract_fixture` 乾跑，不計入真人實證條件。
 
-## 訓練端讀取 release
+## 在訓練中使用 bank
+
+若使用以物理直達樣本為時間錨點的裁窗與對齊，請在 YAML 中設定
+`augmentation_reverb.rir_algorithm: v2`，並將 `pregenerated` 指向發佈版本的對應
+`split`（不可指向未切分的 bank 根目錄）：
 
 ```yaml
-pregenerated:
+augmentation_reverb:
   used: true
-  bank_type: release
-  folder: <output-dir>/path-events-m4_release
-  recipe_id: synthetic_calibrated   # real_native / mixed_calibrated_real 就緒後可換
-  split: train
-  usage_role: train
-  require_production: false
+  rir_algorithm: v2
+  simulator:
+    used: true
+    source_level: true
+    pregenerated:
+      used: true
+      bank_type: release
+      folder: <output-dir>/path-events-m4_release
+      recipe_id: synthetic_calibrated
+      split: train
+      usage_role: train
+      require_production: false
 ```
 
-`usage_role` 必須與資料集角色和 split 相符，訓練任務不可能靜默吃到
-validation/test 房間。M6.6 憑證未結案前 `require_production: false` 是
-刻意的。有 M6 manifest 時，永遠不要把訓練指到未分 split 的 bank 根目錄。
-
-## 給訓練 recipe 用的房間 bank view
-
-已發布的 recipe 讀的是 `bank_type: room` 成員，它們指向產生出來的 bank 的 **view**，而不是
-bank 本身。`tools/bank/build_bank_view.py` 把 view 建成只含 symlink 的目錄：
-
-- `levels <bank> <out>` 量測每個 item 的 RT60 與最壞情況的近/遠 DRR 差距，寫出累積的
-  `core` / `expand` / `wide` view（另有 `stress` 與 `all`）；`--drr-window-ms` 必須與
-  recipe 的 `drr_window_ms` 一致。
-- `merge --source TAG=PATH ... --output DIR` 聯集多個 view，每個 symlink 都加上自己的 tag
-  前綴，讓每次生成各自從零起算的房間編號不會相撞。
-
-`tools/measured/real_rir_to_bank.py` 把公開的實測語料（ACE、BRUDEX、dEchorate、DiffRIR、
-openSLR-28；BUT ReverbDB 走 `but`）轉成同樣佈局的 bank：`scan <corpus>` 寫出 manifest，
-`from-manifest` 寫出 bank。整條鏈，連同人聲隔離 recipe 用的指令，見
+純 symlink 難度分級 view（`build_bank_view.py`）與公開實測語料轉換
+（`real_rir_to_bank.py`，支援 ACE、BRUDEX、dEchorate、DiffRIR、openSLR-28 與
+BUT ReverbDB）之完整指令見
 [`egs/voice_isolate/DATA_SETUP.zh-TW.md`](../voice_isolate/DATA_SETUP.zh-TW.md) §3–4。
 
 ## 檢視與視覺化
 
-| 指令 | 用途 |
+| 工具 | 用途 |
 |---|---|
-| `generate_hybrid_rir.py` | 生成個別 hybrid RIR（低階工具） |
-| `generate_m6_bank.py` | 生成、QC、封裝 M6 candidate（推薦入口） |
-| `render_spatial_rir.py` | 接收陣列、FOA、可選 BRIR 輸出 |
-| `plot_rir.py` | 波形、EDC、鏡像源路徑、低頻壓力場 |
-| `inspect_bank.py` | 單一 RIR 資料夾的 metadata 分佈 |
-| `compare_bank_acoustics.py` | 跨 bank 的 DRR/C50/衰減/頻譜統計 |
-| `compare_modal_acoustics.py` | 低頻模態峰值/間距/Q 統計 |
+| `render_spatial_rir.py` | 麥克風陣列、FOA 與選用 BRIR 渲染 |
+| `plot_rir.py` | 波形、Schroeder 衰減曲線、影像路徑與低頻壓力場動畫 |
+| `inspect_bank.py` | 單一 RIR 目錄的 metadata 統計分佈 |
+| `compare_bank_acoustics.py` | 跨 bank 的 DRR、C50、RT60 與頻譜比較 |
+| `compare_modal_acoustics.py` | 低頻模態峰值、間距與 $Q$ 值統計比較 |
 
-皆支援 `--help`。低頻壓力場動畫重放單一 item 的模態狀態：
+低頻壓力場動畫範例：
 
 ```bash
 PYTHONPATH=. .venv/bin/python egs/rir_generation/plot_rir.py low-field \
@@ -239,11 +234,9 @@ PYTHONPATH=. .venv/bin/python egs/rir_generation/plot_rir.py low-field \
   --backend pytard --channel 0 --t-ms 80 --gif
 ```
 
-### 同場景 backend 對照
+### 同場景對照圖（`pyroomacoustics` vs `path-events-m4`）
 
-兩欄使用同一個 v1 場景（`scene_sha256` `6bb48bb7…a69d1df`）、同低頻帶、
-`16 kHz / 1.6 s` calibrated 輸出；只換高頻 renderer（左：pyroomacoustics，
-右：M4）。重生成：
+重現下方圖表（同場景、`16 kHz / 1.6 s`、`calibrated`）：
 
 ```bash
 for backend in pyroomacoustics path-events-m4; do
@@ -255,25 +248,22 @@ for backend in pyroomacoustics path-events-m4; do
 done
 ```
 
-（seed 1423 讓示意房間落在 bank 的中位殘響，而非長尾。）
-
 ![Matched Pyroomacoustics versus M4 overview](assets/overview.png)
 
 ![Matched scene reflection paths](assets/paths_ch2.png)
 
 ![Low-frequency modal pressure-field animation](assets/field_ch2.gif)
 
-### 試聽一個 M4 item
+### 試聽樣本
 
-同一句乾聲分別通過同一 item 的近/遠 channel——同一房間內的距離對照。
-兩個卷積檔共享一個增益（位準關係保留）；乾聲參考另行縮放，因為
-calibrated RIR 的振幅編碼的是參考 SPL 而非聆聽音量。
+同一句乾語音經同一 `path-events-m4` 房間的近場與遠場聲道卷積（兩段濕訊號共用相同
+縮放增益，可直接聽出距離造成的 DRR 與音色變化）：
 
 | 檔案 | 內容 |
 |---|---|
-| [`m4_sample_dry.wav`](assets/m4_sample_dry.wav) | 乾聲，無房間 |
-| [`m4_sample_near_near_0.wav`](assets/m4_sample_near_near_0.wav) | 經 `near_0`（0.45 m） |
-| [`m4_sample_far_far_2.wav`](assets/m4_sample_far_far_2.wav) | 經 `far_2`（3.89 m） |
+| [`m4_sample_dry.wav`](assets/m4_sample_dry.wav) | 原始乾聲 |
+| [`m4_sample_near_near_0.wav`](assets/m4_sample_near_near_0.wav) | 經 `near_0`（`0.45 m`） |
+| [`m4_sample_far_far_2.wav`](assets/m4_sample_far_far_2.wav) | 經 `far_2`（`3.89 m`） |
 | [`m4_sample_rir.wav`](assets/m4_sample_rir.wav) | 五聲道 RIR 本體 |
 
 ```bash
@@ -286,46 +276,41 @@ PYTHONPATH=. .venv/bin/python \
 
 ```text
 egs/rir_generation/
-├── generate_hybrid_rir.py       # 個別 RIR（低階）
-├── generate_m6_bank.py          # 公開 M6 一鍵流程
-├── render_spatial_rir.py        # 空間/陣列渲染
-├── plot_rir.py                  # 圖與壓力場動畫
-├── inspect_bank.py              # 資料夾統計
-├── compare_*_acoustics.py       # bank 對照
-├── assets/                      # 本 README 連結的圖與試聽樣本
-├── examples/                    # 可重現 recipe
-├── tools/                       # 輔助工具（bank view、實測語料）；不是穩定介面
-│   ├── audition/                # 卷積、預覽 bank、README 樣本
-│   ├── bank/                    # 純 symlink 的 bank view
-│   └── measured/                # 實測語料掃描與 bank 產出
-├── exp/                         # 實驗輸出（不入版控）
-└── phases/                      # 各里程碑 validator、config、report
-    └── m6_bank/scripts/         # QC、release、ingest、evidence、pilot CLI
+├── generate_hybrid_rir.py       # 單筆／自訂混合 RIR 產生器
+├── generate_m6_bank.py          # 一鍵建庫、QC 與發佈打包
+├── render_spatial_rir.py        # 陣列／FOA／BRIR 渲染
+├── plot_rir.py                  # 診斷繪圖與模態場動畫
+├── inspect_bank.py              # Metadata 統計檢查
+├── compare_*_acoustics.py       # 跨 bank 聲學與模態比較
+├── assets/                      # 本文件連結之圖檔與音訊樣本
+├── examples/                    # 可重現建庫範例配方
+├── tools/                       # 輔助腳本（試聽、symlink view、實測語料轉換）
+└── phases/                      # 各階段驗證腳本與設定
+    └── m6_bank/scripts/         # QC、發佈、匯入、證據鏈與對照腳本
 ```
-
-生成或檢視 RIR 的腳本放這裡；綁單一里程碑的一次性腳本放該 phase 的 `scripts/`，與它寫出的
-`reports/` 相鄰；跨 phase 重用但不對外的輔助放 `tools/`；長跑的 bank recipe
-放 `examples/`。
 
 ## 相依套件
 
-預設高頻帶（`path-events-m4`）**不需要**第三方 renderer；上方指令使用的
-`pytard*` 低頻 backend 需要自行安裝 [pytARD](../../puresound/third_party/README.zh-TW.md)
-checkout（AGPL-3.0，不在 PyPI；以 `PURESOUND_PYTARD_ROOT` 指向它），
-`analytic*` 低頻 backend 則不需安裝任何東西。
-`pyroomacoustics` 只有 A/B 對照臂需要，`h5py` 只有
-`tools/measured/real_rir_to_bank.py scan dechorate|brudex` 需要；CuPy 為低頻帶 GPU 選配：
+- **完全內建（`--rir-algorithm v2`、`analytic*`、`path-events-m3`、`path-events-m4`）：**
+  直接於標準 PureSound 環境執行，不需額外下載外部求解器。
+- **選用相依項目：**
+  - `pyroomacoustics`：僅 `--backend pyroomacoustics`／`--high-backend pyroomacoustics` 需要。
+  - [pytARD](../../puresound/third_party/README.zh-TW.md) checkout（`PURESOUND_PYTARD_ROOT`）：
+    僅 `legacy` 模式的 `pytard*` 低頻 backend 需要。
+  - `h5py`：僅 `real_rir_to_bank.py scan dechorate|brudex` 需要。
+  - `cupy-cuda12x`：選用 CUDA 加速（`pytard-cupy*`）。
 
 ```bash
+pip install pyroomacoustics                    # 僅 pyroomacoustics backend 需要
+pip install h5py                               # 僅 dechorate / brudex 匯入需要
+uv pip install cupy-cuda12x                    # GPU 低頻加速（選配）
 git clone https://github.com/gpuard/pytARD.git /path/to/pytARD
-export PURESOUND_PYTARD_ROOT=/path/to/pytARD   # pytard* 低頻 backend
-pip install pyroomacoustics   # 只有 A/B 臂需要
-pip install h5py              # 只有 scan dechorate / brudex 需要
-uv pip install cupy-cuda12x   # GPU 低頻帶，選配
+export PURESOUND_PYTARD_ROOT=/path/to/pytARD   # 僅 legacy pytard* 需要
 ```
 
 ## 延伸閱讀
 
-- [`docs/algorithms/audio/rir_realism_algorithm.zh-TW.md`](../../docs/algorithms/audio/rir_realism_algorithm.zh-TW.md) — 演算法 ↔ 代碼對應。
-- [`docs/algorithms/audio/rir_bank_v2.zh-TW.md`](../../docs/algorithms/audio/rir_bank_v2.zh-TW.md) — M6 契約與證據規則。
-- [`docs/algorithms/audio/rir_bank.md`](../../docs/algorithms/audio/rir_bank.md) — 訓練端 loader。
+- [`docs/algorithms/audio/rir_realism_algorithm.zh-TW.md`](../../docs/algorithms/audio/rir_realism_algorithm.zh-TW.md) — 模組架構與物理總覽。
+- [`docs/algorithms/audio/hybrid_rir.zh-TW.md`](../../docs/algorithms/audio/hybrid_rir.zh-TW.md) — 混成低／高頻渲染與分頻。
+- [`docs/algorithms/audio/rir_bank_v2.zh-TW.md`](../../docs/algorithms/audio/rir_bank_v2.zh-TW.md) — Bank manifest、QC、驗收與發佈契約。
+- [`docs/algorithms/audio/rir_bank.zh-TW.md`](../../docs/algorithms/audio/rir_bank.zh-TW.md) — 訓練端 loader。

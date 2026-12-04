@@ -2,10 +2,11 @@
 
 English version: [augmentation.md](augmentation.md)
 
-`AudioEffectAugmentor` 是合成 pipeline 取用的「每個 dataset 一份」工具箱：噪音池、
-RIR 來源（資料夾、即時模擬器或預先產生的 bank）、兩個 RIR 通道增強，以及位準、
-速度、音高、濾波、codec 與封包遺失等運算子。dataset 層在 `init_augmentor`
-（`puresound/dataset/dynamic_base.py`）為每個 split 建一個實例；task dataset、
+`AudioEffectAugmentor`（`AudioEffectAugmentor(*, rir_algorithm="legacy")`）是合成
+pipeline 取用的「每個 dataset 一份」工具箱：噪音池、RIR 來源（資料夾、即時模擬器或
+預先產生的 bank）、兩個 RIR 通道增強，以及位準、速度、音高、濾波、codec 與封包遺失
+等運算子。dataset 層在 `init_augmentor`（`puresound/dataset/dynamic_base.py`，傳入
+`augmentation_reverb.rir_algorithm`）為每個 split 建一個實例；task dataset、
 `NoiseStage` 與 `DeviceChain` 呼叫它的方法。每個運算子在一筆訓練資料中的位置見
 [資料增強](../augmentation/index.zh-TW.md)。
 
@@ -93,7 +94,8 @@ deterministic 模式讓池子的距離→DRR 斜率變陡，且保持單一、�
 
 1. **Bank**（有 `room_bank`、`rir_id is None`）：`room_scene` 是 bank 場景
    （`room_scene["_bank"]`）就沿用，否則抽一個；依 `source_role` 選通道，有給
-   `distance_range_override` 就挑最接近者；重新取樣到 `sr`；套用通道增強；以
+   `distance_range_override` 就挑最接近者；重新取樣到 `sr`（`rir_algorithm="v2"`
+   時會按比例縮放 `direct_sample` 並重算 `drr_db`）；套用通道增強；以
    `bank-<n>` 快取。
 2. **模擬器**（有 `room_simulator`、`rir_id is None`）：`generate(sr, scene,
    source_role, distance_range_override)`，override 精確遵守；套用通道增強；以
@@ -103,7 +105,9 @@ deterministic 模式讓池子的距離→DRR 斜率變陡，且保持單一、�
 
 配對目標的做法是兩次呼叫：第一次 `rir_id=None`、`rir_mode="full"` 會回傳一個 id；
 第二次帶這個 id 與 recipe 的 `target_rir_type`。dataset 層的
-`apply_source_level_target_reverb` 就是這樣做。
+`apply_source_level_target_reverb` 就是這樣做。`rir_algorithm="v2"` 時，
+`wav_apply_rir`、`_apply_drr_contrast` 與 `_apply_direct_smear` 皆錨定至
+`rir_metadata.get("direct_sample")`。
 
 回傳 `RirApplied(wav, RirDetail(rir_id, {"mode": rir_mode, "metadata": ...}))`，
 兩層 `NamedTuple`，所以 `wav, (rir_id, info) = aug.apply_rir(...)` 可以直接拆解。

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, field
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import numpy as np
 
@@ -131,6 +131,11 @@ def sample_hybrid_rir_scene(
         rng,
         height_range=config.mic_height_range,
     )
+    support: list[PolygonObstacle] = []
+    placement, offset = place_microphone(mic_pos, room_dim, config, rng)
+    if placement == "table":
+        support = [sample_table_under(mic_pos, room_dim, config, rng)]
+        mic_pos[2] = support[0].z_max + offset
 
     source_pos: list[np.ndarray] = []
     labels: list[str] = []
@@ -144,6 +149,7 @@ def sample_hybrid_rir_scene(
                 config.source_margin,
                 config.speech_source_height_range,
                 rng,
+                rir_algorithm=config.rir_algorithm,
             )
         )
         labels.append(f"near_{idx}")
@@ -164,6 +170,7 @@ def sample_hybrid_rir_scene(
                 config.source_margin,
                 config.speech_source_height_range,
                 rng,
+                rir_algorithm=config.rir_algorithm,
             )
         )
         labels.append(f"far_{idx}")
@@ -173,6 +180,7 @@ def sample_hybrid_rir_scene(
         protected_points=[mic_pos, *source_pos],
         config=config,
         rng=rng,
+        placed=support,
     )
     return HybridRIRScene(
         room_dim=room_dim.astype(float).tolist(),
@@ -191,6 +199,8 @@ def upgrade_hybrid_scene_to_v2(
     room_type: Optional[str] = None,
     scene_id: str = "scene",
     material_variation_scale: float = 1.0,
+    source_directivity_id: str = "speech_cardioid",
+    source_facing: Optional[tuple[float, float]] = None,
 ) -> RoomSceneV2:
     """Materialize a ``HybridRIRScene`` geometry as a material-first ``RoomSceneV2``.
 
@@ -223,13 +233,11 @@ def upgrade_hybrid_scene_to_v2(
             kind="source",
             pose=Pose(
                 position_m=[float(value) for value in position],
-                orientation_ypr_deg=[
-                    float(rng.uniform(-180.0, 180.0)),
-                    float(rng.uniform(-15.0, 15.0)),
-                    0.0,
-                ],
+                orientation_ypr_deg=_talker_orientation(
+                    position, scene.mic_pos, rng, source_facing
+                ),
             ),
-            directivity_id="speech_cardioid",
+            directivity_id=source_directivity_id,
             calibration_gain_db=0.0,
             power_db_spl_at_1m=float(room_source_level + rng.normal(0.0, 1.5)),
             channel_index=index,
@@ -263,6 +271,37 @@ def upgrade_hybrid_scene_to_v2(
     )
 
 
+def _talker_orientation(
+    position: Sequence[float],
+    mic_pos: Sequence[float],
+    rng: np.random.Generator,
+    facing: Optional[tuple[float, float]],
+) -> list[float]:
+    """Yaw, pitch and roll of a talker in degrees.
+
+    ``facing`` is ``(distance_m, angle_deg)``: for a talker closer to the
+    microphone than the distance, the mouth axis lies within the angle of the
+    direction to the microphone, uniformly over that cone. Both cases use the
+    same two draws, so the option changes nothing else in the scene.
+    """
+    yaw = float(rng.uniform(-180.0, 180.0))
+    pitch = float(rng.uniform(-15.0, 15.0))
+    toward = np.asarray(mic_pos, dtype=np.float64) - np.asarray(position, dtype=np.float64)
+    distance = float(np.linalg.norm(toward))
+    if facing is not None and 0.0 < distance < facing[0]:
+        axis = toward / distance
+        side = np.cross(axis, [0.0, 0.0, 1.0] if abs(axis[2]) < 0.9 else [1.0, 0.0, 0.0])
+        side /= np.linalg.norm(side)
+        cos_off = 1.0 - (yaw + 180.0) / 360.0 * (1.0 - math.cos(math.radians(facing[1])))
+        around = math.radians(12.0 * pitch)
+        forward = cos_off * axis + math.sqrt(1.0 - cos_off**2) * (
+            math.cos(around) * side + math.sin(around) * np.cross(axis, side)
+        )
+        yaw = math.degrees(math.atan2(forward[1], forward[0]))
+        pitch = math.degrees(math.asin(float(np.clip(forward[2], -1.0, 1.0))))
+    return [yaw, pitch, 0.0]
+
+
 def sample_material_first_rir_scene(
     config: HybridRIRConfig,
     seed: Optional[int] = None,
@@ -288,7 +327,9 @@ def sample_polygon_obstacles(
     protected_points: list[np.ndarray],
     config: HybridRIRConfig,
     rng: np.random.Generator,
+    placed: Sequence[PolygonObstacle] = (),
 ) -> list[PolygonObstacle]:
+    """Sample furniture around ``placed`` obstacles, which are returned first."""
     materials = _obstacle_material_profiles(room_dim)
     material_names = list(materials.keys())
     material_weights = np.asarray(
@@ -296,9 +337,9 @@ def sample_polygon_obstacles(
     )
     material_weights = material_weights / material_weights.sum()
     num_obstacles = _sample_obstacle_count(room_dim, config, rng)
-    obstacles: list[PolygonObstacle] = []
+    obstacles: list[PolygonObstacle] = list(placed)
     floor_area = max(float(room_dim[0] * room_dim[1]), 1e-6)
-    used_area = 0.0
+    used_area = sum(polygon_area(np.asarray(item.footprint)) for item in placed)
     for _ in range(num_obstacles):
         for _attempt in range(128):
             material = str(rng.choice(material_names, p=material_weights))
@@ -352,6 +393,79 @@ def sample_polygon_obstacles(
             used_area += footprint_area
             break
     return obstacles
+
+
+def place_microphone(
+    mic_pos: np.ndarray,
+    room_dim: np.ndarray,
+    config: HybridRIRConfig,
+    rng: np.random.Generator,
+) -> tuple[str, float]:
+    """Draw where the microphone sits and move it next to a wall or the ceiling.
+
+    Returns the placement and its distance from the surface. A table placement
+    is left to the caller, which owns the furniture. A free-only configuration
+    draws nothing, so it keeps the scenes it has always produced.
+    """
+    kinds, weights = zip(*config.mic_placement_weights)
+    if kinds == ("free",):
+        return "free", 0.0
+    placement = str(rng.choice(kinds, p=np.asarray(weights) / sum(weights)))
+    low, high = config.mic_surface_offset_range
+    offset = float(np.exp(rng.uniform(math.log(low), math.log(high))))
+    if placement == "wall":
+        axis, side = (int(value) for value in rng.integers(0, 2, size=2))
+        mic_pos[axis] = offset if side == 0 else room_dim[axis] - offset
+    elif placement == "ceiling":
+        mic_pos[2] = room_dim[2] - offset
+    return placement, offset
+
+
+def sample_point_on_table(table: PolygonObstacle, rng: np.random.Generator) -> np.ndarray:
+    """A floor position over a table from ``sample_table_under``, clear of its edges."""
+    corners = np.asarray(table.footprint, dtype=np.float64)
+    edges = 0.5 * np.array([corners[1] - corners[0], corners[3] - corners[0]])
+    half = np.linalg.norm(edges, axis=1)
+    reach = 1.0 - np.minimum(0.1, 0.5 * half) / half
+    return corners.mean(axis=0) + rng.uniform(-reach, reach) @ edges
+
+
+def sample_table_under(
+    mic_pos: np.ndarray,
+    room_dim: np.ndarray,
+    config: HybridRIRConfig,
+    rng: np.random.Generator,
+) -> PolygonObstacle:
+    """A rectangular table whose top covers the given floor position."""
+    profile = _obstacle_material_profiles(room_dim)["table"]
+    reach = float(np.min(np.minimum(mic_pos[:2], room_dim[:2] - mic_pos[:2])))
+    for attempt in range(64):
+        # The last attempt is a table centred on the microphone and small
+        # enough to stay inside the room at any rotation.
+        half = (
+            np.full(2, min(profile["radius_range"][0], 0.7 * reach))
+            if attempt == 63
+            else rng.uniform(*profile["radius_range"], size=2)
+        )
+        inset = np.minimum(0.1, 0.5 * half)
+        local = np.zeros(2) if attempt == 63 else rng.uniform(-(half - inset), half - inset)
+        angle = float(rng.uniform(0.0, math.pi))
+        rotation = np.array(
+            [[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]]
+        )
+        corners = np.array([[-1, -1], [1, -1], [1, 1], [-1, 1]]) * half
+        footprint = mic_pos[:2] + (corners - local) @ rotation.T
+        if _polygon_inside_room(footprint, room_dim, config.obstacle_margin * 0.5):
+            break
+    z_min, z_max = _sample_obstacle_height(room_dim, profile, config, rng)
+    return PolygonObstacle(
+        footprint=footprint.astype(float).tolist(),
+        z_min=float(z_min),
+        z_max=float(z_max),
+        material="table",
+        absorption=float(profile["absorption"]),
+        scattering=float(profile["scattering"]),
+    )
 
 
 def _obstacle_material_profiles(room_dim: np.ndarray) -> dict[str, dict[str, Any]]:
@@ -520,6 +634,8 @@ def sample_source_in_horizontal_shell(
     margin: float,
     height_range: tuple[float, float],
     rng: np.random.Generator,
+    *,
+    rir_algorithm: str = "legacy",
 ) -> np.ndarray:
     """Place a source whose 3D mic distance falls in [min_dist, max_dist].
 
@@ -532,15 +648,23 @@ def sample_source_in_horizontal_shell(
 
     Per attempt: draw the target 3D distance, then a height whose vertical
     offset does not exceed it, then derive the horizontal radius. When room
-    margins or the height ranges make the shell unreachable, fall back to the
-    closest achievable placement toward the farthest corner (mirroring the
-    documented room-size clamping of the far shell).
+    margins make the shell unreachable, fall back to the closest achievable
+    placement toward the farthest corner (mirroring the documented room-size
+    clamping of the far shell). In v2, a height range at least ``max_dist`` from
+    the microphone is an error. Legacy preserves its closest-height fallback.
     """
     lower = np.full(3, float(margin), dtype=np.float64)
     upper = np.maximum(room_dim - float(margin), lower + 0.01)
     z_lo = max(float(margin), float(min(height_range)))
     z_hi = max(z_lo, min(float(room_dim[2]) - float(margin), float(max(height_range))))
     mic_z = float(mic_pos[2])
+    gap = max(z_lo - mic_z, mic_z - z_hi, 0.0)
+    if rir_algorithm == "v2" and gap >= max_dist:
+        raise ValueError(
+            f"no source within {max_dist:g} m of a microphone at height {mic_z:.2f} m "
+            f"fits the source heights {z_lo:g}-{z_hi:g} m; change the distance range, "
+            "the height ranges or the microphone placement"
+        )
     for _ in range(512):
         target = float(rng.uniform(min_dist, max_dist))
         # height compatible with the target 3D distance
@@ -575,7 +699,11 @@ def sample_source_in_horizontal_shell(
     spans = np.linalg.norm(corners - mic_pos[None, :2], axis=1)
     corner_xy = corners[int(np.argmax(spans))]
     span = max(float(spans.max()), 1e-9)
-    target = float(np.clip(rng.uniform(min_dist, max_dist), abs(dz), None))
+    if rir_algorithm == "v2":
+        # Draw across the reachable interval even when the attempts above missed it.
+        target = float(rng.uniform(max(min_dist, abs(dz)), max_dist))
+    else:
+        target = float(np.clip(rng.uniform(min_dist, max_dist), abs(dz), None))
     radius = float(np.clip(np.sqrt(max(target * target - dz * dz, 0.0)), 0.0, span))
     point = np.asarray(mic_pos, dtype=np.float64).copy()
     point[:2] = mic_pos[:2] + (corner_xy - mic_pos[:2]) / span * radius
@@ -607,10 +735,13 @@ __all__ = [
     "PolygonObstacle",
     "min_feasible_rt60",
     "obstacle_floor_coverage",
+    "place_microphone",
     "sample_hybrid_rir_scene",
     "sample_material_first_rir_scene",
     "sample_point",
+    "sample_point_on_table",
     "sample_polygon_obstacles",
     "sample_source_in_horizontal_shell",
+    "sample_table_under",
     "upgrade_hybrid_scene_to_v2",
 ]

@@ -14,12 +14,13 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
 import numpy as np
 from scipy.signal import resample_poly
 
-from puresound.audio.rir.contracts import HybridRIRConfig
+from puresound.audio.rir.contracts import HybridRIRConfig, RIRAlgorithm, validate_rir_algorithm
 from puresound.audio.rir.render.arrays import coerce_rir_array, pad_or_trim
 from puresound.audio.rir.render.low_frequency.modal_damping import (
     material_modal_decay_rates,
@@ -236,6 +237,120 @@ def pytard_green_delta_excitation(
     return impulse
 
 
+def _project_shared_modal_response(
+    drive: np.ndarray,
+    current_coefficient: np.ndarray,
+    previous_coefficient: np.ndarray,
+    readout: np.ndarray,
+) -> list[np.ndarray]:
+    """Evolve each unit-driven mode once and project it onto every channel."""
+
+    # The spatial weights contain the source and receiver projections. Only the
+    # driving sequence is shared. The spatially uniform mode was excluded by
+    # the v2 source convention and can be removed from the state entirely.
+    current_coefficient = current_coefficient.ravel()[1:]
+    previous_coefficient = previous_coefficient.ravel()[1:]
+    weights = np.ascontiguousarray(readout.reshape(readout.shape[0], -1)[:, 1:])
+    current = np.zeros_like(current_coefficient)
+    previous = np.zeros_like(current)
+    next_state = np.zeros_like(current)
+    scratch = np.zeros_like(current)
+    signal = np.empty((len(drive), weights.shape[0]), dtype=np.float64)
+    block = np.empty((32, current.size), dtype=np.float64)
+
+    for start in range(0, len(drive), len(block)):
+        stop = min(start + len(block), len(drive))
+        for row, excitation in enumerate(drive[start:stop]):
+            block[row] = current
+            np.multiply(current_coefficient, current, out=next_state)
+            np.multiply(previous_coefficient, previous, out=scratch)
+            next_state += scratch
+            if excitation != 0.0:
+                next_state += excitation
+            previous, current, next_state = current, next_state, previous
+        np.matmul(block[: stop - start], weights.T, out=signal[start:stop])
+    return list(signal.T)
+
+
+def _project_modal_impulse_fft(
+    drive: np.ndarray,
+    angle: np.ndarray,
+    radius: np.ndarray | float,
+    readout: np.ndarray,
+) -> list[np.ndarray] | None:
+    """Sum sampled modal impulses on a padded FFT grid with a bounded remainder."""
+    if drive.size < 32 or drive[0] == 0.0 or np.any(drive[1:]):
+        return None
+
+    from scipy.fft import ifft, next_fast_len
+
+    weights = readout.reshape(readout.shape[0], -1)
+    active = np.any(weights != 0.0, axis=0)
+    angles = angle.ravel()[active]
+    radii = np.broadcast_to(radius, angle.shape).ravel()[active]
+    # Keep the recurrence for critically damped or nearly repeated poles.
+    if np.any((angles < 1e-4) | (angles > np.pi - 1e-4) | (radii <= 0.0)):
+        return None
+
+    log_radius = np.log(radii)
+    block_length = drive.size
+    max_loss = -log_radius.min(initial=0.0)
+    if max_loss > 1.3 / block_length:
+        block_length = int(1.3 / max_loss)
+        if block_length < 32:
+            return None
+
+    # For the recurrence with poles r exp(±i θ), a unit impulse read out
+    # at sample n is r**(n-1) sin(n θ) / sin(θ). Split θ into the
+    # nearest FFT bin and a residual, and expand only the residual.
+    half_block = block_length / 2.0
+    fft_size = next_fast_len(4 * block_length)
+    angular_step = 2.0 * np.pi / fft_size
+    bins = np.rint(angles / angular_step).astype(np.intp)
+    residual = half_block * (log_radius + 1j * (angles - angular_step * bins))
+    poles = log_radius + 1j * angles
+    amplitudes = weights[:, active] * (drive[0] / (radii * np.sin(angles)))
+    signal = np.empty((weights.shape[0], drive.size), dtype=np.float64)
+    for start in range(0, drive.size, block_length):
+        stop = min(start + block_length, drive.size)
+        center = (start + stop) // 2
+        offsets = np.arange(start - center, stop - center)
+        time = offsets / half_block
+        center_gain = np.exp(center * poles)
+        for channel, amplitude in enumerate(amplitudes):
+            term = amplitude * center_gain
+            polynomial = np.ones_like(time)
+            pressure = np.zeros_like(time)
+            # |residual × time| ≤ hypot(0.65, π/8). The 16-term
+            # exponential remainder is less than 2e-15 per unit modal weight.
+            for order in range(1, 17):
+                spectrum = (
+                    np.bincount(bins, term.real, minlength=fft_size)
+                    + 1j * np.bincount(bins, term.imag, minlength=fft_size)
+                )
+                pressure += polynomial * ifft(spectrum)[offsets].imag
+                polynomial *= time
+                term *= residual / order
+            signal[channel, start:stop] = fft_size * pressure
+    signal[:, 0] = 0.0
+    return list(signal)
+
+
+def _continuous_grid_divisions(
+    dimensions: np.ndarray,
+    sound_speed: float,
+    sample_rate: float,
+    target_hz: float,
+    spatial_samples_per_wave_length: float,
+) -> np.ndarray:
+    # Index n on a single axis has frequency n*c/(2*L). Include the first
+    # index at or above the target, subject to the internal Nyquist limit.
+    samples_per_wavelength = max(2.0, spatial_samples_per_wave_length)
+    wanted = np.ceil(samples_per_wavelength * dimensions * target_hz / sound_speed)
+    nyquist = np.ceil(dimensions * sample_rate / sound_speed) - 1
+    return np.minimum(wanted, nyquist).astype(np.int64) + 1
+
+
 def solve_modal_ard(
     sim_param: Any,
     room_dim: np.ndarray,
@@ -247,97 +362,143 @@ def solve_modal_ard(
     material_scene: Optional[RoomSceneV2] = None,
     material_modal_loss_scale: float = 1.0,
     field_capture: Optional[dict[str, Any]] = None,
+    *,
+    rir_algorithm: RIRAlgorithm = "legacy",
 ) -> list[np.ndarray]:
-    """Exact modal ARD solve specialized to single-voxel sources and one mic.
+    """Integrate the retained shoebox modes and evaluate them at point positions.
 
-    The pytARD interior update integrates each room mode as an
-    independent undamped oscillator, so it is mathematically identical to its
-    per-step 3D DCT/IDCT loop. Two facts let us drop both transforms from the
-    hot loop entirely:
-
-    * The excitation is a single voxel scaled over time and the DCT is linear,
-      so the forward DCT collapses to ``impulse[t] * dctn(unit_voxel)`` with the
-      spatial basis computed once per source.
-    * Only one microphone voxel is read back, so the inverse DCT at that point is
-      a fixed dot product against a separable basis instead of a full 3D IDCT.
-
-    What remains is an elementwise modal recurrence, batched across all sources
-    and run on ``xp`` (CuPy when available, otherwise NumPy). The result is
-    numerically equivalent to pytARD's loop while removing the FFT cost that
-    dominated generation time.
+    In v2 the cosine basis extends the DCT-II grid to continuous source and receiver
+    positions. Dividing the spatial impulse by the cell volume gives the
+    continuous modal norm. Only the optional pressure slice needs an inverse DCT.
     """
     from scipy.fft import dctn, idct, idctn
+
+    validate_rir_algorithm(rir_algorithm)
+    legacy = rir_algorithm == "legacy"
 
     c = float(sim_param.c)
     dt = float(sim_param.delta_t)
     n_samples = int(sim_param.number_of_samples)
-    h = c / (
-        float(sim_param.spatial_samples_per_wave_length)
-        * float(sim_param.max_simulation_frequency)
-    )
     dim = np.asarray(room_dim, dtype=np.float64).reshape(3)
-    div_x = int(dim[0] / h)
-    div_y = int(dim[1] / h)
-    div_z = int(dim[2] / h)
+    if legacy:
+        h = c / (
+            float(sim_param.spatial_samples_per_wave_length)
+            * float(sim_param.max_simulation_frequency)
+        )
+        div_x, div_y, div_z = (int(length / h) for length in dim)
+    else:
+        div_x, div_y, div_z = _continuous_grid_divisions(
+            dim,
+            c,
+            1.0 / dt,
+            float(sim_param.max_simulation_frequency),
+            float(sim_param.spatial_samples_per_wave_length),
+        )
     if min(div_x, div_y, div_z) < 1:
         raise ValueError(
             f"pytARD grid collapsed to {(div_z, div_y, div_x)}; raise "
             "--pytard-low-sample-rate or --pytard-spatial-samples-per-wavelength."
         )
 
-    # Modal angular frequencies omega_i[z, y, x], matching AirPartition3D
-    # preprocessing exactly (including the 1e-8 guard on the DC mode).
-    zz, yy, xx = np.ogrid[0:div_z, 0:div_y, 0:div_x]
-    omega = c * np.sqrt(
-        (np.pi ** 2)
-        * (
-            (xx ** 2) / (dim[0] ** 2)
-            + (yy ** 2) / (dim[1] ** 2)
-            + (zz ** 2) / (dim[2] ** 2)
+    # Preserve the old voxel projection and coefficient order for old banks.
+    if legacy:
+        # Modal angular frequencies omega_i[z, y, x], matching AirPartition3D
+        # preprocessing exactly (including the 1e-8 guard on the DC mode).
+        zz, yy, xx = np.ogrid[0:div_z, 0:div_y, 0:div_x]
+        omega = c * np.sqrt(
+            (np.pi ** 2)
+            * (
+                (xx ** 2) / (dim[0] ** 2)
+                + (yy ** 2) / (dim[1] ** 2)
+                + (zz ** 2) / (dim[2] ** 2)
+            )
         )
-    )
-    omega[0, 0, 0] = 1e-8
-    if material_scene is None:
-        cos_k = np.cos(omega * dt)
-        recurrence_current = 2.0 * cos_k
-        recurrence_previous = -np.ones_like(omega)
-        coef = (2.0 / (omega ** 2)) * (1.0 - cos_k)
+        omega[0, 0, 0] = 1e-8
+        if material_scene is None:
+            cos_k = np.cos(omega * dt)
+            recurrence_current = 2.0 * cos_k
+            recurrence_previous = -np.ones_like(omega)
+            coef = (2.0 / (omega ** 2)) * (1.0 - cos_k)
+        else:
+            gamma = material_modal_decay_rates(
+                material_scene,
+                nx=xx,
+                ny=yy,
+                nz=zz,
+                omega_rad_s=omega,
+                sound_speed=c,
+                loss_scale=material_modal_loss_scale,
+            )
+            damped_omega = np.sqrt(np.maximum(omega**2 - gamma**2, 0.0))
+            pole_radius = np.exp(-gamma * dt)
+            damped_cosine = np.cos(damped_omega * dt)
+            recurrence_current = 2.0 * pole_radius * damped_cosine
+            recurrence_previous = -(pole_radius**2)
+            coef = (
+                1.0 - recurrence_current - recurrence_previous
+            ) / np.maximum(omega**2, 1e-16)
+        recurrence_current[0, 0, 0] = 2.0
+        recurrence_previous[0, 0, 0] = -1.0
+
+        def _voxel(pos: np.ndarray) -> tuple[int, int, int]:
+            return (
+                min(int(div_z * (pos[2] / dim[2])), div_z - 1),
+                min(int(div_y * (pos[1] / dim[1])), div_y - 1),
+                min(int(div_x * (pos[0] / dim[0])), div_x - 1),
+            )
+
+        # Separable inverse-DCT basis so the mic readout is a dot product <M, basis>.
+        mic_voxel = _voxel(np.asarray(mic_pos, dtype=np.float64).reshape(3))
+        basis_z = idct(np.eye(div_z), type=2, axis=0)[mic_voxel[0]]
+        basis_y = idct(np.eye(div_y), type=2, axis=0)[mic_voxel[1]]
+        basis_x = idct(np.eye(div_x), type=2, axis=0)[mic_voxel[2]]
+        basis = (
+            basis_z[:, None, None] * basis_y[None, :, None] * basis_x[None, None, :]
+        )
     else:
-        gamma = material_modal_decay_rates(
-            material_scene,
-            nx=xx,
-            ny=yy,
-            nz=zz,
-            omega_rad_s=omega,
-            sound_speed=c,
-            loss_scale=material_modal_loss_scale,
+        zz, yy, xx = np.ogrid[0:div_z, 0:div_y, 0:div_x]
+        omega = c * np.pi * np.sqrt(
+            (xx / dim[0]) ** 2 + (yy / dim[1]) ** 2 + (zz / dim[2]) ** 2
         )
-        damped_omega = np.sqrt(np.maximum(omega**2 - gamma**2, 0.0))
-        pole_radius = np.exp(-gamma * dt)
-        damped_cosine = np.cos(damped_omega * dt)
-        recurrence_current = 2.0 * pole_radius * damped_cosine
-        recurrence_previous = -(pole_radius**2)
-        coef = (
-            1.0 - recurrence_current - recurrence_previous
-        ) / np.maximum(omega**2, 1e-16)
-    recurrence_current[0, 0, 0] = 2.0
-    recurrence_previous[0, 0, 0] = -1.0
+        if material_scene is None:
+            radius = 1.0
+            angle = omega * dt
+        else:
+            gamma = material_modal_decay_rates(
+                material_scene,
+                nx=xx,
+                ny=yy,
+                nz=zz,
+                omega_rad_s=omega,
+                sound_speed=c,
+                loss_scale=material_modal_loss_scale,
+                rir_algorithm=rir_algorithm,
+            )
+            radius = np.exp(-gamma * dt)
+            angle = np.sqrt(np.maximum(omega**2 - gamma**2, 0.0)) * dt
+        recurrence_current = 2.0 * radius * np.cos(angle)
+        recurrence_previous = -np.broadcast_to(np.square(radius), omega.shape)
+        # A unit velocity impulse gives e^(-gamma*dt) sin(omega_d*dt)/omega_d
+        # at the next sample. The acoustic transfer omits spatially uniform pressure.
+        impulse_gain = dt * radius * np.sinc(angle / np.pi)
+        # The Cartesian grid corners can exceed Nyquist even when each
+        # axis does not. Leave those modes unexcited for both CPU and CuPy.
+        impulse_gain[omega * dt >= np.pi] = 0.0
+        impulse_gain[0, 0, 0] = 0.0
 
-    def _voxel(pos: np.ndarray) -> tuple[int, int, int]:
-        return (
-            min(int(div_z * (pos[2] / dim[2])), div_z - 1),
-            min(int(div_y * (pos[1] / dim[1])), div_y - 1),
-            min(int(div_x * (pos[0] / dim[0])), div_x - 1),
-        )
+        divisions = (div_x, div_y, div_z)
 
-    # Separable inverse-DCT basis so the mic readout is a dot product <M, basis>.
-    mic_voxel = _voxel(np.asarray(mic_pos, dtype=np.float64).reshape(3))
-    basis_z = idct(np.eye(div_z), type=2, axis=0)[mic_voxel[0]]
-    basis_y = idct(np.eye(div_y), type=2, axis=0)[mic_voxel[1]]
-    basis_x = idct(np.eye(div_x), type=2, axis=0)[mic_voxel[2]]
-    basis = (
-        basis_z[:, None, None] * basis_y[None, :, None] * basis_x[None, None, :]
-    )
+        def mode_values(position: np.ndarray) -> tuple[np.ndarray, ...]:
+            return tuple(
+                np.cos(np.pi * np.arange(count) * coordinate / extent)
+                for count, coordinate, extent in zip(divisions, position, dim)
+            )
+
+        basis_x, basis_y, basis_z = mode_values(mic_pos)
+        for values, count in zip((basis_x, basis_y, basis_z), divisions):
+            values /= count
+            values[0] *= 0.5
+        basis = basis_z[:, None, None] * basis_y[None, :, None] * basis_x[None, None, :]
 
     num_sources = int(source_positions.shape[0])
     capture = field_capture if isinstance(field_capture, dict) else None
@@ -374,50 +535,77 @@ def solve_modal_ard(
         max_frames = 0
         basis_z_d = None
 
-    # The forcing lags the impulse by one step, mirroring how pytARD primes
-    # new_forces before its forward DCT in preprocessing.
-    impulse = np.asarray(impulse, dtype=np.float64).reshape(-1)
-    v_in = np.zeros(n_samples, dtype=np.float64)
-    if impulse.size:
-        v_in[0] = impulse[0]
-        if n_samples > 1:
-            copy_n = min(n_samples - 1, impulse.size)
-            v_in[1 : 1 + copy_n] = impulse[:copy_n]
+    if legacy:
+        # The forcing lags the impulse by one step, mirroring how pytARD primes
+        # new_forces before its forward DCT in preprocessing.
+        impulse = np.asarray(impulse, dtype=np.float64).reshape(-1)
+        v_in = np.zeros(n_samples, dtype=np.float64)
+        if impulse.size:
+            v_in[0] = impulse[0]
+            if n_samples > 1:
+                copy_n = min(n_samples - 1, impulse.size)
+                v_in[1 : 1 + copy_n] = impulse[:copy_n]
 
-    gain = np.zeros((num_sources, div_z, div_y, div_x), dtype=np.float64)
-    dc_drive = np.zeros((num_sources, n_samples), dtype=np.float64)
-    for s in range(num_sources):
-        sz, sy, sx = _voxel(source_positions[s])
-        unit_voxel = np.zeros((div_z, div_y, div_x), dtype=np.float64)
-        unit_voxel[sz, sy, sx] = 1.0
-        forces_basis = dctn(unit_voxel, type=2, s=[div_z, div_y, div_x])
-        gain[s] = coef * forces_basis
-        if (sz, sy, sx) == (0, 0, 0):
-            dc_drive[s, : min(n_samples, impulse.size)] = impulse[:n_samples]
+        gain = np.zeros((num_sources, div_z, div_y, div_x), dtype=np.float64)
+        dc_drive = np.zeros((num_sources, n_samples), dtype=np.float64)
+        for s in range(num_sources):
+            sz, sy, sx = _voxel(source_positions[s])
+            unit_voxel = np.zeros((div_z, div_y, div_x), dtype=np.float64)
+            unit_voxel[sz, sy, sx] = 1.0
+            forces_basis = dctn(unit_voxel, type=2, s=[div_z, div_y, div_x])
+            gain[s] = coef * forces_basis
+            if (sz, sy, sx) == (0, 0, 0):
+                dc_drive[s, : min(n_samples, impulse.size)] = impulse[:n_samples]
+    else:
+        impulse = np.asarray(impulse, dtype=np.float64).reshape(-1)
+        drive = np.zeros(n_samples, dtype=np.float64)
+        copy_n = min(n_samples, impulse.size)
+        drive[:copy_n] = impulse[:copy_n]
+
+        point_source_scale = 8.0 * np.prod(divisions) / np.prod(dim)
+        gain = np.empty((num_sources, div_z, div_y, div_x), dtype=np.float64)
+        for index, position in enumerate(source_positions):
+            cx, cy, cz = mode_values(position)
+            gain[index] = (
+                point_source_scale * impulse_gain * cz[:, None, None]
+                * cy[None, :, None] * cx[None, None, :]
+            )
+
+    if not legacy and capture is None and cp is None:
+        readout = gain * basis
+        projected = _project_modal_impulse_fft(drive, angle, radius, readout)
+        if projected is not None:
+            return projected
+        return _project_shared_modal_response(drive, recurrence_current, recurrence_previous, readout)
 
     recurrence_current_d = xp.asarray(recurrence_current)
     recurrence_previous_d = xp.asarray(recurrence_previous)
     basis_d = xp.asarray(basis)
     gain_d = xp.asarray(gain)
-    dc_d = xp.asarray(dc_drive)
-    dt2 = dt * dt
 
+    if legacy:
+        dc_d = xp.asarray(dc_drive)
+        dt2 = dt * dt
     m_prev = xp.zeros((num_sources, div_z, div_y, div_x), dtype=xp.float64)
     m_cur = xp.zeros_like(m_prev)
     signal = xp.zeros((num_sources, n_samples), dtype=xp.float64)
 
+    first_sample_offset = 1 if legacy else 0
     for t in range(n_samples):
-        force_field = float(v_in[t]) * gain_d
-        # DC mode (k=0) follows the exact-impulse recurrence used by pytARD.
-        force_field[:, 0, 0, 0] = (
-            2.0 * m_cur[:, 0, 0, 0] - m_prev[:, 0, 0, 0] + dt2 * dc_d[:, t]
-        )
-        m_next = (
-            recurrence_current_d * m_cur
-            + recurrence_previous_d * m_prev
-            + force_field
-        )
-        signal[:, t] = (m_next * basis_d).sum(axis=(1, 2, 3))
+        if legacy:
+            force_field = float(v_in[t]) * gain_d
+            force_field[:, 0, 0, 0] = (
+                2.0 * m_cur[:, 0, 0, 0] - m_prev[:, 0, 0, 0] + dt2 * dc_d[:, t]
+            )
+            m_next = (
+                recurrence_current_d * m_cur
+                + recurrence_previous_d * m_prev
+                + force_field
+            )
+            observed_state = m_next
+        else:
+            observed_state = m_cur
+        signal[:, t] = (observed_state * basis_d).sum(axis=(1, 2, 3))
         if (
             capture is not None
             and t % stride == 0
@@ -428,7 +616,7 @@ def solve_modal_ard(
             # applying a 2-D inverse DCT over y/x.  This avoids materializing
             # the full 3-D pressure volume for every animation frame.
             plane_modes = (
-                m_next[source_index] * basis_z_d[:, None, None]
+                observed_state[source_index] * basis_z_d[:, None, None]
             ).sum(axis=0)
             plane_modes_host = (
                 cp.asnumpy(plane_modes) if cp is not None else np.asarray(plane_modes)
@@ -441,9 +629,14 @@ def solve_modal_ard(
             capture["frames"].append(
                 np.asarray(pressure_plane, dtype=np.float32)
             )
-            capture["times_s"].append(float((t + 1) * dt))
-        m_prev = m_cur
-        m_cur = m_next
+            capture["times_s"].append(float((t + first_sample_offset) * dt))
+        if not legacy:
+            m_next = (
+                recurrence_current_d * m_cur
+                + recurrence_previous_d * m_prev
+                + float(drive[t]) * gain_d
+            )
+        m_prev, m_cur = m_cur, m_next
 
     signal_host = cp.asnumpy(signal) if cp is not None else np.asarray(signal)
     if capture is not None:
@@ -510,15 +703,10 @@ class PytARDWaveBackend:
 
 @dataclass
 class GpuARDPytARDBackend:
-    """Backend for the optional ``gpuard/pytARD`` solver.
+    """Render and resample the shoebox modal response at the receiver.
 
-    pytARD is not distributed with PureSound; see ``_default_pytard_root`` for
-    how the checkout is located. The upstream project is script-oriented and
-    imports modules from its repo root (for example ``pytARD_3D`` and
-    ``common``).  This adapter adds that path during simulation, builds one 3D
-    air partition per source,
-    reads the microphone signal in memory, and resamples it to the requested
-    output sample rate when needed.
+    The legacy parameter adapter reads ``common.parameters`` from a user-owned
+    pytARD checkout. The v2 recurrence uses local parameters.
     """
 
     third_party_root: Optional[Path] = None
@@ -536,6 +724,11 @@ class GpuARDPytARDBackend:
     visualize: bool = False
     disable_notifications: bool = True
     last_excitation_metadata: Optional[dict[str, Any]] = field(
+        default=None,
+        init=False,
+        repr=False,
+    )
+    last_modal_metadata: Optional[dict[str, Any]] = field(
         default=None,
         init=False,
         repr=False,
@@ -574,15 +767,6 @@ class GpuARDPytARDBackend:
         use_cupy: bool,
         field_capture: Optional[dict[str, Any]] = None,
     ) -> np.ndarray:
-        root = self.third_party_root or _default_pytard_root()
-        if not root.exists():
-            raise ImportError(
-                f"pytARD was not found at {root}. It is an optional dependency "
-                "and is not distributed with PureSound (AGPL-3.0, not on PyPI). "
-                f"Clone {PYTARD_UPSTREAM_URL} and point "
-                f"{PYTARD_ROOT_ENV} at the checkout, or pass third_party_root."
-            )
-
         cp = _import_cupy() if use_cupy else None
         if self.material_modal_damping and not isinstance(scene, RoomSceneV2):
             raise ValueError(
@@ -592,12 +776,15 @@ class GpuARDPytARDBackend:
         spp = max(1, int(self.spatial_samples_per_wave_length))
         crossover = float(config.crossover_hz)
         nyq = low_fs / 2.0 - 1.0
-        # The modal grid must resolve a little above the crossover so the low
-        # band actually carries energy where it meets the high band. The grid
-        # cutoff is bounded by Nyquist and the ARD CFL stability limit
-        # (CFL = 3 * spp * fmax / Fs <= sqrt(1/3)).
-        cfl_fmax = 0.95 * math.sqrt(1.0 / 3.0) * low_fs / (3.0 * spp)
-        sim_fmax = min(max(float(config.low_fmax_hz), crossover * 1.2), nyq, cfl_fmax)
+        legacy = config.rir_algorithm == "legacy"
+        self.last_modal_metadata = None
+        if legacy:
+            cfl_fmax = 0.95 * math.sqrt(1.0 / 3.0) * low_fs / (3.0 * spp)
+            sim_fmax = min(max(float(config.low_fmax_hz), crossover * 1.2), nyq, cfl_fmax)
+        else:
+            # The sampled modal recurrence has poles of radius exp(-gamma*dt).
+            # It needs no explicit spatial CFL restriction.
+            sim_fmax = min(max(float(config.low_fmax_hz), 2.0 * crossover), nyq)
         if sim_fmax <= 0:
             raise ValueError(
                 f"low_sample_rate={low_fs} with spatial_samples_per_wave_length="
@@ -605,44 +792,81 @@ class GpuARDPytARDBackend:
             )
         xp = cp if cp is not None else np
 
-        with _pytard_import_path(root):
-            from common.parameters import SimulationParameters
+        room_dim = np.asarray(scene.room_dim, dtype=np.float64)
+        mic_pos = clip_position_to_room(scene.mic_pos, room_dim)
+        srcs = np.asarray(scene.source_pos, dtype=np.float64)
+        clipped_srcs = np.asarray(
+            [clip_position_to_room(src, room_dim) for src in srcs],
+            dtype=np.float64,
+        )
+        if legacy:
+            root = self.third_party_root or _default_pytard_root()
+            if not root.exists():
+                raise ImportError(
+                    f"pytARD was not found at {root}. It is an optional dependency "
+                    "and is not distributed with PureSound (AGPL-3.0, not on PyPI). "
+                    f"Clone {PYTARD_UPSTREAM_URL} and point "
+                    f"{PYTARD_ROOT_ENV} at the checkout, or pass third_party_root."
+                )
+            with _pytard_import_path(root):
+                from common.parameters import SimulationParameters
 
-            room_dim = np.asarray(scene.room_dim, dtype=np.float64)
-            mic_pos = clip_position_to_room(scene.mic_pos, room_dim)
-            srcs = np.asarray(scene.source_pos, dtype=np.float64)
-            clipped_srcs = np.asarray(
-                [clip_position_to_room(src, room_dim) for src in srcs],
-                dtype=np.float64,
-            )
-            sim_param = SimulationParameters(
+                sim_param = SimulationParameters(
+                    max_simulation_frequency=sim_fmax,
+                    T=float(config.duration),
+                    spatial_samples_per_wave_length=int(self.spatial_samples_per_wave_length),
+                    c=int(round(float(config.sound_speed))),
+                    Fs=low_fs,
+                    verbose=bool(self.verbose),
+                    visualize=bool(self.visualize),
+                )
+        else:
+            sim_param = SimpleNamespace(
                 max_simulation_frequency=sim_fmax,
-                T=float(config.duration),
                 spatial_samples_per_wave_length=int(self.spatial_samples_per_wave_length),
-                c=int(round(float(config.sound_speed))),
-                Fs=low_fs,
-                verbose=bool(self.verbose),
-                visualize=bool(self.visualize),
+                c=float(config.sound_speed),
+                delta_t=1.0 / low_fs,
+                number_of_samples=round(float(config.duration) * low_fs),
             )
-            # Solve the discrete Green's function directly.  pytARD's upstream
-            # ``Unit`` helper appends a delayed negative copy of a 41-tap FIR.
-            # Treating that bipolar probe as an RIR imprints (1-z^-41) comb
-            # zeros at 390.24 Hz intervals for 16 kHz audio.  The modal grid
-            # already limits the represented frequencies to ``sim_fmax`` and
-            # the hybrid crossover supplies the output band limit, so a causal
-            # unit sample is the correct uncoloured source here.
-            impulse = pytard_green_delta_excitation(
-                int(sim_param.number_of_samples),
-                amplitude=float(self.amplitude),
+
+        # Solve the discrete Green's function directly.  pytARD's upstream
+        # ``Unit`` helper appends a delayed negative copy of a 41-tap FIR.
+        # Treating that bipolar probe as an RIR imprints (1-z^-41) comb
+        # zeros at 390.24 Hz intervals for 16 kHz audio.  The modal grid
+        # already limits the represented frequencies to ``sim_fmax`` and
+        # the hybrid crossover supplies the output band limit, so a causal
+        # unit sample is the correct uncoloured source here.
+        impulse = pytard_green_delta_excitation(
+            int(sim_param.number_of_samples),
+            amplitude=float(self.amplitude),
+        )
+        self.last_excitation_metadata = {
+            "policy": PYTARD_EXCITATION_POLICY,
+            "nonzero_sample_count": 1,
+            "source_sample": 0,
+            "amplitude": float(self.amplitude),
+            "legacy_bipolar_fir_used": False,
+        }
+        if legacy:
+            self.last_excitation_metadata["solver_bandlimit_hz"] = float(sim_fmax)
+        else:
+            axis_divisions = _continuous_grid_divisions(
+                room_dim,
+                sim_param.c,
+                low_fs,
+                sim_fmax,
+                float(sim_param.spatial_samples_per_wave_length),
             )
-            self.last_excitation_metadata = {
-                "policy": PYTARD_EXCITATION_POLICY,
-                "nonzero_sample_count": 1,
-                "source_sample": 0,
-                "amplitude": float(self.amplitude),
-                "solver_bandlimit_hz": float(sim_fmax),
-                "legacy_bipolar_fir_used": False,
-            }
+            self.last_excitation_metadata.update(
+                solver_grid_frequency_hz=float(sim_fmax),
+                complete_axis_frequency_hz=(
+                    (axis_divisions - 1) * sim_param.c / (2.0 * room_dim)
+                ).tolist(),
+                modal_grid_shape_zyx=axis_divisions[::-1].tolist(),
+                position_basis="continuous_shoebox_cosine",
+                zero_mode="omitted",
+                forcing="sampled_modal_velocity_impulse",
+            )
 
         mic_signals = solve_modal_ard(
             sim_param=sim_param,
@@ -655,6 +879,7 @@ class GpuARDPytARDBackend:
             material_scene=(scene if self.material_modal_damping else None),
             material_modal_loss_scale=float(self.material_modal_loss_scale),
             field_capture=field_capture,
+            rir_algorithm=config.rir_algorithm,
         )
 
         low_rirs: list[np.ndarray] = []
@@ -662,23 +887,42 @@ class GpuARDPytARDBackend:
             signal = mic_signals[source_idx]
             if self.calibrate_output:
                 distance = float(np.linalg.norm(source - mic_pos))
-                signal = calibrate_pytard_signal(
-                    signal,
-                    distance,
-                    target_peak=float(self.calibration_peak),
-                    sample_rate=low_fs,
-                    rt60=float(scene.rt60) * float(self.rt60_decay_scale),
-                    apply_decay=bool(
-                        self.apply_rt60_decay and not self.material_modal_damping
-                    ),
-                    sound_speed=float(config.sound_speed),
-                )
+                apply_decay = self.apply_rt60_decay and not self.material_modal_damping
+                if legacy:
+                    signal = calibrate_pytard_signal(
+                        signal,
+                        distance,
+                        target_peak=float(self.calibration_peak),
+                        sample_rate=low_fs,
+                        rt60=float(scene.rt60) * float(self.rt60_decay_scale),
+                        apply_decay=bool(apply_decay),
+                        sound_speed=float(config.sound_speed),
+                    )
+                elif apply_decay:
+                    origin = round(distance * low_fs / float(config.sound_speed))
+                    signal = apply_rt60_decay_envelope(
+                        signal,
+                        low_fs,
+                        float(scene.rt60) * float(self.rt60_decay_scale),
+                        origin_idx=origin,
+                    )
             low_rirs.append(signal)
 
         low = pad_or_trim(low_rirs, int(round(config.duration * low_fs)))
         if low_fs != int(config.sample_rate):
             up, down = _resample_ratio(int(config.sample_rate), low_fs)
             low = np.asarray([resample_poly(channel, up, down) for channel in low])
+        if not legacy and self.calibrate_output:
+            # Convert the sampled wave-equation Green function into the unit
+            # monopole pressure response. The discrete delta has unit area
+            # only after division by the OUTPUT sample rate.
+            pressure_scale = 4.0 * math.pi * float(sim_param.c) ** 2 / config.sample_rate
+            low *= pressure_scale
+            self.last_modal_metadata = {
+                "direct_path_source_convention_matched": True,
+                "source_convention": "monopole_pressure_inverse_distance",
+                "pressure_scale": pressure_scale,
+            }
         low = coerce_rir_array(low, config.num_sources, config.num_samples)
         if field_capture is not None:
             field_capture["low_rir"] = low

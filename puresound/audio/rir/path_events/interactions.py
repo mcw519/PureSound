@@ -14,9 +14,11 @@ from dataclasses import replace
 
 import numpy as np
 
+from puresound.audio.rir.contracts import RIRAlgorithm
 from puresound.audio.rir.path_events.directivity import (
     FREQUENCY_DEPENDENT_DIRECTIVITIES,
     directivity_band_gain,
+    directivity_pressure_gain,
 )
 from puresound.audio.rir.path_events.geometry import (
     _BOUNDARY_GEOMETRY,
@@ -25,6 +27,7 @@ from puresound.audio.rir.path_events.geometry import (
     segment_scene_object_intersection_interval,
 )
 from puresound.audio.rir.path_events.schema import (
+    HIGHER_ORDER_SPECULAR_RETENTION,
     ComplexPathGainSpectrum,
     NormalizedAdmittanceModel,
     PathBandGain,
@@ -125,6 +128,38 @@ def _departure_band_gain(
     )
 
 
+def _interaction_pressure_gains(
+    scene: RoomSceneV2,
+    parent: PathEvent,
+    departure: np.ndarray,
+    arrival: np.ndarray,
+    rir_algorithm: RIRAlgorithm,
+) -> tuple[float, float]:
+    if rir_algorithm == "legacy":
+        return parent.source_directivity_gain, parent.receiver_directivity_gain
+
+    source_gain = parent.source_directivity_gain
+    receiver_gain = parent.receiver_directivity_gain
+    if parent.source_directivity_id not in FREQUENCY_DEPENDENT_DIRECTIVITIES:
+        source = next(
+            (item for item in scene.sources if item.transducer_id == parent.source_id),
+            None,
+        )
+        if source is not None:
+            source_gain = directivity_pressure_gain(
+                parent.source_directivity_id, source.pose.orientation_ypr_deg, departure
+            )
+    receiver = next(
+        (item for item in scene.receivers if item.transducer_id == parent.receiver_id),
+        None,
+    )
+    if receiver is not None:
+        receiver_gain = directivity_pressure_gain(
+            parent.receiver_directivity_id, receiver.pose.orientation_ypr_deg, -arrival
+        )
+    return source_gain, receiver_gain
+
+
 def augment_scene_path_events_with_interactions(
     event_set: PathEventSet,
     scene: RoomSceneV2,
@@ -139,6 +174,7 @@ def augment_scene_path_events_with_interactions(
     include_transmission: bool = True,
     include_diffraction: bool = True,
     include_scattering: bool = True,
+    rir_algorithm: RIRAlgorithm = "legacy",
 ) -> PathEventSet:
     """Add furniture transmission, edge diffraction, and wall scattering.
 
@@ -147,9 +183,8 @@ def augment_scene_path_events_with_interactions(
     detours per blocker with a bounded reference-frequency knife-edge gain.
     First-order wall scattering partitions each parent event's energy between
     its specular path and deterministic nearby surface samples. Higher-order
-    paths apply every encountered wall's specular retention; their removed
-    diffuse share is delegated to the FDN late field to avoid exponential path
-    branching.
+    paths apply every encountered wall's specular retention; their diffuse
+    share is not rendered.
     """
     if event_set.scene_id != scene.scene_id:
         raise ValueError("event set and scene IDs must match")
@@ -213,9 +248,7 @@ def augment_scene_path_events_with_interactions(
                             event.energy_partition_fraction
                             * specular_energy_retention
                         ),
-                        scattering_model=(
-                            "puresound.multi_order_specular_retention_fdn_diffuse.v1"
-                        ),
+                        scattering_model=HIGHER_ORDER_SPECULAR_RETENTION,
                     )
                 )
                 continue
@@ -307,6 +340,9 @@ def augment_scene_path_events_with_interactions(
                             models.get(event.surface_ids[0])
                         ],
                     )
+                    source_gain, receiver_gain = _interaction_pressure_gains(
+                        scene, event, departure, arrival, rir_algorithm
+                    )
                     candidate = PathEvent(
                         event_id=(
                             f"{event.event_id}:scatter:{branch:02d}"
@@ -342,12 +378,8 @@ def augment_scene_path_events_with_interactions(
                         receiver_directivity_id=(
                             event.receiver_directivity_id
                         ),
-                        source_directivity_gain=(
-                            event.source_directivity_gain
-                        ),
-                        receiver_directivity_gain=(
-                            event.receiver_directivity_gain
-                        ),
+                        source_directivity_gain=source_gain,
+                        receiver_directivity_gain=receiver_gain,
                         energy_partition_fraction=partition,
                         visible=True,
                         diffraction_model="none",
@@ -582,6 +614,9 @@ def augment_scene_path_events_with_interactions(
                         * available_pressure
                         / math.sqrt(1.0 + fresnel_v**2)
                     )
+                    source_gain, receiver_gain = _interaction_pressure_gains(
+                        scene, direct, departure, arrival, rir_algorithm
+                    )
                     diffraction_events.append(
                         PathEvent(
                             event_id=(
@@ -625,12 +660,8 @@ def augment_scene_path_events_with_interactions(
                             receiver_directivity_id=(
                                 direct.receiver_directivity_id
                             ),
-                            source_directivity_gain=(
-                                direct.source_directivity_gain
-                            ),
-                            receiver_directivity_gain=(
-                                direct.receiver_directivity_gain
-                            ),
+                            source_directivity_gain=source_gain,
+                            receiver_directivity_gain=receiver_gain,
                             visible=coefficient > 0.0,
                             diffraction_model=(
                                 "puresound.bounded_fresnel_edge.v1"
@@ -659,8 +690,7 @@ def augment_scene_path_events_with_interactions(
                 higher_order_scattering_loss_events
             ),
             "higher_order_scattering_policy": (
-                "per_interaction_specular_retention_with_diffuse_share_"
-                "delegated_to_fdn"
+                "per_interaction_specular_retention_without_diffuse_share"
             ),
             "scattering_reference_hz": float(
                 scattering_reference_hz

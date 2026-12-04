@@ -37,6 +37,7 @@ class RoomImpulseResponseSimulator:
     nsample: Optional[int] = None                  # RIR length; None = int(RT60 · fs)
     order: int = -1                                # reflection order; -1 = all
     hp_filter: bool = True                         # Allen–Berkley high-pass (removes the DC build-up)
+    rir_algorithm: RIRAlgorithm = "legacy"         # "v2" records geometric direct_sample for DRR/alignment
 ```
 
 The YAML block is `augmentation_reverb.simulator` with the same keys, plus
@@ -91,6 +92,10 @@ Returns `rir: Tensor[1, T]` (float32) and
  "source_receiver_distance": float,           # realised, m
  "drr_db": float}                             # compute_drr_db, 2.5 ms window
 ```
+
+When `rir_algorithm="v2"`, metadata also includes `"direct_sample"`
+(`floor(distance / sound_speed * sample_rate)`, or `None` if outside the RIR
+length), and `compute_drr_db` anchors on that sample.
 
 ## Exact distances: simulator versus bank
 

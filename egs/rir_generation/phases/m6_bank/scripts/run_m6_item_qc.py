@@ -11,6 +11,7 @@ from typing import Sequence
 from puresound.audio.rir.bank.qc import (
     DEFAULT_QC_SUMMARY_NAME,
     RIRBankQCPolicy,
+    RIR_BANK_QC_V2_POLICY_ID,
     audit_rir_bank_qc_release,
     run_rir_bank_qc,
 )
@@ -21,7 +22,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bank", type=Path, required=True)
     parser.add_argument("--manifest-name", default="rir_bank_manifest.json")
     parser.add_argument("--summary-name", default=DEFAULT_QC_SUMMARY_NAME)
-    parser.add_argument(
+    policy_options = parser.add_mutually_exclusive_group()
+    policy_options.add_argument("--rir-algorithm", choices=("legacy", "v2"), default="legacy")
+    policy_options.add_argument(
         "--policy-json",
         type=Path,
         help="Optional JSON object overriding the complete versioned QC policy.",
@@ -38,6 +41,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         policy = RIRBankQCPolicy.from_dict(
             json.loads(args.policy_json.read_text(encoding="utf-8"))
         )
+    elif args.rir_algorithm == "v2":
+        policy = RIRBankQCPolicy(policy_id=RIR_BANK_QC_V2_POLICY_ID)
     summary = run_rir_bank_qc(
         args.bank,
         manifest_name=args.manifest_name,

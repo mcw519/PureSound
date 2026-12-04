@@ -150,3 +150,53 @@ def test_air_filter_is_causal_distance_dependent_and_shortens_rt60():
     )
 
     assert 0.0 < adjusted < 1.2
+
+
+def test_reflected_event_uses_its_travel_distance_for_air_attenuation():
+    from puresound.audio.rir.path_events import (
+        generate_shoebox_path_events,
+        render_path_events,
+    )
+    from puresound.audio.rir.physics.propagation import (
+        apply_air_absorption,
+        make_path_air_absorption_filter,
+    )
+
+    rate = 16000
+    frequency = 6000
+    environment = {
+        "temperature_c": 20.0,
+        "relative_humidity_percent": 50.0,
+        "pressure_pa": 101325.0,
+    }
+    speed = 343.0
+    events = generate_shoebox_path_events(
+        dimensions_m=(20.0, 7.0, 4.0),
+        source_position_m=(2.0, 2.0, 1.0),
+        receiver_position_m=(4.0, 2.0, 1.0),
+        sound_speed_m_s=speed,
+        max_order=1,
+    ).events
+    direct = events[0]
+    long_reflection = max(events, key=lambda event: event.distance_m)
+    settings = {"sample_rate_hz": rate, "num_samples": 4096}
+    propagation = make_path_air_absorption_filter(rate, **environment)
+    dry = render_path_events([long_reflection], **settings)
+    wet = render_path_events(
+        [long_reflection], **settings, propagation_filter=propagation
+    )
+    old, _metadata = apply_air_absorption(dry, rate, direct.distance_m, **environment)
+
+    bin_index = frequency * dry.size // rate
+    direct_bin = np.fft.rfft(dry)[bin_index]
+
+    def loss(signal):
+        return -20.0 * np.log10(abs(np.fft.rfft(signal)[bin_index] / direct_bin))
+
+    expected = long_reflection.distance_m * _iso_9613_1_reference(frequency, 20.0, 50.0)
+    assert loss(wet) == pytest.approx(expected, abs=0.08)
+    assert expected - loss(old) > 1.0
+    assert not np.any(wet[: math.floor(long_reflection.delay_s * rate)])
+
+    # Interpolating FIR taps keeps the transfer continuous at a cache boundary.
+    np.testing.assert_allclose(propagation(10 - 1e-5), propagation(10 + 1e-5), atol=1e-6)

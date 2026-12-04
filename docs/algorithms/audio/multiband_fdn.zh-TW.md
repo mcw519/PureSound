@@ -61,7 +61,8 @@ design = design_multiband_fdn(
 Butterworth 高通與一個低通的串接 `H_0 ⋯ H_{k−1} L_k`（最低頻帶為 `L_0`，最高為
 `H_0 ⋯ H_{n−1}`）。這種二元切分對 Butterworth 對是功率互補的，且從 DC 延伸到
 Nyquist，所以晚場能量在頻帶邊界或 `fs/2` 以下都沒有頻譜空洞。
-`fdn_filterbank_power_response` 回傳總功率響應；渲染時會記錄其漣波。
+`fdn_filterbank_power_response` 回傳總功率響應（`fdn_band_power_weights` 則回傳
+供方向性射線傳輸使用的逐頻帶數值積分權重）；渲染時會記錄其漣波。
 
 一切都有 seed：相同輸入渲染出逐位元組相同的尾巴。
 

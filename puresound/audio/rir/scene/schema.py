@@ -146,6 +146,10 @@ class SurfaceMaterial:
                     "surface impedance real and imaginary spectra must share centers"
                 )
 
+    def reflection_loss_at(self, frequency_hz: float) -> float:
+        """Return the bounded fraction lost to absorption and transmission."""
+        return min(1.0, self.absorption.at(frequency_hz) + self.transmission.at(frequency_hz))
+
     def impedance_at(self, frequency_hz: float) -> Optional[complex]:
         """Return complex surface impedance in Pa*s/m, or ``None`` if unknown."""
         if self.impedance_real is None or self.impedance_imag is None:
@@ -672,8 +676,12 @@ class RoomSceneV2:
         return result
 
     def predicted_octave_rt60_s(
-        self, centers_hz: Optional[Iterable[float]] = None
+        self,
+        centers_hz: Optional[Iterable[float]] = None,
+        *,
+        include_transmission: bool = False,
     ) -> dict[str, float]:
+        """Estimate Sabine decay, optionally counting energy transmitted out of the room."""
         effective = self.effective_boundary_materials()
         centers = (
             _float_list(centers_hz)
@@ -687,13 +695,16 @@ class RoomSceneV2:
         )
         result: dict[str, float] = {}
         for center in centers:
-            equivalent_absorption = sum(
-                areas[boundary] * material.absorption.at(center)
+            loss_area = sum(
+                areas[boundary] * (
+                    material.reflection_loss_at(center)
+                    if include_transmission else material.absorption.at(center)
+                )
                 for boundary, material in effective.items()
             )
             result[f"{center:g}"] = float(
                 np.clip(
-                    coefficient * volume / max(equivalent_absorption, 1e-9),
+                    coefficient * volume / max(loss_area, 1e-9),
                     0.02,
                     20.0,
                 )

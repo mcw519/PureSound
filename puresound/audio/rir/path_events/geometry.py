@@ -383,12 +383,72 @@ def _fold_shoebox_position(
 def _shoebox_image_position(
     source_position_m: np.ndarray,
     dimensions_m: np.ndarray,
-    image_order_xyz: tuple[int, int, int],
+    image_order_xyz: tuple[int, int, int] | np.ndarray,
 ) -> np.ndarray:
     order = np.asarray(image_order_xyz, dtype=np.int64)
     translation = np.floor_divide(order + 1, 2)
     parity = np.where(order % 2 == 0, 1.0, -1.0)
     return 2.0 * translation * dimensions_m + parity * source_position_m
+
+
+def nearest_shoebox_image_distance(
+    dimensions_m: np.ndarray,
+    source_m: np.ndarray,
+    receiver_m: np.ndarray,
+    orders: np.ndarray,
+) -> float | None:
+    """Distance of the closest image in a supplied subset of the lattice."""
+    if orders.size == 0:
+        return None
+    images = _shoebox_image_position(source_m, dimensions_m, orders)
+    return float(np.min(np.linalg.norm(images - receiver_m, axis=1)))
+
+
+def shoebox_first_image_above_order_distance(
+    dimensions_m: np.ndarray,
+    source_m: np.ndarray,
+    receiver_m: np.ndarray,
+    max_order: int,
+) -> float:
+    """Distance of the closest image above ``max_order``; every shorter path is enumerated.
+
+    Along one axis an image moves away from the receiver as its order grows at
+    either sign, so the closest image above order N has order exactly N + 1.
+    """
+    order = int(max_order) + 1
+    shell = np.array([
+        (nx, ny, sign * (order - abs(nx) - abs(ny)))
+        for nx in range(-order, order + 1)
+        for ny in range(abs(nx) - order, order - abs(nx) + 1)
+        for sign in ((1, -1) if abs(nx) + abs(ny) < order else (1,))
+    ])
+    return float(nearest_shoebox_image_distance(dimensions_m, source_m, receiver_m, shell))
+
+
+def shoebox_order_within_radius(
+    dimensions_m: np.ndarray,
+    source_m: np.ndarray,
+    receiver_m: np.ndarray,
+    radius_m: float,
+) -> int:
+    """Maximum reflection order of any shoebox image within a path-length bound."""
+    orders = []
+    distances_squared = []
+    for extent, source, receiver in zip(dimensions_m, source_m, receiver_m):
+        # For order n along an axis, separation is at least (abs(n)-1)*L.
+        limit = int(np.ceil(radius_m / extent)) + 1
+        order = np.arange(-limit, limit + 1)
+        image = 2.0 * ((order + 1) // 2) * extent + np.where(order % 2, -source, source)
+        squared = (image - receiver) ** 2
+        within_axis = squared <= radius_m**2
+        orders.append(np.abs(order[within_axis]))
+        distances_squared.append(squared[within_axis])
+
+    x, y, z = distances_squared
+    contained = x[:, None, None] + y[None, :, None] + z[None, None, :] <= radius_m**2
+    x, y, z = orders
+    reflection_order = x[:, None, None] + y[None, :, None] + z[None, None, :]
+    return int(np.max(reflection_order, where=contained, initial=0))
 
 
 def _ordered_shoebox_image_path(

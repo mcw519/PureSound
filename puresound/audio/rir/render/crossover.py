@@ -46,7 +46,7 @@ def match_low_band_to_high_band(
     high_band: np.ndarray,
     config: HybridRIRConfig,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Scale the low band to the high band's level across the match band.
+    """Scale one input using the same overlap weighting on both.
 
     Returns the scaled band, the applied gain, and the gain *before* clipping.
     The two differ whenever ``crossover_match_gain_range`` binds; the caller
@@ -73,10 +73,8 @@ def match_low_band_to_high_band(
     raw_gain = high_rms * target_ratio / np.maximum(low_rms, 1e-12)
     gain_min, gain_max = config.crossover_match_gain_range
     gain = np.clip(raw_gain, float(gain_min), float(gain_max))
-    # The pytARD low band is peak-normalized, so this match is the only thing
-    # setting its level against the high band; a clipped gain ships a low band
-    # that is under- or over-level by an amount nothing else records.  Carry
-    # the raw value out so the caller can report the truncation.
+    # Report the unclipped value so the caller can reproduce the diagnostic
+    # even if a gain bound or the source-convention policy prevents applying it.
     return low_band * gain, gain, raw_gain
 
 
@@ -97,14 +95,15 @@ def hybrid_crossover_with_metadata(
     rir_low: np.ndarray,
     rir_high: np.ndarray,
     config: HybridRIRConfig,
+    *,
+    measure_unapplied_energy_gain: bool = False,
 ) -> tuple[np.ndarray, dict[str, Any]]:
     low = coerce_rir_array(rir_low, config.num_sources, config.num_samples)
     high = coerce_rir_array(rir_high, config.num_sources, config.num_samples)
     # Linkwitz-Riley (4th order = Butterworth applied twice), filtered causally
     # so the RIR stays causal (no pre-ringing before the direct path). The LR
-    # low- and high-pass share an identical phase response, so the two
-    # independently simulated bands stay time-aligned and sum to a flat
-    # magnitude across the crossover.
+    # filters sum to an all-pass for identical inputs. They do not align the
+    # phase of independently simulated transfers.
     sos_lp = butter(
         2,
         float(config.crossover_hz),
@@ -119,18 +118,23 @@ def hybrid_crossover_with_metadata(
         fs=int(config.sample_rate),
         output="sos",
     )
+    low_gain = np.ones((low.shape[0], 1), dtype=np.float64)
+    raw_low_gain = low_gain
+    unapplied_low_gain = None
+    effective_match_band_hz = effective_crossover_match_band(config)
+    if config.match_crossover_energy and config.rir_algorithm == "v2":
+        low, low_gain, raw_low_gain = match_low_band_to_high_band(low, high, config)
+    elif config.rir_algorithm == "v2" and measure_unapplied_energy_gain:
+        _, _, unapplied_low_gain = match_low_band_to_high_band(low, high, config)
+
     low_band = sosfilt(sos_lp, sosfilt(sos_lp, low, axis=-1), axis=-1)
     high_band = sosfilt(sos_hp, sosfilt(sos_hp, high, axis=-1), axis=-1)
-    low_gain = np.ones((low_band.shape[0], 1), dtype=np.float64)
-    raw_low_gain = low_gain
-    effective_match_band_hz = effective_crossover_match_band(config)
-    if config.match_crossover_energy:
+    if config.match_crossover_energy and config.rir_algorithm == "legacy":
         low_band, low_gain, raw_low_gain = match_low_band_to_high_band(
-            low_band,
-            high_band,
-            config,
+            low_band, high_band, config
         )
     out = low_band + high_band
+
     fade_samples = int(
         round(float(config.tail_fade_ms) * 1e-3 * float(config.sample_rate))
     )
@@ -189,6 +193,28 @@ def hybrid_crossover_with_metadata(
             "sample_count": int(fade_samples),
         },
     }
+    if config.rir_algorithm == "v2":
+        # Measure the blend at the actual crossover before the common tail fade.
+        # Compare with the magnitude we would get if these same phasors agreed.
+        omega = 2.0 * np.pi * float(config.crossover_hz) / float(config.sample_rate)
+        kernel = np.exp(-1j * omega * np.arange(config.num_samples))
+        low_at_fc = low_band @ kernel
+        high_at_fc = high_band @ kernel
+        aligned_magnitude = np.abs(low_at_fc) + np.abs(high_at_fc)
+        interference_db = [
+            float(20.0 * np.log10(np.clip(abs(lo + hi) / magnitude, 1e-12, 1.0)))
+            if magnitude > 1e-12 else None
+            for lo, hi, magnitude in zip(low_at_fc, high_at_fc, aligned_magnitude)
+        ]
+        metadata.update(
+            energy_matching_reference="same_bandpass_on_unfiltered_inputs",
+            interference_db_at_crossover_by_channel=interference_db,
+            phase_alignment_policy="physical_backend_timing",
+        )
+    if unapplied_low_gain is not None:
+        metadata["unapplied_low_band_rms_gain_by_channel"] = (
+            unapplied_low_gain[:, 0].tolist()
+        )
     return out.astype(np.float32), metadata
 
 

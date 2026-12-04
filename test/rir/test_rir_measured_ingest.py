@@ -9,6 +9,7 @@ import soundfile as sf
 from egs.rir_generation.phases.m6_bank.scripts.validate_m6_reproducible_generation import (
     _run_generator,
 )
+from puresound.audio.rir.bank import evaluation
 from puresound.audio.rir.bank.measured_ingest import (
     ASSUMED_MEASURED_ENVIRONMENT,
     MEASURED_TIME_ORIGIN_POLICY,
@@ -254,7 +255,7 @@ def test_alignment_treats_digital_silence_after_the_direct_path_as_prominent():
     assert "weak_direct_path" not in record.rejection_reasons
 
 
-def _write_view_item(root, stem, channels, distances):
+def _write_view_item(root, stem, channels, distances, measured_room=None):
     """One published-corpus record: audio plus the distance metadata beside it."""
     root.mkdir(parents=True, exist_ok=True)
     sf.write(
@@ -271,6 +272,7 @@ def _write_view_item(root, stem, channels, distances):
                             "channel": channel,
                             "label": "near_0" if channel == 0 else f"far_{channel}",
                             "distance_m": distance,
+                            **({"measured_room": measured_room} if measured_room else {}),
                         }
                         for channel, distance in enumerate(distances)
                     ],
@@ -336,8 +338,6 @@ def measured_bank(tmp_path_factory):
 @pytest.fixture(scope="module")
 def synthetic_bank(tmp_path_factory):
     """A QC'd synthetic bank from the reproducible generator, built once."""
-    # The generator renders its high band with the `hybrid-rir` extra.
-    pytest.importorskip("pyroomacoustics")
     root = tmp_path_factory.mktemp("synthetic") / "synth"
     _run_generator(root, workers=1)
     run_rir_bank_qc(root)
@@ -516,6 +516,15 @@ def test_measured_variant_makes_the_real_and_mixed_recipes_ready(
     ]
     assert rows and all(row["origin"] == "real" for row in rows)
 
+    # Acceptance needs a reference, and one whose rooms the release never trains on.
+    report = evaluation.evaluate_m6_release(tmp_path / "release")
+    assert report["measured_acceptance_evaluation"]["status"] == "not_evaluable"
+    assert "held_out_measured_acceptance_passed" in report["empirical_exit"]["missing_evidence"]
+    reused = evaluation.evaluate_m6_release(
+        tmp_path / "release", acceptance_reference_bank=measured_bank["pruned"]
+    )["measured_acceptance_evaluation"]
+    assert reused["status"] == "invalid" and reused["shared_acoustic_spaces"]
+
     with pytest.raises(ValueError, match="positive synthetic and real weight"):
         build_m6_variant_release(
             synthetic_bank,
@@ -523,3 +532,32 @@ def test_measured_variant_makes_the_real_and_mixed_recipes_ready(
             measured_bank_root=measured_bank["pruned"],
             mixed_origin_weights={"synthetic": 1.0},
         )
+
+
+def test_acceptance_groups_measured_channels_by_their_published_physical_room(tmp_path):
+    # Twenty acoustic spaces (as BUT has one per loudspeaker position) in five rooms.
+    for space in range(20):
+        room = {"room_id": f"hall{space % 5}", "volume_m3": 60.0 + 30.0 * (space % 5)}
+        for index in range(2):
+            distances = [0.8 + 0.1 * space, 2.0 + 0.5 * index, 3.4]
+            _write_view_item(
+                tmp_path / "view", f"probe_space{space}_{index:04d}",
+                [_decaying_rir(0, seed=100 * space + 10 * index + c) for c in range(3)],
+                distances, measured_room=room,
+            )
+    build_measured_m6_bank(tmp_path / "view", tmp_path / "bank", code_revision="test-revision")
+    prune_bank_to_qc_passed(tmp_path / "bank", tmp_path / "pruned")
+
+    rooms, spaces = evaluation._acceptance_rooms(tmp_path / "pruned")
+    assert sorted(rooms) == [f"hall{index}" for index in range(5)]
+    assert len(spaces) > 5
+    assert {channel["volume_m3"] for channel in rooms["hall2"]} == {120.0}
+    assert all("drr_residual_db_1000" in channel["values"] for channel in rooms["hall2"])
+
+    # A bank cannot fail against itself; five rooms are enough to evaluate it.
+    report = evaluation.compare_bank_to_measured_reference(
+        tmp_path / "pruned", tmp_path / "pruned"
+    )
+    assert report["measured_rooms"] == report["synthetic_rooms_in_measured_range"] == 5
+    statuses = {gate["status"] for gate in report["gates"].values()}
+    assert "fail" not in statuses and statuses != {"not_evaluable"}

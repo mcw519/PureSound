@@ -11,14 +11,17 @@ a fixed seed only when ``set_rng_seed`` is called before each render.  See
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 import numpy as np
 
 from puresound.audio.rir.contracts import HybridRIRConfig
 from puresound.audio.rir.render.arrays import pad_or_trim
-from puresound.audio.rir.render.crossover import align_high_band_direct
+from puresound.audio.rir.render.crossover import (
+    align_high_band_direct,
+    clip_rir_before_physical_arrival,
+)
 from puresound.audio.rir.render.high_frequency.obstacles import (
     apply_obstacle_high_frequency_effects,
 )
@@ -171,8 +174,16 @@ class PyroomacousticsHighFrequencyBackend:
             room = pra.ShoeBox(scene.room_dim, **room_kwargs)
             if self.air_absorption and hasattr(room, "set_air_absorption"):
                 room.set_air_absorption()
-        if isinstance(scene, RoomSceneV2) and hasattr(room, "set_sound_speed"):
-            room.set_sound_speed(float(scene.environment.sound_speed_m_s))
+        sound_speed = (
+            float(scene.environment.sound_speed_m_s)
+            if isinstance(scene, RoomSceneV2)
+            else float(config.sound_speed)
+        )
+        if (
+            (isinstance(scene, RoomSceneV2) or config.rir_algorithm == "v2")
+            and hasattr(room, "set_sound_speed")
+        ):
+            room.set_sound_speed(sound_speed)
         if self.ray_tracing and hasattr(room, "set_ray_tracing"):
             try:
                 room.set_ray_tracing(
@@ -199,12 +210,24 @@ class PyroomacousticsHighFrequencyBackend:
         room.add_microphone_array(np.asarray(scene.mic_pos, dtype=np.float64).reshape(3, 1))
         room.compute_rir()
 
+        # Every ISM and ray-tracing path includes this same algorithmic latency.
+        # Remove it before trimming so a strong echo cannot set the time origin.
+        delay = (
+            int(pra.constants.get("frac_delay_length")) // 2
+            if config.rir_algorithm == "v2"
+            else 0
+        )
         rirs = []
         for source_idx in range(config.num_sources):
             raw = np.asarray(room.rir[0][source_idx], dtype=np.float64)
-            rirs.append(raw)
+            rirs.append(raw[delay:])
         rir = pad_or_trim(rirs, config.num_samples)
-        rir = align_high_band_direct(rir, scene, config)
+        if config.rir_algorithm == "v2":
+            rir = clip_rir_before_physical_arrival(
+                rir, scene, replace(config, sound_speed=sound_speed)
+            )
+        else:
+            rir = align_high_band_direct(rir, scene, config)
         return apply_obstacle_high_frequency_effects(rir, scene, config)
 
 

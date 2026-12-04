@@ -23,14 +23,23 @@ enforces this.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import Enum
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, Literal, Mapping, Optional, Sequence
 
 import numpy as np
 
 
 RIR_CONTRACT_VERSION = "puresound.rir.contracts.v1"
+
+RIRAlgorithm = Literal["legacy", "v2"]
+MIC_PLACEMENTS = ("free", "table", "wall", "ceiling")
+RIR_V2_RENDER_REVISION = 21
+
+
+def validate_rir_algorithm(value: str) -> None:
+    if value not in ("legacy", "v2"):
+        raise ValueError("rir_algorithm must be 'legacy' or 'v2'")
 
 #: Axis order of every in-memory RIR array in this codebase.
 RIR_AXIS_ORDER: tuple[str, str] = ("channel", "sample")
@@ -355,12 +364,50 @@ class HybridRIRConfig:
     #:
     #: The pytARD low band is peak-normalized (``calibrate_pytard_signal``
     #: divides out the solver's own amplitude and re-imposes 1/r by hand), so
-    #: this match is the only thing that gives it a level relative to the high
+    #: in legacy this match is what gives it a level relative to the high
     #: band.  The upper bound must therefore sit above the gains sampled scenes
     #: actually need, with headroom, while still bounding a degenerate
     #: near-silent low band.  Saturation is reported in the crossover metadata.
     crossover_match_gain_range: tuple[float, float] = (1e-4, 8.0)
     preserve_source_convention_at_crossover: bool = True
+    rir_algorithm: RIRAlgorithm = "legacy"
+    #: Relative weights of where the microphone sits: ``free`` (in the air,
+    #: ``mic_height_range`` and ``mic_margin`` apply), ``table`` (above a table
+    #: placed under it), ``wall`` or ``ceiling`` (next to that boundary).
+    mic_placement_weights: tuple[tuple[str, float], ...] = (("free", 1.0),)
+    #: Distance from the table top, wall or ceiling, drawn log-uniformly so a
+    #: flush microphone and one a hand's width away are equally likely.
+    mic_surface_offset_range: tuple[float, float] = (0.01, 0.25)
+
+    def __post_init__(self) -> None:
+        validate_rir_algorithm(self.rir_algorithm)
+        placements = dict(self.mic_placement_weights)
+        if (
+            not placements
+            or len(placements) != len(self.mic_placement_weights)
+            or not set(placements) <= set(MIC_PLACEMENTS)
+            or min(placements.values()) < 0.0
+            or sum(placements.values()) <= 0.0
+        ):
+            raise ValueError(
+                f"mic_placement_weights needs distinct kinds from {MIC_PLACEMENTS} "
+                "with non-negative weights that are not all zero"
+            )
+        low, high = self.mic_surface_offset_range
+        if not 0.0 < low <= high:
+            raise ValueError("mic_surface_offset_range must satisfy 0 < low <= high")
+
+    def serialized_fields(self) -> dict[str, Any]:
+        """Fields for hashes and sidecars.
+
+        A field added after banks were first released appears only when it
+        differs from its default, so an earlier configuration keeps its bytes.
+        """
+        data = asdict(self)
+        for name in ("rir_algorithm", "mic_placement_weights", "mic_surface_offset_range"):
+            if getattr(self, name) == type(self).__dataclass_fields__[name].default:
+                data.pop(name)
+        return data
 
     @property
     def num_sources(self) -> int:

@@ -69,7 +69,7 @@ jobs:
           enable-cache: true
           cache-dependency-glob: uv.lock
       - name: Install
-        run: uv sync --locked --group dev --extra cpu
+        run: uv sync --locked --group dev --extra cpu ${{ runner.os == 'Linux' && '--extra hybrid-rir' || '' }}
       # int8 kernels, and so the flash graphs' accuracy and speed, depend on the
       # instruction set (VNNI above all), which hosted runners do not promise.
       - name: CPU
