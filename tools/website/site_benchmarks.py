@@ -13,6 +13,9 @@ percentiles. Filters narrow by task, role, platform, variant, engine and text.
 
 from __future__ import annotations
 
+import re
+from collections.abc import Callable
+
 from site_chrome import FILTER_SCRIPT, TASKS, esc, page, segmented, t
 from site_markdown import Links
 
@@ -120,6 +123,37 @@ def merge(history: dict, records: list[dict], keep: int) -> dict:
     return merged
 
 
+def revision_title(message: str | None, head: str | None = None) -> str | None:
+    """A commit message's one-line title; a pull request's merge gives the PR's.
+
+    The same rule as puresound.inference.benchmark.revision_title, which this
+    site cannot import: "Merge pull request #27 from owner/branch" followed by
+    the PR title becomes "#27 <title>".
+    """
+    lines = [line.strip() for line in (message or "").splitlines() if line.strip()]
+    if not lines:
+        return None
+    merge = re.match(r"Merge pull request (#\d+)", lines[0])
+    if merge:
+        # A merge with no body: the pull request's first commit, ``head``, names it.
+        named = lines[1:] or [line.strip() for line in (head or "").splitlines() if line.strip()]
+        if named:
+            return f"{merge.group(1)} {named[0]}"
+    return lines[0]
+
+
+def fill_titles(history: dict, log: Callable[..., str | None]) -> dict:
+    """Give runs recorded before records carried a title one from ``log(*git_log_args)``."""
+    for run in history.get("runs", []):
+        if not run.get("title"):
+            revision = run["revision"]
+            title = revision_title(log("-1", "--format=%B", revision),
+                                   log("--reverse", "--format=%s", f"{revision}^1..{revision}^2"))
+            if title:
+                run["title"] = title
+    return history
+
+
 def _variant_order(variants) -> list[str]:
     return sorted(variants, key=lambda variant: (variant != "default", variant))
 
@@ -140,15 +174,25 @@ def _series(
 
 
 def _latest_item(
-    run: dict | None, model: str, variant: str, platform: str, engine: str = "portable"
+    run: dict | None, model: str, variant: str, platform: str, engine: str = "portable", *,
+    mode: str | None = None,
 ) -> dict | None:
     if run is None:
         return None
     for item in run["platforms"].get(platform, {}).get("results", []):
         if (item["model_id"] == model and item["variant"] == variant
-                and (item.get("engine") or "portable") == engine):
+                and (item.get("engine") or "portable") == engine and not item.get("parallel")
+                and (mode is None or (item.get("mode") or "clip") == mode)):
             return item
     return None
+
+
+def headline_item(run: dict, model: str, platform: str) -> dict | None:
+    """The default portable measurement, with a fallback for older site history."""
+    if run["platforms"].get(platform, {}).get("protocol") == BENCHMARK_PROTOCOL:
+        return _latest_item(run, model, "default", platform)
+    return (_latest_item(run, model, "default", platform, mode="stream")
+            or _latest_item(run, model, "default", platform, mode="clip"))
 
 
 def _model_combinations(runs: list[dict], model: str) -> list[tuple[str, str]]:

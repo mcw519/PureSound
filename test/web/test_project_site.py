@@ -116,6 +116,30 @@ def test_legacy_clip_rtf_is_not_mixed_into_the_per_hop_trend(bench):
     assert bench._series(history["runs"], "ns-model", "default", "linux") == [(1, 0.3)]
 
 
+def test_homepage_speed_uses_the_default_portable_measurement(bench):
+    current = _record("new", "Darwin", "2026-10-02T00:00:00+00:00", 0.3)
+    current["results"].reverse()  # The native and flash entries come first.
+    (latest,) = bench.merge({}, [current], keep=10)["runs"]
+    assert bench.headline_item(latest, "ns-model", "macos")["rtf"] == 0.3
+
+    legacy = {"platforms": {"macos": {"results": [
+        {"model_id": "ns-model", "variant": "default", "mode": "clip", "rtf": 0.1, "parallel": True},
+        {"model_id": "ns-model", "variant": "default", "mode": "clip", "rtf": 0.4},
+        {"model_id": "ns-model", "variant": "default", "mode": "stream", "rtf": 0.5},
+    ]}}}
+    assert bench.headline_item(legacy, "ns-model", "macos")["rtf"] == 0.5
+    legacy["platforms"]["macos"]["results"].pop()
+    assert bench.headline_item(legacy, "ns-model", "macos")["rtf"] == 0.4
+
+
+def test_runs_without_a_title_get_one_from_git(bench):
+    history = bench.merge({}, [_record("abc", "Linux", "2026-10-01T00:00:00+00:00", 0.3)], keep=10)
+    logs = {("-1", "--format=%B", "abc"): "Merge pull request #5 from me/x\n",
+            ("--reverse", "--format=%s", "abc^1..abc^2"): "feat: five\n"}
+    bench.fill_titles(history, lambda *args: logs.get(args))
+    assert history["runs"][0]["title"] == "#5 feat: five"
+
+
 def test_the_oldest_runs_drop_off_and_the_newest_cards_win(bench):
     history = {}
     for day in range(1, 5):
