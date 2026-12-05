@@ -114,6 +114,13 @@ def test_legacy_clip_rtf_is_not_mixed_into_the_per_hop_trend(bench):
 
     assert history["runs"][0]["platforms"]["linux"]["protocol"] == "legacy_whole_clip_rtf_v1"
     assert bench._series(history["runs"], "ns-model", "default", "linux") == [(1, 0.3)]
+    current["title"] = "Per-hop measurements"
+    runs = bench.merge({}, [old, current], keep=10)["runs"]
+    chart = bench._chart(runs, "ns-model", [("default", "portable")], ["linux"])
+    assert chart.count('class="hit"') == 1
+    assert 'tabindex="0"' in chart and 'data-tip=' in chart
+    assert "Per-hop measurements" in chart and "Linux cpu" in chart
+    assert "p95 9.50 ms" in chart
 
 
 def test_homepage_speed_uses_the_default_portable_measurement(bench):
@@ -274,10 +281,11 @@ def test_benchmarks_carry_cards_filters_and_flags(built):
     assert 'data-toggle="v-flash"' in page and 'data-toggle="e-portable"' in page
     assert 'data-toggle="e-native-frame"' in page and "frame-block batching not used" in page
     # A default artifact over the budget is flagged; the flash one is not held to it.
-    assert ('<td class="num p-linux is-over">0.620<small class="hop-details">'
-            '6.20 / 9.50 ms · 2 / 3000 over</small></td>') in page
-    assert ('<td class="num p-linux">0.558<small class="hop-details">'
-            '5.58 / 8.50 ms · 0 / 3000 over</small></td>') in page
+    assert '<td class="num p-linux is-over">0.620</td>' in page
+    assert '<td class="num p-linux">0.558</td>' in page
+    assert '<details class="latest-latency">' in page
+    assert '<span>6.20 / 9.50 ms</span>' in page and '2 / 3000</span>' in page
+    assert '<span>5.58 / 8.50 ms</span>' in page and '0 / 3000</span>' in page
     # The flash graph's distance from its float graph, per platform; a broken one is flagged.
     assert '<td class="num p-linux quiet">0.012</td>' in page
     assert '<td class="num p-windows quiet is-over">0.310</td>' in page

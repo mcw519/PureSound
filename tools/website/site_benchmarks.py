@@ -65,6 +65,10 @@ ZH_TW = {
     "Measured by": "量測工具",
     "Values above the budget are red.": "超過預算的數值以紅色標示。",
     "Mean / p95 hop latency; over-budget calls": "平均／p95 hop 延遲；超時次數",
+    "Latest latency details": "最新延遲明細",
+    "Variant / engine": "版本／引擎",
+    "Over budget": "超時",
+    "CPU changed": "CPU 已更換",
     "engine": "引擎",
     "int8 vs float": "int8 與浮點差距",
 }
@@ -207,12 +211,57 @@ def _model_combinations(runs: list[dict], model: str) -> list[tuple[str, str]]:
     return sorted(combinations, key=lambda pair: (_variant_order([pair[0]])[0], ENGINE_ORDER.index(pair[1])))
 
 
-def _chart(runs: list[dict], model: str, variants: list[str], platforms: list[str]) -> str:
+def _hop_details(item: dict) -> str:
+    mean, p95 = item.get("mean_hop_ms"), item.get("p95_hop_ms")
+    if mean is None or p95 is None:
+        return ""
+    return (f'<small class="hop-details"><span>{mean:.2f} / {p95:.2f} ms</span>'
+            f'<span>{t("Over budget")} {int(item.get("over_hop_budget") or 0)} / '
+            f'{int(item.get("timed_hops") or 0)}</span></small>')
+
+
+def _run_tip(run: dict, previous: dict | None, model: str, combinations: list[tuple[str, str]],
+             platforms: list[str]) -> tuple[str, str]:
+    date = run["created_at"][:10]
+    revision = run["revision"][:7]
+    title = run.get("title") or ""
+    sections = []
+    for platform in platforms:
+        summary = run["platforms"].get(platform, {})
+        if summary.get("protocol") != BENCHMARK_PROTOCOL:
+            continue
+        rows = []
+        for variant, engine in combinations:
+            item = _latest_item(run, model, variant, platform, engine)
+            if item is None:
+                continue
+            p95 = item.get("p95_hop_ms")
+            detail = f' <small>p95 {p95:.2f} ms</small>' if p95 is not None else ""
+            rows.append(f'<li class="v-{esc(variant)} e-{esc(engine)}"><span>{esc(variant)} · {esc(engine)}</span>'
+                        f'<span class="tip-value"><strong class="mono">{float(item["rtf"]):.3f}</strong>{detail}</span></li>')
+        if not rows:
+            continue
+        cpu = summary.get("machine", {}).get("cpu")
+        previous_cpu = ((previous or {}).get("platforms", {}).get(platform, {}).get("machine", {}).get("cpu"))
+        changed = f' · {t("CPU changed")}' if cpu and previous_cpu and cpu != previous_cpu else ""
+        sections.append(f'<section class="p-{platform}"><b><i class="swatch c-{platform}" aria-hidden="true"></i>'
+                        f'{LABELS[platform]}</b> <small>{esc(cpu or "")}{changed}</small><ul>{"".join(rows)}</ul></section>')
+    describe = " · ".join(part for part in (revision, date, title) if part)
+    markup = f'<div class="tip-head"><b class="mono">{esc(revision)}</b> · {esc(date)}<span>RTF</span></div>'
+    if title:
+        markup += f'<div class="tip-title">{esc(title)}</div>'
+    return markup + "".join(sections), describe
+
+
+def _chart(runs: list[dict], model: str, combinations: list[tuple[str, str]], platforms: list[str]) -> str:
+    runs = [run for run in runs if any(
+        summary.get("protocol") == BENCHMARK_PROTOCOL and any(item["model_id"] == model for item in summary["results"])
+        for summary in run["platforms"].values()
+    )]
+    if not runs:
+        return ""
     width, height, left, right, top, bottom = 520, 188, 40, 8, 12, 26
-    model_engines = {engine for _, engine in _model_combinations(runs, model)}
-    engines = [engine for engine in ENGINE_ORDER if engine in model_engines]
-    values = [rtf for p in platforms for v in variants for engine in engines
-              for _, rtf in _series(runs, model, v, p, engine)]
+    values = [rtf for p in platforms for v, e in combinations for _, rtf in _series(runs, model, v, p, e)]
     ceiling = max([RTF_BUDGET, *values]) * 1.12
     span = max(1, len(runs) - 1)
 
@@ -222,7 +271,7 @@ def _chart(runs: list[dict], model: str, variants: list[str], platforms: list[st
     def y(value: float) -> float:
         return top + (height - top - bottom) * (1 - value / ceiling)
 
-    parts = [f'<svg viewBox="0 0 {width} {height}" role="img" aria-label="{esc(model)}: '
+    parts = [f'<svg viewBox="0 0 {width} {height}" role="group" aria-label="{esc(model)}: '
              f'per-hop RTF per run on each platform and engine">']
     for tick in [ceiling * i / 4 for i in range(5)]:
         parts.append(f'<line class="grid" x1="{left}" x2="{width - right}" y1="{y(tick):.1f}" y2="{y(tick):.1f}"/>')
@@ -238,35 +287,25 @@ def _chart(runs: list[dict], model: str, variants: list[str], platforms: list[st
             parts.append(f'<text class="axis" x="{x(len(runs) - 1):.1f}" y="{height - 7}" text-anchor="end">'
                          f'{esc(runs[-1]["revision"][:7])}</text>')
     for platform in platforms:
-        for variant in variants:
-            for engine in engines:
-                points = _series(runs, model, variant, platform, engine)
-                if not points:
-                    continue
-                tags = f"p-{platform} v-{esc(variant)} e-{esc(engine)}"
-                patterns = []
-                if variant != "default":
-                    patterns.append("alt")
-                if engine != "portable":
-                    patterns.append("native")
-                dash = " " + " ".join(patterns) if patterns else ""
-                path = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in points)
-                parts.append(f'<polyline class="line c-{platform}{dash} {tags}" points="{path}"/>')
-                for i, v in points:
-                    item = _latest_item(runs[i], model, variant, platform, engine)
-                    p95 = item.get("p95_hop_ms") if item else None
-                    detail = f", p95 {p95:.2f} ms" if p95 is not None else ""
-                    summary = runs[i]["platforms"].get(platform, {})
-                    cpu = summary.get("machine", {}).get("cpu")
-                    title = runs[i].get("title")
-                    run_title = f" ({title})" if title else ""
-                    machine = f", CPU {cpu}" if cpu else ""
-                    label = (f"{LABELS.get(platform, platform)} {variant} {engine} @ "
-                             f"{runs[i]['revision'][:7]}{run_title}: RTF {v:.3f}{detail}{machine}")
-                    parts.append(
-                        f'<circle class="dot c-{platform} {tags}" cx="{x(i):.1f}" '
-                        f'cy="{y(v):.1f}" r="2.75"><title>{esc(label)}</title></circle>'
-                    )
+        for variant, engine in combinations:
+            points = _series(runs, model, variant, platform, engine)
+            if not points:
+                continue
+            tags = f"p-{platform} v-{esc(variant)} e-{esc(engine)}"
+            dash = (" alt" if variant != "default" else "") + (" native" if engine != "portable" else "")
+            path = " ".join(f"{x(i):.1f},{y(v):.1f}" for i, v in points)
+            parts.append(f'<polyline class="line c-{platform}{dash} {tags}" points="{path}"/>')
+            for i, v in points:
+                parts.append(f'<circle class="dot c-{platform} {tags}" cx="{x(i):.1f}" '
+                             f'cy="{y(v):.1f}" r="2.75"/>')
+    for i, run in enumerate(runs):
+        markup, label = _run_tip(run, runs[i - 1] if i else None, model, combinations, platforms)
+        x0 = (x(i - 1) + x(i)) / 2 if i else left
+        x1 = (x(i) + x(i + 1)) / 2 if i + 1 < len(runs) else width - right
+        tab = 0 if i == len(runs) - 1 else -1
+        parts.append(f'<rect class="hit" x="{x0:.2f}" y="{top}" width="{x1 - x0:.2f}" height="{height - top - bottom}" '
+                     f'tabindex="{tab}" role="button" aria-label="{esc(label)}" data-tip="{esc(markup)}">'
+                     f'<title>{esc(label)}</title></rect>')
     parts.append("</svg>")
     return "".join(parts)
 
@@ -276,13 +315,7 @@ def _rtf_cell(item: dict | None, variant: str, platform: str) -> str:
         return f'<td class="num p-{platform} quiet">—</td>'
     rtf = float(item["rtf"])
     over = " is-over" if variant == "default" and rtf >= RTF_BUDGET else ""
-    mean = item.get("mean_hop_ms")
-    p95 = item.get("p95_hop_ms")
-    details = ""
-    if mean is not None and p95 is not None:
-        details = (f'<small class="hop-details">{mean:.2f} / {p95:.2f} ms · '
-                   f'{int(item.get("over_hop_budget") or 0)} / {int(item.get("timed_hops") or 0)} over</small>')
-    return f'<td class="num p-{platform}{over}">{rtf:.3f}{details}</td>'
+    return f'<td class="num p-{platform}{over}">{rtf:.3f}</td>'
 
 
 def _card(model: str, info: dict, variants: list[str], runs: list[dict], platforms: list[str],
@@ -319,12 +352,20 @@ def _card(model: str, info: dict, variants: list[str], runs: list[dict], platfor
 
     head = "".join(f'<th class="num p-{p}">{LABELS[p]}</th>' for p in platforms)
     combinations = _model_combinations(runs, model)
-    rows = "".join(
-        f'<tr class="v-{esc(v)} e-{esc(engine)}"><td>{esc(v)}</td><td>{esc(engine)}</td>'
-        + "".join(_rtf_cell(_latest_item(latest, model, v, p, engine), v, p) for p in platforms)
-        + "</tr>"
-        for v, engine in combinations
-    )
+    rows, details = [], []
+    for variant, engine in combinations:
+        items = {p: _latest_item(latest, model, variant, p, engine) for p in platforms}
+        configuration = f'{esc(variant)} <small>{esc(engine)}</small>'
+        tags = f'v-{esc(variant)} e-{esc(engine)}'
+        cells = "".join(_rtf_cell(item, variant, p) for p, item in items.items())
+        rows.append(f'<tr class="{tags}"><th scope="row">{configuration}</th>{cells}</tr>')
+        platforms_with_latency = []
+        for p, item in items.items():
+            if item and (latency_detail := _hop_details(item)):
+                platforms_with_latency.append(f'<div class="p-{p}"><b>{LABELS[p]}</b>{latency_detail}</div>')
+        if platforms_with_latency:
+            details.append(f'<section class="{tags}"><b>{configuration}</b>'
+                           f'<div class="hop-grid">{"".join(platforms_with_latency)}</div></section>')
     # How far each int8 graph landed from the float one on each runner's CPU.
     for v in variants:
         items = {p: _latest_item(latest, model, v, p, "portable") for p in platforms}
@@ -338,8 +379,12 @@ def _card(model: str, info: dict, variants: list[str], runs: list[dict], platfor
             else:
                 over = " is-over" if error >= INT8_MAX_RELATIVE_ERROR else ""
                 cells.append(f'<td class="num p-{p} quiet{over}">{float(error):.3f}</td>')
-        rows += (f'<tr class="v-{esc(v)} int8-row"><td class="quiet">{esc(v)} · {t("int8 vs float")}</td>'
-                 + "".join(cells) + "</tr>")
+        rows.append(f'<tr class="v-{esc(v)} e-portable int8-row"><th scope="row" class="quiet">'
+                    f'{esc(v)} <small>{t("int8 vs float")}</small></th>{"".join(cells)}</tr>')
+    latency_details = (f'<details class="latest-latency"><summary>{t("Latest latency details")}</summary>'
+                       f'<p class="quiet">{t("Mean / p95 hop latency; over-budget calls")}</p>'
+                       f'{"".join(details)}</details>') if details else ""
+    chart = _chart(runs, model, combinations, platforms)
     default_file = (artifacts.get("default") or {}).get("file") or "—"
     default_size = (artifacts.get("default") or {}).get("size_bytes")
     card = info.get("card")
@@ -360,9 +405,10 @@ def _card(model: str, info: dict, variants: list[str], runs: list[dict], platfor
 <button class="card-more" type="button" data-more hidden>{t("More")}</button>
 {f'<dl class="facts">{"".join(facts)}</dl>' if facts else ''}
 <ul class="artifacts">{''.join(artifact_rows)}</ul>
-<figure class="chart">{_chart(runs, model, variants, platforms)}</figure>
+{f'<figure class="chart">{chart}</figure>' if chart else ''}
 <div class="mini-wrap"><table class="table mini"><caption class="caps">{t("Latest per-hop RTF")}</caption>
-<thead><tr><th>{t("variant")}</th><th>{t("engine")}</th>{head}</tr></thead><tbody>{rows}</tbody></table></div>
+<thead><tr><th>{t("Variant / engine")}</th>{head}</tr></thead><tbody>{''.join(rows)}</tbody></table>
+{latency_details}</div>
 <div class="model-footer"><div class="model-meta"><span>{t("Default artifact")}</span>
 <strong>{esc(default_file)}{f" · {default_size / 1e6:.1f} MB" if default_size else ""}</strong></div>{link}</div>
 </article>"""
@@ -387,7 +433,24 @@ CSS = """
 .variant-name { color: var(--ink); font-weight: 500; }
 .artifact-note { color: var(--ink-2); line-height: 1.4; }
 .chart { margin: 12px 0 0; }
-.chart svg { width: 100%; height: auto; }
+.chart svg { display: block; width: 100%; height: auto; }
+.chart .hit { fill: transparent; cursor: crosshair; }
+.chart .hit:is(:hover, :focus-visible) { fill: var(--ink); fill-opacity: 0.06; }
+.chart .hit:focus-visible { outline: none; stroke: var(--ink-3); stroke-width: 1; }
+.chart-tip { position: fixed; z-index: 30; width: min(300px, calc(100vw - 16px)); max-height: calc(100dvh - 16px);
+  overflow: auto; overscroll-behavior: contain; padding: 10px 12px; border: 1px solid var(--line-strong);
+  border-radius: var(--radius-panel); background: var(--canvas); box-shadow: 0 8px 28px #0002;
+  color: var(--ink); font-size: var(--text-small); pointer-events: none; overflow-wrap: anywhere; }
+.chart-tip.is-pinned { pointer-events: auto; }
+.chart-tip .tip-head { display: flex; gap: 4px; }
+.chart-tip .tip-head span { margin-left: auto; color: var(--ink-3); }
+.chart-tip .tip-title { font-weight: 600; }
+.chart-tip section { padding-top: 7px; margin-top: 7px; border-top: 1px solid var(--line); }
+.chart-tip .swatch { margin-right: 6px; vertical-align: middle; }
+.chart-tip small { margin-left: 6px; color: var(--ink-3); }
+.chart-tip ul { list-style: none; margin: 3px 0 0; padding: 0; }
+.chart-tip li { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+.chart-tip .tip-value { text-align: right; }
 .chart .grid { stroke: var(--line); stroke-width: 1; }
 .chart .axis { fill: var(--ink-3); font-family: var(--font-mono); font-size: 10.5px; }
 .chart .budget { stroke: var(--bad); stroke-width: 1.25; stroke-dasharray: 2 4; }
@@ -399,11 +462,20 @@ CSS = """
 .chart .line.c-linux { stroke: var(--linux); } .chart .dot.c-linux { fill: var(--linux); }
 .chart .line.c-macos { stroke: var(--macos); } .chart .dot.c-macos { fill: var(--macos); }
 .chart .line.c-windows { stroke: var(--windows); } .chart .dot.c-windows { fill: var(--windows); }
-.mini-wrap { margin-top: 8px; overflow-x: auto; }
-.table.mini td:first-child { white-space: normal; }
+.mini-wrap { margin-top: 8px; min-width: 0; }
+.table.mini { width: 100%; table-layout: fixed; }
+.table.mini th, .table.mini td { padding: 7px 4px; font-size: var(--text-small); white-space: normal; overflow-wrap: anywhere; }
+.table.mini th:first-child { width: 34%; }
+.table.mini tbody th { text-align: left; text-transform: none; letter-spacing: 0; }
+.table.mini tbody th small { display: block; color: var(--ink-3); font-weight: 400; }
 .table caption { padding-bottom: 4px; text-align: left; }
 .table td.is-over { color: var(--bad); font-weight: 600; }
-.table .hop-details { display: block; color: var(--ink-3); font-size: 10px; font-weight: 400; white-space: nowrap; }
+.latest-latency { margin-top: 8px; font-size: var(--text-small); }
+.latest-latency summary { cursor: pointer; }
+.latest-latency section { border-top: 1px solid var(--line); padding: 6px 0; }
+.latest-latency section > b small { margin-left: 4px; color: var(--ink-2); }
+.hop-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr)); gap: 6px; margin-top: 4px; }
+.hop-details { display: grid; color: var(--ink-3); font-family: var(--font-mono); overflow-wrap: anywhere; }
 /* Platform names keep their own case under the caps table header. */
 .table th.p-linux, .table th.p-macos, .table th.p-windows { text-transform: none; letter-spacing: 0; }
 .model-card > .mini-wrap + .model-footer { margin-top: 12px; }
@@ -419,19 +491,93 @@ main.hide-e-native-ssm .e-native-ssm { display: none; }
 @media (max-width: 760px) {
   .artifacts li { grid-template-columns: 4.5em minmax(0, 1fr); }
   .artifacts .artifact-note { grid-column: 1 / -1; }
-  .table.mini th, .table.mini td { padding-left: 6px; padding-right: 6px; }
 }
 """
 
 TOGGLES = """
+(() => {
+const main = document.querySelector("main");
+const tip = document.createElement("div");
+tip.id = "benchmark-chart-tip";
+tip.className = "chart-tip";
+tip.setAttribute("role", "tooltip");
+tip.hidden = true;
+main.append(tip);
+let active, pinned = false;
+function hideTip() {
+  active?.removeAttribute("aria-describedby");
+  active = null;
+  pinned = false;
+  tip.hidden = true;
+}
+function place(x, y) {
+  const pad = 12;
+  const box = tip.getBoundingClientRect();
+  const left = x + pad + box.width <= window.innerWidth ? x + pad : x - pad - box.width;
+  const top = y + pad + box.height <= window.innerHeight ? y + pad : y - pad - box.height;
+  tip.style.left = `${Math.max(8, Math.min(left, window.innerWidth - box.width - 8))}px`;
+  tip.style.top = `${Math.max(8, Math.min(top, window.innerHeight - box.height - 8))}px`;
+}
+function showTip(hit, pin, event) {
+  active?.removeAttribute("aria-describedby");
+  active = hit;
+  pinned = pin;
+  tip.classList.toggle("is-pinned", pin);
+  tip.innerHTML = hit.dataset.tip;
+  for (const el of tip.querySelectorAll("[data-i18n]")) el.textContent = window.PureSoundSite.tr(el.dataset.i18n);
+  hit.setAttribute("aria-describedby", tip.id);
+  tip.hidden = false;
+  const box = hit.getBoundingClientRect();
+  place(event?.clientX ?? (box.left + box.width / 2), event?.clientY ?? (box.top + box.height / 2));
+}
 for (const chip of document.querySelectorAll("[data-toggle]")) {
   chip.addEventListener("click", () => {
     const on = chip.getAttribute("aria-pressed") !== "true";
     chip.setAttribute("aria-pressed", String(on));
     chip.classList.toggle("is-active", on);
-    document.querySelector("main").classList.toggle("hide-" + chip.dataset.toggle, !on);
+    main.classList.toggle("hide-" + chip.dataset.toggle, !on);
+    hideTip();
   });
 }
+for (const chart of document.querySelectorAll(".chart")) {
+  const hits = [...chart.querySelectorAll(".hit")];
+  hits.forEach((hit, index) => {
+    hit.querySelector("title")?.remove();
+    hit.addEventListener("pointerenter", (event) => {
+      if (event.pointerType !== "touch" && !pinned) showTip(hit, false, event);
+    });
+    hit.addEventListener("pointermove", (event) => {
+      if (active === hit && !pinned) place(event.clientX, event.clientY);
+    });
+    hit.addEventListener("pointerleave", () => { if (active === hit && !pinned) hideTip(); });
+    hit.addEventListener("click", (event) => {
+      if (active === hit && pinned) hideTip();
+      else showTip(hit, true, event);
+    });
+    hit.addEventListener("focus", () => { if (hit.matches(":focus-visible")) showTip(hit, true); });
+    hit.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        showTip(hit, true);
+      }
+      const next = hits[index + (event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0)];
+      if (!next || next === hit) return;
+      event.preventDefault();
+      hit.tabIndex = -1;
+      next.tabIndex = 0;
+      next.focus();
+    });
+  });
+}
+document.addEventListener("pointerdown", (event) => {
+  if (active && !tip.contains(event.target) && !event.target.closest(".chart .hit")) hideTip();
+});
+document.addEventListener("focusin", (event) => {
+  if (active && !event.target.closest(".chart .hit")) hideTip();
+});
+document.addEventListener("keydown", (event) => { if (event.key === "Escape") hideTip(); });
+window.addEventListener("resize", hideTip);
+})();
 """
 
 
