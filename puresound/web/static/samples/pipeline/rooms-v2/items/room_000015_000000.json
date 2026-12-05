@@ -1,0 +1,1338 @@
+{
+ "config": {
+  "sample_rate": 16000,
+  "duration": 1.6,
+  "crossover_hz": 1000.0,
+  "low_fmin_hz": 20.0,
+  "low_fmax_hz": 1000.0,
+  "sound_speed": 343.0,
+  "room_dim_range": [
+   [
+    3.5,
+    8.0
+   ],
+   [
+    3.5,
+    7.0
+   ],
+   [
+    2.4,
+    3.6
+   ]
+  ],
+  "rt60_range": [
+   0.17,
+   0.85
+  ],
+  "mic_margin": 0.45,
+  "source_margin": 0.35,
+  "mic_height_range": [
+   0.65,
+   1.35
+  ],
+  "speech_source_height_range": [
+   1.1,
+   1.8
+  ],
+  "near_distance_range": [
+   0.35,
+   0.95
+  ],
+  "far_distance_range": [
+   2.05,
+   5.5
+  ],
+  "num_near_sources": 2,
+  "num_far_sources": 3,
+  "num_obstacles_range": [
+   2,
+   6
+  ],
+  "obstacle_density_per_m2": [
+   0.08,
+   0.16
+  ],
+  "max_obstacle_floor_coverage": 0.28,
+  "obstacle_clearance": 0.25,
+  "obstacle_obstacle_clearance": 0.12,
+  "obstacle_margin": 0.4,
+  "obstacle_height_range": [
+   0.35,
+   1.8
+  ],
+  "obstacle_radius_range": [
+   0.25,
+   0.9
+  ],
+  "obstacle_occlusion_recovery_ms": 80.0,
+  "tail_fade_ms": 20.0,
+  "normalize_peak": 0.98,
+  "output_mode": "calibrated",
+  "calibrated_reference_source_spl_db": 94.0,
+  "record_realized_metrics": false,
+  "match_crossover_energy": true,
+  "crossover_match_band_hz": [
+   700.0,
+   1300.0
+  ],
+  "crossover_match_target_db": 0.0,
+  "crossover_match_gain_range": [
+   0.0001,
+   2.0
+  ],
+  "preserve_source_convention_at_crossover": true,
+  "rir_algorithm": "v2",
+  "rir_v2_render_revision": 21,
+  "num_samples": 25600,
+  "num_sources": 5
+ },
+ "scene": {
+  "schema_version": "rir_scene.v2",
+  "scene_id": "room_000015_000000",
+  "room_type": "office",
+  "dimensions_m": [
+   4.101291135329588,
+   4.975447995696673,
+   3.2258868518572896
+  ],
+  "surfaces": [
+   {
+    "surface_id": "west_boundary",
+    "boundary": "west",
+    "vertices_m": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      4.975447995696673,
+      0
+     ],
+     [
+      0,
+      4.975447995696673,
+      3.2258868518572896
+     ],
+     [
+      0,
+      0,
+      3.2258868518572896
+     ]
+    ],
+    "material_id": "brickwork:sampled",
+    "patches": []
+   },
+   {
+    "surface_id": "east_boundary",
+    "boundary": "east",
+    "vertices_m": [
+     [
+      4.101291135329588,
+      0,
+      0
+     ],
+     [
+      4.101291135329588,
+      0,
+      3.2258868518572896
+     ],
+     [
+      4.101291135329588,
+      4.975447995696673,
+      3.2258868518572896
+     ],
+     [
+      4.101291135329588,
+      4.975447995696673,
+      0
+     ]
+    ],
+    "material_id": "brickwork:sampled",
+    "patches": [
+     {
+      "patch_id": "east:door",
+      "role": "door",
+      "area_fraction": 0.03734348963778957,
+      "material_id": "wooden_door:sampled"
+     }
+    ]
+   },
+   {
+    "surface_id": "south_boundary",
+    "boundary": "south",
+    "vertices_m": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      0,
+      0,
+      3.2258868518572896
+     ],
+     [
+      4.101291135329588,
+      0,
+      3.2258868518572896
+     ],
+     [
+      4.101291135329588,
+      0,
+      0
+     ]
+    ],
+    "material_id": "brickwork:sampled",
+    "patches": [
+     {
+      "patch_id": "south:window",
+      "role": "window",
+      "area_fraction": 0.0720552695463284,
+      "material_id": "glass_window:sampled"
+     }
+    ]
+   },
+   {
+    "surface_id": "north_boundary",
+    "boundary": "north",
+    "vertices_m": [
+     [
+      0,
+      4.975447995696673,
+      0
+     ],
+     [
+      4.101291135329588,
+      4.975447995696673,
+      0
+     ],
+     [
+      4.101291135329588,
+      4.975447995696673,
+      3.2258868518572896
+     ],
+     [
+      0,
+      4.975447995696673,
+      3.2258868518572896
+     ]
+    ],
+    "material_id": "brickwork:sampled",
+    "patches": []
+   },
+   {
+    "surface_id": "floor_boundary",
+    "boundary": "floor",
+    "vertices_m": [
+     [
+      0,
+      0,
+      0
+     ],
+     [
+      4.101291135329588,
+      0,
+      0
+     ],
+     [
+      4.101291135329588,
+      4.975447995696673,
+      0
+     ],
+     [
+      0,
+      4.975447995696673,
+      0
+     ]
+    ],
+    "material_id": "carpet_tufted:sampled",
+    "patches": []
+   },
+   {
+    "surface_id": "ceiling_boundary",
+    "boundary": "ceiling",
+    "vertices_m": [
+     [
+      0,
+      0,
+      3.2258868518572896
+     ],
+     [
+      0,
+      4.975447995696673,
+      3.2258868518572896
+     ],
+     [
+      4.101291135329588,
+      4.975447995696673,
+      3.2258868518572896
+     ],
+     [
+      4.101291135329588,
+      0,
+      3.2258868518572896
+     ]
+    ],
+    "material_id": "ceiling_fissured_tile:sampled",
+    "patches": []
+   }
+  ],
+  "materials": {
+   "brickwork:sampled": {
+    "material_id": "brickwork:sampled",
+    "name": "Rendered brickwork",
+    "family": "wall_masonry",
+    "absorption": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.009323379918038536,
+      0.01904842360725627,
+      0.01944527970312518,
+      0.029777630225627388,
+      0.030391093981096563,
+      0.0413412774561191,
+      0.0421826121332673
+     ],
+     "uncertainty_std": [
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.015
+     ]
+    },
+    "scattering": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.05645615088930472,
+      0.06658907601164354,
+      0.08784014569926289,
+      0.11830573536126744,
+      0.15651638831215742,
+      0.1910536176665038,
+      0.20247986116172917
+     ],
+     "uncertainty_std": [
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08
+     ]
+    },
+    "transmission": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001
+     ],
+     "uncertainty_std": [
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01
+     ]
+    },
+    "provenance": "Absorption prior adapted from the pyroomacoustics 0.10.1 materials database; uncertainty and scattering are explicit PureSound engineering priors, not certified measurements.",
+    "impedance_real": null,
+    "impedance_imag": null,
+    "notes": "Sampled from catalog entry 'brickwork'; coefficients share a room-level latent and a smaller material-specific perturbation."
+   },
+   "carpet_tufted:sampled": {
+    "material_id": "carpet_tufted:sampled",
+    "name": "9.5 mm tufted carpet",
+    "family": "floor_soft",
+    "absorption": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.1351689351925771,
+      0.47799539882265274,
+      0.6863504530565948,
+      0.7534384703743772,
+      0.6852766849317516,
+      0.9015455171397757,
+      0.8994103712797317
+     ],
+     "uncertainty_std": [
+      0.020000000000000004,
+      0.08000000000000002,
+      0.124,
+      0.13999999999999999,
+      0.126,
+      0.15,
+      0.15
+     ]
+    },
+    "scattering": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.1470516319187736,
+      0.2021956411194041,
+      0.2943093768634829,
+      0.3948359195219101,
+      0.5005259638881449,
+      0.5788906307414843,
+      0.6148406195224764
+     ],
+     "uncertainty_std": [
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08
+     ]
+    },
+    "transmission": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001,
+      0.001
+     ],
+     "uncertainty_std": [
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01
+     ]
+    },
+    "provenance": "Absorption prior adapted from the pyroomacoustics 0.10.1 materials database; uncertainty and scattering are explicit PureSound engineering priors, not certified measurements.",
+    "impedance_real": null,
+    "impedance_imag": null,
+    "notes": "Sampled from catalog entry 'carpet_tufted'; coefficients share a room-level latent and a smaller material-specific perturbation."
+   },
+   "ceiling_fissured_tile:sampled": {
+    "material_id": "ceiling_fissured_tile:sampled",
+    "name": "Fissured acoustic ceiling tile",
+    "family": "ceiling_absorber",
+    "absorption": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.4813747398785903,
+      0.5234012981962507,
+      0.5254113725560642,
+      0.7480540453479858,
+      0.919831135459118,
+      0.9900569358466716,
+      0.9901359627339495
+     ],
+     "uncertainty_std": [
+      0.098,
+      0.10600000000000001,
+      0.10600000000000001,
+      0.15,
+      0.15,
+      0.15,
+      0.15
+     ]
+    },
+    "scattering": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.08318337557072744,
+      0.1051228498648201,
+      0.14849659801299575,
+      0.21344807995181472,
+      0.299589866704438,
+      0.3750415107759248,
+      0.4090299864953288
+     ],
+     "uncertainty_std": [
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08
+     ]
+    },
+    "transmission": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002,
+      0.002
+     ],
+     "uncertainty_std": [
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01
+     ]
+    },
+    "provenance": "Absorption prior adapted from the pyroomacoustics 0.10.1 materials database; uncertainty and scattering are explicit PureSound engineering priors, not certified measurements.",
+    "impedance_real": null,
+    "impedance_imag": null,
+    "notes": "Sampled from catalog entry 'ceiling_fissured_tile'; coefficients share a room-level latent and a smaller material-specific perturbation."
+   },
+   "glass_window:sampled": {
+    "material_id": "glass_window:sampled",
+    "name": "Ordinary glass window",
+    "family": "window",
+    "absorption": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.12744814243943742,
+      0.06601285535571373,
+      0.0540687112993519,
+      0.0415410212015102,
+      0.04239797765216932,
+      0.043271814269336184,
+      0.04416283036293924
+     ],
+     "uncertainty_std": [
+      0.020000000000000004,
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.015,
+      0.015
+     ]
+    },
+    "scattering": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.02594020186583297,
+      0.026588970774396856,
+      0.04072953658138669,
+      0.055419685439116406,
+      0.07064508297895687,
+      0.08638858949604347,
+      0.10263027827793102
+     ],
+     "uncertainty_std": [
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08
+     ]
+    },
+    "transmission": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.15,
+      0.1,
+      0.06,
+      0.03,
+      0.02,
+      0.015,
+      0.01
+     ],
+     "uncertainty_std": [
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01
+     ]
+    },
+    "provenance": "Absorption prior adapted from the pyroomacoustics 0.10.1 materials database; uncertainty and scattering are explicit PureSound engineering priors, not certified measurements.",
+    "impedance_real": null,
+    "impedance_imag": null,
+    "notes": "Sampled from catalog entry 'glass_window'; coefficients share a room-level latent and a smaller material-specific perturbation."
+   },
+   "wood_16mm:sampled": {
+    "material_id": "wood_16mm:sampled",
+    "name": "16 mm wood panel",
+    "family": "wood",
+    "absorption": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.21776384293035894,
+      0.1399380628026217,
+      0.11090055239175153,
+      0.09457922942081923,
+      0.07953730564520432,
+      0.06574480752229755,
+      0.062097210064837684
+     ],
+     "uncertainty_std": [
+      0.036,
+      0.024,
+      0.020000000000000004,
+      0.018,
+      0.016,
+      0.015,
+      0.015
+     ]
+    },
+    "scattering": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.06270919761736875,
+      0.07935292167854037,
+      0.12128084190312807,
+      0.18194423014730848,
+      0.2541366507185176,
+      0.31076504576906333,
+      0.3312498373813729
+     ],
+     "uncertainty_std": [
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08
+     ]
+    },
+    "transmission": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.01,
+      0.008,
+      0.005,
+      0.003,
+      0.002,
+      0.001,
+      0.001
+     ],
+     "uncertainty_std": [
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01
+     ]
+    },
+    "provenance": "Absorption prior adapted from the pyroomacoustics 0.10.1 materials database; uncertainty and scattering are explicit PureSound engineering priors, not certified measurements.",
+    "impedance_real": null,
+    "impedance_imag": null,
+    "notes": "Sampled from catalog entry 'wood_16mm'; coefficients share a room-level latent and a smaller material-specific perturbation."
+   },
+   "wooden_door:sampled": {
+    "material_id": "wooden_door:sampled",
+    "name": "Wooden door",
+    "family": "door",
+    "absorption": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.14461902865661988,
+      0.1089368988049936,
+      0.06925274674869741,
+      0.09697434964923637,
+      0.12692226642449378,
+      0.13345871826021205,
+      0.14027770940239942
+     ],
+     "uncertainty_std": [
+      0.028000000000000004,
+      0.020000000000000004,
+      0.015,
+      0.016,
+      0.020000000000000004,
+      0.020000000000000004,
+      0.020000000000000004
+     ]
+    },
+    "scattering": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.04649353479334173,
+      0.06537702313280049,
+      0.09385939510237166,
+      0.1321190601101216,
+      0.1707533362807887,
+      0.20973797680408154,
+      0.22962891722644832
+     ],
+     "uncertainty_std": [
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08,
+      0.08
+     ]
+    },
+    "transmission": {
+     "center_frequencies_hz": [
+      125.0,
+      250.0,
+      500.0,
+      1000.0,
+      2000.0,
+      4000.0,
+      8000.0
+     ],
+     "values": [
+      0.04,
+      0.025,
+      0.015,
+      0.008,
+      0.004,
+      0.003,
+      0.002
+     ],
+     "uncertainty_std": [
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01,
+      0.01
+     ]
+    },
+    "provenance": "Absorption prior adapted from the pyroomacoustics 0.10.1 materials database; uncertainty and scattering are explicit PureSound engineering priors, not certified measurements.",
+    "impedance_real": null,
+    "impedance_imag": null,
+    "notes": "Sampled from catalog entry 'wooden_door'; coefficients share a room-level latent and a smaller material-specific perturbation."
+   }
+  },
+  "environment": {
+   "temperature_c": 20.50684306200372,
+   "relative_humidity_percent": 36.88221864984293,
+   "pressure_pa": 99301.47676821156,
+   "sound_speed_m_s": 344.1844864068323
+  },
+  "sources": [
+   {
+    "transducer_id": "near_0",
+    "kind": "source",
+    "pose": {
+     "position_m": [
+      1.46392564787362,
+      1.787767478567357,
+      1.6181230198333876
+     ],
+     "orientation_ypr_deg": [
+      -165.6850690394428,
+      -4.713930049977733,
+      0.0
+     ]
+    },
+    "directivity_id": "speech_human",
+    "calibration_gain_db": 0.0,
+    "power_db_spl_at_1m": 73.1687175590331,
+    "array_id": null,
+    "channel_index": 0
+   },
+   {
+    "transducer_id": "near_1",
+    "kind": "source",
+    "pose": {
+     "position_m": [
+      1.5216574355281391,
+      1.6610161022473626,
+      2.0951038345129795
+     ],
+     "orientation_ypr_deg": [
+      -29.754203754718137,
+      11.985717247086136,
+      0.0
+     ]
+    },
+    "directivity_id": "speech_human",
+    "calibration_gain_db": 0.0,
+    "power_db_spl_at_1m": 69.90206970234316,
+    "array_id": null,
+    "channel_index": 1
+   },
+   {
+    "transducer_id": "far_0",
+    "kind": "source",
+    "pose": {
+     "position_m": [
+      3.125775118292839,
+      0.764167427988981,
+      2.596889229807589
+     ],
+     "orientation_ypr_deg": [
+      44.62775798486679,
+      -4.53789680531476,
+      0.0
+     ]
+    },
+    "directivity_id": "speech_human",
+    "calibration_gain_db": 0.0,
+    "power_db_spl_at_1m": 70.57883799845033,
+    "array_id": null,
+    "channel_index": 2
+   },
+   {
+    "transducer_id": "far_1",
+    "kind": "source",
+    "pose": {
+     "position_m": [
+      3.63360962603851,
+      4.346300130455463,
+      1.3492790691069596
+     ],
+     "orientation_ypr_deg": [
+      98.27946079491346,
+      -2.339572662466003,
+      0.0
+     ]
+    },
+    "directivity_id": "speech_human",
+    "calibration_gain_db": 0.0,
+    "power_db_spl_at_1m": 73.63563361218921,
+    "array_id": null,
+    "channel_index": 3
+   },
+   {
+    "transducer_id": "far_2",
+    "kind": "source",
+    "pose": {
+     "position_m": [
+      3.1372246849586336,
+      0.4009678908527765,
+      1.2111505553938924
+     ],
+     "orientation_ypr_deg": [
+      98.82627864653335,
+      11.064119794135095,
+      0.0
+     ]
+    },
+    "directivity_id": "speech_human",
+    "calibration_gain_db": 0.0,
+    "power_db_spl_at_1m": 72.25131963403433,
+    "array_id": null,
+    "channel_index": 4
+   }
+  ],
+  "receivers": [
+   {
+    "transducer_id": "mic_0",
+    "kind": "receiver",
+    "pose": {
+     "position_m": [
+      1.5111587860243068,
+      2.4755846565058675,
+      1.9058650201808334
+     ],
+     "orientation_ypr_deg": [
+      0.0,
+      0.0,
+      0.0
+     ]
+    },
+    "directivity_id": "omnidirectional",
+    "calibration_gain_db": 0.0,
+    "power_db_spl_at_1m": null,
+    "array_id": "mono_reference",
+    "channel_index": 0
+   }
+  ],
+  "objects": [
+   {
+    "object_id": "object_000",
+    "family": "table",
+    "footprint": [
+     [
+      2.9744041055169568,
+      2.15915125052668
+     ],
+     [
+      2.602802124150416,
+      2.366935449894326
+     ],
+     [
+      2.323112690825236,
+      2.0955464377432165
+     ],
+     [
+      2.2557723606558064,
+      2.007501028544491
+     ],
+     [
+      2.1590035368339144,
+      1.9383254416441507
+     ],
+     [
+      2.6129568025974432,
+      1.6068584367980678
+     ]
+    ],
+    "z_min": 0.0,
+    "z_max": 0.5666033203303736,
+    "material_id": "wood_16mm:sampled",
+    "absorption": 0.09457922942081923,
+    "scattering": 0.18194423014730848,
+    "transmission": 0.003
+   },
+   {
+    "object_id": "object_001",
+    "family": "table",
+    "footprint": [
+     [
+      2.0697334815116553,
+      2.9873470158094553
+     ],
+     [
+      2.0814283035353336,
+      2.9129351277469926
+     ],
+     [
+      1.7604149173287367,
+      2.7868566856269235
+     ],
+     [
+      1.8800985374129053,
+      2.1873643907161764
+     ]
+    ],
+    "z_min": 0.0,
+    "z_max": 1.2416866953995154,
+    "material_id": "wood_16mm:sampled",
+    "absorption": 0.09457922942081923,
+    "scattering": 0.18194423014730848,
+    "transmission": 0.003
+   },
+   {
+    "object_id": "object_002",
+    "family": "wood",
+    "footprint": [
+     [
+      1.827774534852991,
+      1.8809572692105094
+     ],
+     [
+      1.8356564630757046,
+      1.7740401588519807
+     ],
+     [
+      2.0184918129408556,
+      1.3380858608068829
+     ],
+     [
+      2.3296015191350548,
+      1.2169853210246653
+     ],
+     [
+      2.440599239080596,
+      1.363085387588408
+     ]
+    ],
+    "z_min": 0.0,
+    "z_max": 1.426452743143087,
+    "material_id": "wood_16mm:sampled",
+    "absorption": 0.09457922942081923,
+    "scattering": 0.18194423014730848,
+    "transmission": 0.003
+   },
+   {
+    "object_id": "object_003",
+    "family": "wood",
+    "footprint": [
+     [
+      2.714289451123297,
+      2.5030926455027185
+     ],
+     [
+      2.68185767205789,
+      2.722277596434604
+     ],
+     [
+      2.649128481939358,
+      2.7086237624762246
+     ],
+     [
+      2.55902819097018,
+      2.7250608007670176
+     ],
+     [
+      2.3579212914169694,
+      2.7552165724997404
+     ],
+     [
+      2.2174981257856454,
+      2.60567727008469
+     ],
+     [
+      2.1996877979379628,
+      2.336834546873136
+     ]
+    ],
+    "z_min": 0.0,
+    "z_max": 1.185935015700197,
+    "material_id": "wood_16mm:sampled",
+    "absorption": 0.09457922942081923,
+    "scattering": 0.18194423014730848,
+    "transmission": 0.003
+   },
+   {
+    "object_id": "object_004",
+    "family": "table",
+    "footprint": [
+     [
+      3.273524476815701,
+      2.258017416753027
+     ],
+     [
+      2.2911128537905974,
+      2.405192419961102
+     ],
+     [
+      2.9761918111556085,
+      1.3043110049915112
+     ],
+     [
+      2.917087337022641,
+      1.5863937399373993
+     ]
+    ],
+    "z_min": 0.0,
+    "z_max": 0.990717878992939,
+    "material_id": "wood_16mm:sampled",
+    "absorption": 0.09457922942081923,
+    "scattering": 0.18194423014730848,
+    "transmission": 0.003
+   },
+   {
+    "object_id": "object_005",
+    "family": "table",
+    "footprint": [
+     [
+      1.0355119218876845,
+      2.8861086604833224
+     ],
+     [
+      0.49257851384890694,
+      3.1628669853080615
+     ],
+     [
+      0.4691810880774786,
+      3.023475427258866
+     ],
+     [
+      0.3595872760723389,
+      2.703119988993319
+     ],
+     [
+      1.1896843902650653,
+      2.3864959915556345
+     ],
+     [
+      1.137561840737584,
+      2.576907629062642
+     ]
+    ],
+    "z_min": 0.0,
+    "z_max": 1.400929453444299,
+    "material_id": "wood_16mm:sampled",
+    "absorption": 0.09457922942081923,
+    "scattering": 0.18194423014730848,
+    "transmission": 0.003
+   }
+  ],
+  "catalog_version": "puresound-materials.v1",
+  "predicted_octave_rt60_s": {
+   "125": 0.7934315536957272,
+   "250": 0.48821558520737285,
+   "500": 0.4076241059499721,
+   "1000": 0.3258605107571468,
+   "2000": 0.3054430626544558,
+   "4000": 0.2572954982275181,
+   "8000": 0.2572269735636133
+  },
+  "room_dim": [
+   4.101291135329588,
+   4.975447995696673,
+   3.2258868518572896
+  ],
+  "rt60": 0.3667423083535595,
+  "rt60_origin": "surface_material_sabine_prediction",
+  "mic_pos": [
+   1.5111587860243068,
+   2.4755846565058675,
+   1.9058650201808334
+  ],
+  "source_pos": [
+   [
+    1.46392564787362,
+    1.787767478567357,
+    1.6181230198333876
+   ],
+   [
+    1.5216574355281391,
+    1.6610161022473626,
+    2.0951038345129795
+   ],
+   [
+    3.125775118292839,
+    0.764167427988981,
+    2.596889229807589
+   ],
+   [
+    3.63360962603851,
+    4.346300130455463,
+    1.3492790691069596
+   ],
+   [
+    3.1372246849586336,
+    0.4009678908527765,
+    1.2111505553938924
+   ]
+  ],
+  "source_labels": [
+   "near_0",
+   "near_1",
+   "far_0",
+   "far_1",
+   "far_2"
+  ],
+  "source_distances": [
+   0.7470735561983224,
+   0.8363273761380955,
+   2.452233530637527,
+   2.883428839712238,
+   2.7259407953200667
+  ],
+  "source_horizontal_distances": [
+   0.6894370454268167,
+   0.8146362079039913,
+   2.3528567381999075,
+   2.8292002320004594,
+   2.6359296333563216
+  ],
+  "channel_map": [
+   {
+    "channel": 0,
+    "label": "near_0",
+    "source_pos": [
+     1.46392564787362,
+     1.787767478567357,
+     1.6181230198333876
+    ],
+    "distance_m": 0.7470735561983224,
+    "horizontal_distance_m": 0.6894370454268167,
+    "power_db_spl_at_1m": 73.1687175590331,
+    "directivity_id": "speech_human"
+   },
+   {
+    "channel": 1,
+    "label": "near_1",
+    "source_pos": [
+     1.5216574355281391,
+     1.6610161022473626,
+     2.0951038345129795
+    ],
+    "distance_m": 0.8363273761380955,
+    "horizontal_distance_m": 0.8146362079039913,
+    "power_db_spl_at_1m": 69.90206970234316,
+    "directivity_id": "speech_human"
+   },
+   {
+    "channel": 2,
+    "label": "far_0",
+    "source_pos": [
+     3.125775118292839,
+     0.764167427988981,
+     2.596889229807589
+    ],
+    "distance_m": 2.452233530637527,
+    "horizontal_distance_m": 2.3528567381999075,
+    "power_db_spl_at_1m": 70.57883799845033,
+    "directivity_id": "speech_human"
+   },
+   {
+    "channel": 3,
+    "label": "far_1",
+    "source_pos": [
+     3.63360962603851,
+     4.346300130455463,
+     1.3492790691069596
+    ],
+    "distance_m": 2.883428839712238,
+    "horizontal_distance_m": 2.8292002320004594,
+    "power_db_spl_at_1m": 73.63563361218921,
+    "directivity_id": "speech_human"
+   },
+   {
+    "channel": 4,
+    "label": "far_2",
+    "source_pos": [
+     3.1372246849586336,
+     0.4009678908527765,
+     1.2111505553938924
+    ],
+    "distance_m": 2.7259407953200667,
+    "horizontal_distance_m": 2.6359296333563216,
+    "power_db_spl_at_1m": 72.25131963403433,
+    "directivity_id": "speech_human"
+   }
+  ]
+ },
+ "sample_id": "room_000015_000000",
+ "room_id": "room_000015"
+}

@@ -106,11 +106,16 @@
     const preferred = recipes.find((recipe) => recipe.id === saved.recipe) || recipes.find((recipe) => /_s1$/.test(recipe.name)) || recipes.find((recipe) => recipe.name.startsWith("train_")) || recipes[0];
     if (preferred) $("#pipe-recipe").value = preferred.id;
     if (Number.isInteger(saved.seed)) $("#pipe-seed").value = saved.seed;
+    if (saved.rirAlgorithm === "v2" && samples.rooms.length && samples.rooms.every((room) => room.v2)) {
+      $('input[name="pipe-rir-algorithm"][value="v2"]').checked = true;
+    }
+    $('input[name="pipe-rir-algorithm"][value="v2"]').disabled = !samples.rooms.length || samples.rooms.some((room) => !room.v2);
 
     $("#pipe-foreground-sample").innerHTML = samples.talkers.map((talker) => `<option value="${esc(talker.id)}">${esc(talker.title)} — ${esc(talker.description)}</option>`).join("");
     $("#pipe-talkers").innerHTML = samples.talkers.map((talker, index) => sampleCheck("talker", talker, index === samples.talkers.length - 1, talker.files[0])).join("");
     $("#pipe-noises").innerHTML = samples.noises.map((noise) => sampleCheck("noise", noise, true, noise.file)).join("");
     $("#pipe-rooms").innerHTML = samples.rooms.map((room) => sampleCheck("room", { ...room, description: t("{sources} sources · {obstacles} obstacles", { sources: room.sources, obstacles: room.obstacles }) }, true, null)).join("");
+    syncRoomLabels();
     syncForegroundTalkers();
     onRecipeChange();
     renderModelOptions();
@@ -187,6 +192,20 @@
     return $('input[name="pipe-rir"]:checked')?.value || "samples";
   }
 
+  function rirAlgorithm() {
+    return $('input[name="pipe-rir-algorithm"]:checked').value;
+  }
+
+  function syncRoomLabels() {
+    const v2 = rirAlgorithm() === "v2";
+    $$("#pipe-rooms .pipe-check").forEach((label, index) => {
+      const room = state.overview.samples.rooms[index];
+      $("span", label).textContent = v2
+        ? `${room.room_dim.map((dimension) => dimension.toFixed(1)).join(" × ")} m, RT60 ${room.v2.rt60.toFixed(2)} s`
+        : room.title;
+    });
+  }
+
   function checked(kind) {
     return $$(`input[data-kind="${kind}"]:checked`).map((input) => input.value);
   }
@@ -204,7 +223,7 @@
     const noises = [...checked("noise").map((id) => ({ sample: id })), ...(await Promise.all(state.files.noises.map(upload)))];
     const kind = rirKind();
     let rir = { kind: "none" };
-    if (kind === "samples") rir = { kind, rooms: checked("room") };
+    if (kind === "samples") rir = { kind, rooms: checked("room"), algorithm: rirAlgorithm() };
     if (kind === "upload") rir = { kind, files: await Promise.all(state.files.rirs.map(upload)) };
     if (kind === "samples" && !rir.rooms.length) throw new Error(t("Pick at least one sample room, or choose None."));
     if (kind === "upload" && !rir.files.length) throw new Error(t("Add an impulse response, or choose another room option."));
@@ -222,7 +241,7 @@
       provider: "cpu",
     };
     if (!$("#pipe-epoch-field").hidden) payload.epoch = Math.max(0, Math.round(Number($("#pipe-epoch").value) || 0));
-    store.set(FORM_KEY, { recipe: recipe.id, seed });
+    store.set(FORM_KEY, { recipe: recipe.id, seed, rirAlgorithm: rirAlgorithm() });
     return payload;
   }
 
@@ -307,6 +326,7 @@
       [t("Recipe"), recipe?.name || report.recipe],
       [t("Rows"), t(report.role === "validation" ? "validation" : "training")],
       [t("Seed"), report.seed],
+      ...(report.rir_algorithm ? [[t("Room renderer"), report.rir_algorithm === "v2" ? "V2" : t("Legacy")]] : []),
       ...(report.curriculum ? [[t("Epoch"), report.epoch ?? 0]] : []),
       [t("Length"), `${Number(report.row_seconds).toFixed(2)} s`],
       [t("Stages"), t("{fired} of {total} acted", { fired, total: state.rows.length })],
@@ -832,9 +852,10 @@
     $("#pipe-noise-files").addEventListener("change", (event) => { addFiles("noises", event.target.files); event.target.value = ""; });
     $("#pipe-rir-files").addEventListener("change", (event) => { addFiles("rirs", event.target.files); event.target.value = ""; });
     $$('input[name="pipe-rir"]').forEach((input) => input.addEventListener("change", () => {
-      $("#pipe-rooms").hidden = rirKind() !== "samples";
+      $("#pipe-room-samples").hidden = rirKind() !== "samples";
       $("#pipe-rir-upload").hidden = rirKind() !== "upload";
     }));
+    $$('input[name="pipe-rir-algorithm"]').forEach((input) => input.addEventListener("change", syncRoomLabels));
     $("#pipe-setup").addEventListener("click", (event) => {
       const remove = event.target.closest("[data-remove-file]");
       if (remove) {

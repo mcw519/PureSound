@@ -44,8 +44,22 @@ def test_a_request_is_built_from_samples_and_uploads(pipeline_repo, tmp_path):
     assert [len(files) for files in request.talkers] == [1, 1] and request.talkers[1] == (upload,)
     assert request.noises[0].name == "babble.wav" and request.noises[1] == upload
     assert request.rir.kind == "samples" and request.rir.paths[0].stem == room and request.rir.paths[0].is_file()
+    assert request.rir.algorithm == "legacy"
     assert (request.seed, request.epoch, request.seconds, request.role) == (42, 3, 4.0, "train")
     assert options == {"model_id": "noise-suppression-dpcrn-mamba-v2", "provider": "cpu", "recipe": "egs/ns/config/train_a.yaml"}
+
+
+def test_v2_request_selects_v2_audio_for_the_same_room(pipeline_repo):
+    catalog = _catalog(pipeline_repo)
+    room = catalog.samples()["rooms"][0]
+    request, _ = catalog.build_request(
+        {"recipe": "egs/ns/config/train_a.yaml", "foreground": {"sample": "reader-61"},
+         "rir": {"kind": "samples", "rooms": [room["id"]], "algorithm": "v2"}},
+        lambda _: None,
+    )
+    assert request.rir.algorithm == "v2"
+    assert request.rir.paths == (catalog.samples_dir / room["v2"]["file"],)
+    assert request.rir.paths[0].is_file()
 
 
 @pytest.mark.parametrize(
@@ -68,6 +82,7 @@ def test_a_request_is_built_from_samples_and_uploads(pipeline_repo, tmp_path):
         ({"noises": [{"sample": "babble"}] * 17}, "at most 16"),
         ({"rir": {"kind": "room-simulator"}}, "rir.kind"),
         ({"rir": {"kind": "samples", "rooms": ["../../x"]}}, "sample"),
+        ({"rir": {"kind": "samples", "algorithm": "v3"}}, "rir.algorithm"),
     ],
 )
 def test_a_request_naming_something_not_offered_is_refused(pipeline_repo, change, message):

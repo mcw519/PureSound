@@ -547,7 +547,14 @@
                       <label><input type="radio" name="pipe-rir" value="upload" /><span data-i18n>Upload</span></label>
                       <label><input type="radio" name="pipe-rir" value="none" /><span data-i18n>None</span></label>
                     </div>
-                    <div class="pipe-checks" id="pipe-rooms"></div>
+                    <div id="pipe-room-samples">
+                      <div class="pipe-segment" role="radiogroup" aria-label="Room renderer" data-i18n-attr="aria-label">
+                        <label><input type="radio" name="pipe-rir-algorithm" value="legacy" checked /><span data-i18n>Legacy</span></label>
+                        <label><input type="radio" name="pipe-rir-algorithm" value="v2" /><span>V2</span></label>
+                      </div>
+                      <div class="pipe-checks" id="pipe-rooms"></div>
+                      <small class="pipe-quiet" data-i18n>Build a row with each renderer using the same seed to compare.</small>
+                    </div>
                     <div class="pipe-rir-upload" id="pipe-rir-upload" hidden>
                       <div class="pipe-files" data-files="rirs"></div>
                       <label class="pipe-file"><input type="file" id="pipe-rir-files" multiple accept="audio/*,.wav,.flac" /><span data-i18n>Impulse responses (applied to the whole mixture)…</span></label>

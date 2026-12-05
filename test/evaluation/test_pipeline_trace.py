@@ -211,6 +211,8 @@ def test_explorer_recipe_points_every_corpus_path_at_the_workspace(tmp_path):
     assert "noise_sources" not in recipe["augmentation_noise"]
     banks = recipe["augmentation_reverb"]["simulator"]["pregenerated"]["banks"]
     assert [(bank["name"], bank["folder"], bank["far_labels"]) for bank in banks] == [("samples", str(tmp_path / "rooms"), ["far_0", "far_1", "far_2"])]
+    with_v2, _ = pt.explorer_recipe(template, workspace, pt.RirChoice("samples", (Path("r.wav"),), "v2"))
+    assert with_v2["augmentation_reverb"]["rir_algorithm"] == "v2"
     assert recipe["augmentation_realfar"]["used"] is False
     assert recipe["augmentation_session_rows"]["enabled"] is False
     assert [track["path"] for track in recipe["curriculum"]["tracks"]] == ["loss:SDRLoss"]

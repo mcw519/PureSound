@@ -125,7 +125,7 @@ body.has-drawer, body.nav-open { overflow: hidden; }
   background: var(--canvas);
   border: 1px solid var(--line);
   border-radius: var(--radius-panel);
-  overflow: hidden;
+  overflow: clip;
 }
 .inspector-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 6px 8px 6px 16px; border-bottom: 1px solid var(--line); }
 .inspector-head h2 { font-size: var(--text-body); }

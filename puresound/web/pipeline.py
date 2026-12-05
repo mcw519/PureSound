@@ -125,10 +125,14 @@ class PipelineCatalog:
                     "reason": f"no training recipes under {self.root}/egs/*/config/"}
         return {"available": True, "root": str(self.root), "reason": None}
 
-    def _sample_files(self, kind: str, sample_id: Any, what: str) -> list[Path]:
+    def _sample_files(self, kind: str, sample_id: Any, what: str, *, v2: bool = False) -> list[Path]:
         entry = next((item for item in self.samples().get(kind, []) if item.get("id") == sample_id), None)
         if entry is None:
             raise PipelineRequestError(f"{what}: no sample {sample_id!r}")
+        if v2:
+            entry = entry.get("v2")
+            if entry is None:
+                raise PipelineRequestError(f"{what}: sample {sample_id!r} has no V2 preview")
         files = entry.get("files") or [entry["file"]]
         allowed = self.samples_dir.parent.resolve()
         paths = []
@@ -185,7 +189,11 @@ class PipelineCatalog:
         kind = rir_spec.get("kind") if isinstance(rir_spec, Mapping) else None
         if kind == "samples":
             rooms = _items(rir_spec.get("rooms"), "rir.rooms", MAX_RIRS)
-            rir = RirChoice("samples", tuple(self._sample_files("rooms", room, "room")[0] for room in rooms))
+            algorithm = rir_spec.get("algorithm", "legacy")
+            if algorithm not in ("legacy", "v2"):
+                raise PipelineRequestError("rir.algorithm must be legacy or v2")
+            paths = tuple(self._sample_files("rooms", room, "room", v2=algorithm == "v2")[0] for room in rooms)
+            rir = RirChoice("samples", paths, algorithm)
         elif kind == "upload":
             files = _items(rir_spec.get("files"), "rir.files", MAX_RIRS)
             rir = RirChoice("upload", tuple(self._source(item, "impulse response", "rooms", resolve_upload)[0] for item in files))
