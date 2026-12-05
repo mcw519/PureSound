@@ -77,6 +77,7 @@ class RirChoice:
 
     kind: Literal["samples", "upload", "none"] = "none"
     paths: tuple[Path, ...] = ()
+    algorithm: Literal["legacy", "v2"] | None = None
 
 
 @dataclass(frozen=True)
@@ -271,6 +272,8 @@ def explorer_recipe(
     if _enabled(reverb):
         if rir.kind == "samples" and workspace.room_files:
             rooms_replace_banks = True
+            if rir.algorithm is not None:
+                reverb["rir_algorithm"] = rir.algorithm
             simulator = dict(reverb.get("simulator") or {})
             member = _first_bank_member(simulator.get("pregenerated"))
             simulator["used"] = True
@@ -584,6 +587,9 @@ def trace_row(
         "stages": stages,
         "rirs": rirs,
         "room": room,
+        "rir_algorithm": (recipe_dict["augmentation_reverb"].get("rir_algorithm", "legacy")
+                          if request.rir.kind == "samples" and _enabled(recipe_dict.get("augmentation_reverb"))
+                          else None),
         "notes": notes + workspace.notes,
         "emitted": _emitted(sample),
         "model": dict(model) if model else None,

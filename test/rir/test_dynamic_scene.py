@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from puresound.audio.rir.scene.dynamic import (
+    DynamicRenderSettings,
     DynamicSceneSpec,
     DynamicSource,
     MotionKeyframe,
@@ -130,6 +131,34 @@ def test_reverb_survives_silence_and_is_deterministic():
     late = a.mixture[int(0.06 * 16000) :]
     assert np.sum(late**2) > 1e-3 * np.sum(a.mixture**2)
     assert np.linalg.norm(a.mixture[-1000:]) < np.linalg.norm(a.mixture[1000:2000])
+
+
+def test_v2_world_settings_roundtrip_and_change_the_render():
+    settings = DynamicRenderSettings(geometry_step_ms=5, path_filter_step_ms=25,
+                                     mixing_time_ms=30, fdn_delay_lines=8, directional_decay=True)
+    spec = replace(direct_scene(end=(2.2, 2.5, 1.4)), rir_algorithm="v2", late_reverb=True,
+                   render_settings=settings)
+    replay = DynamicSceneSpec.from_dict(json.loads(json.dumps(spec.to_dict())))
+    assert replay.render_settings == settings and replay.rir_algorithm == "v2"
+
+    raw = np.zeros(3200)
+    raw[40] = 0.1
+    v2 = render_dynamic_scene(replay, {"a": raw})
+    legacy = render_dynamic_scene(replace(replay, rir_algorithm="legacy"), {"a": raw})
+    assert v2.metadata["render_settings"]["fdn_delay_lines"] == 8
+    assert v2.metadata["geometry_step_s"] == 0.005
+    assert np.isfinite(v2.mixture).all() and np.any(v2.mixture[1600:])
+    assert not np.allclose(v2.mixture[:3200], legacy.mixture[:3200])
+
+
+def test_v2_uses_the_selected_air_filter_and_rejects_invalid_precision():
+    spec = replace(direct_scene(position=(5.0, 2.5, 1.4)), rir_algorithm="v2")
+    raw = 0.1 * np.sin(2 * np.pi * 6500 * np.arange(3200) / 16000)
+    on = render_dynamic_scene(spec, {"a": raw})
+    off = render_dynamic_scene(replace(spec, render_settings=DynamicRenderSettings(air_absorption=False)), {"a": raw})
+    assert np.linalg.norm(on.mixture) < np.linalg.norm(off.mixture)
+    with pytest.raises(ValueError, match="at least the geometry step"):
+        DynamicRenderSettings(geometry_step_ms=25, path_filter_step_ms=20)
 
 
 @pytest.mark.parametrize("late_reverb,error_db", [(False, -120), (True, -40)])

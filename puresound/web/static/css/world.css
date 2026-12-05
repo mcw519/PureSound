@@ -70,6 +70,13 @@
 /* Settings. */
 .world-settings-form { min-width: 0; margin: 0; padding: 0; border: 0; }
 .world-settings-form:disabled { opacity: 0.6; }
+.world-v2-group { margin-top: 8px; border: 1px solid var(--line); border-radius: var(--radius-control); }
+.world-v2-group summary { padding: 8px 10px; font-size: var(--text-small); font-weight: 500; cursor: pointer; }
+.world-v2-group[open] summary { border-bottom: 1px solid var(--line); }
+.world-v2-group > div { padding: 8px 10px 12px; min-width: 0; }
+.world-v2-group > div > :is(.world-grid-2, .field, .toggle-row):first-child { margin-top: 0; }
+.world-v2-group .world-file-actions { margin-top: 8px; }
+.world-v2-group .field-name { overflow-wrap: anywhere; }
 .world-grid-2, .world-grid-3 { display: grid; gap: 10px; margin-top: 12px; }
 .world-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .world-grid-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-top: 6px; }

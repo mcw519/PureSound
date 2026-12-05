@@ -122,6 +122,9 @@
     deviceNote: null,
     deviceRun: null,
     materials: 0,
+    surfaceChoice: "0",
+    materialProperty: "absorption",
+    obstacleIndex: 0,
     device: null,
     room: null,
     roomShown: false,
@@ -292,12 +295,15 @@
     const scene = state.scene;
     const limits = state.limits;
     const room = scene.room;
+    const host = $("#world-settings");
+    const scrollTop = host.scrollTop;
+    const open = new Set($$("details[data-v2-group][open]", host).map((group) => group.dataset.v2Group));
     const dims = room.dimensions_m;
     const mic = M.micPosition(scene);
     const presetText = PRESETS[state.preset]?.();
     const presets = Object.keys(state.overview.presets).map((name) => `<option value="${esc(name)}"${name === state.preset ? " selected" : ""}>${esc(PRESETS[name]?.()[0] || name)}</option>`);
     if (!state.preset) presets.unshift(`<option value="" selected disabled>${esc(t("Imported scene"))}</option>`);
-    $("#world-settings").innerHTML = `<fieldset class="world-settings-form" id="world-settings-form">
+    host.innerHTML = `<fieldset class="world-settings-form" id="world-settings-form">
       <section class="inspector-section">
         <p class="eyebrow">${esc(t("Scene"))}</p>
         <div class="field"><label for="world-preset">${esc(t("Starting point"))}</label>
@@ -322,6 +328,11 @@
         <p class="world-subhead">${esc(t("Microphone · m"))}</p>
         <div class="world-grid-3">${["X", "Y", "Z"].map((name, axis) => numberField(`world-mic-${axis}`, name, mic[axis], { min: 0.05, max: dims[axis] - 0.05, step: 0.1, attrs: `data-scene="mic" data-axis="${axis}"` })).join("")}</div>
         ${numberField("world-radius", t("Near radius · m"), scene.near_radius_m, { min: limits.near_radius_m[0], max: limits.near_radius_m[1], step: 0.1, attrs: 'data-scene="radius"', hint: t("Talkers closer than this count for the near-region reference.") })}
+      </section>
+      <section class="inspector-section">
+        <p class="eyebrow">${esc(t("Acoustic simulation"))}</p>
+        ${selectField("world-renderer", t("Room renderer"), scene.rir_algorithm || "legacy", [["legacy", t("Legacy")], ["v2", "V2"]], 'data-scene="renderer"')}
+        ${scene.rir_algorithm === "v2" ? v2Settings(open) : ""}
       </section>
       <section class="inspector-section">
         <p class="eyebrow">${esc(t("Model"))}</p>
@@ -350,6 +361,7 @@
         <small class="field-hint">${esc(t("A scene package (.zip) from a render brings its audio along."))}</small>
       </section>
     </fieldset>`;
+    host.scrollTop = scrollTop;
     $("#world-settings-form").disabled = Boolean(state.job);
     renderSweepSummary();
     markIssues();
@@ -357,6 +369,118 @@
 
   function numberField(id, label, value, { min, max, step, attrs = "", hint = "" }) {
     return `<label class="field"><span class="field-name">${esc(label)}</span><input class="control" id="${esc(id)}" type="number" value="${esc(round(value))}" min="${esc(min)}" max="${esc(max)}" step="${esc(step)}" ${attrs} />${hint ? `<small>${esc(hint)}</small>` : ""}</label>`;
+  }
+
+  function selectField(id, label, current, options, attrs) {
+    return `<label class="field"><span class="field-name">${esc(label)}</span><select class="control" id="${esc(id)}" ${attrs}>${options.map(([value, name]) =>
+      `<option value="${esc(value)}"${String(current) === String(value) ? " selected" : ""}>${esc(name)}</option>`).join("")}</select></label>`;
+  }
+
+  const DIRECTIVITY_LABELS = {
+    omnidirectional: "Omnidirectional", speech_human: "Measured human speech", speech_cardioid: "Speech cardioid",
+    cardioid: "Cardioid", hypercardioid: "Hypercardioid", figure_eight: "Figure eight",
+  };
+  const directivityOptions = (names) => names.map((id) => [id, t(DIRECTIVITY_LABELS[id] || id)]);
+  const acousticProperties = () => [["absorption", t("Absorption")], ["scattering", t("Scattering")], ["transmission", t("Transmission")]];
+  const calculatedSpeed = (env) => 331.3 + 0.606 * env.temperature_c + 0.0124 * env.relative_humidity_percent;
+  const customSpeed = (env) => env.sound_speed_m_s != null && Math.abs(env.sound_speed_m_s - calculatedSpeed(env)) > 1e-6;
+
+  function v2Settings(open) {
+    const scene = state.scene;
+    const room = scene.room;
+    const env = room.environment;
+    const mic = room.receivers[0];
+    const spec = state.limits.renderer;
+    const settings = { ...spec.defaults, ...scene.render_settings };
+    const group = (id, label, body) => `<details class="world-v2-group" data-v2-group="${id}"${open.has(id) ? " open" : ""}><summary>${esc(label)}</summary><div>${body}</div></details>`;
+    const knob = (name, key) => {
+      const [min, max, step] = spec.ranges[key];
+      return numberField(`world-v2-${key}`, name, settings[key], { min, max, step, attrs: `data-render-field="${key}"` });
+    };
+    const option = (name, key) => selectField(`world-v2-${key}`, name, settings[key], spec.choices[key].map((value) => [value, value]), `data-render-field="${key}"`);
+    const toggle = (label, attrs, checked) => `<label class="toggle-row"><input type="checkbox" ${attrs}${checked ? " checked" : ""} /><span class="toggle-ui"></span><span>${esc(label)}</span></label>`;
+    const envNumber = (name, key, min, max, step) => numberField(`world-env-${key}`, name, env[key], { min, max, step, attrs: `data-world-env="${key}"` });
+    const micField = (name, key, value, min, max) => numberField(`world-mic-${key}`, name, value, { min, max, step: 1, attrs: `data-world-mic="${key}"` });
+    return `<small class="field-hint">${esc(t("V2 uses material-aware moving paths and a multiband reverberant tail."))}</small>
+      ${group("environment", t("Air and microphone"), `
+        <div class="world-grid-2">
+          ${envNumber(t("Temperature · °C"), "temperature_c", -50, 60, 0.5)}
+          ${envNumber(t("Relative humidity · %"), "relative_humidity_percent", 0, 100, 1)}
+          ${envNumber(t("Air pressure · Pa"), "pressure_pa", 20000, 120000, "any")}
+          <label class="field"><span class="field-name">${esc(t("Sound speed · m/s"))}</span>
+            <input class="control" id="world-env-sound_speed_m_s" data-world-env="sound_speed_m_s" type="number" min="250" max="400" step="any" value="${customSpeed(env) ? esc(round(env.sound_speed_m_s)) : ""}" placeholder="${esc(round(calculatedSpeed(env), 1))}" />
+            <small>${esc(t("Leave blank to derive speed from the air settings."))}</small></label>
+          ${selectField("world-mic-pattern", t("Microphone directivity"), mic.directivity_id, directivityOptions(spec.mic_directivities), 'data-world-mic="directivity_id"')}
+          ${micField(t("Microphone calibration · dB"), "calibration_gain_db", mic.calibration_gain_db, -24, 24)}
+          ${micField(t("Microphone yaw · °"), "yaw", mic.pose.orientation_ypr_deg[0], -180, 180)}
+          ${micField(t("Microphone pitch · °"), "pitch", mic.pose.orientation_ypr_deg[1], -90, 90)}
+        </div>`)}
+      ${group("surfaces", t("Surface materials"), surfaceSettings(room))}
+      ${group("objects", t("Obstacles"), obstacleSettings(room))}
+      ${group("propagation", t("Propagation and reflections"), `
+        <div class="world-grid-2">
+          ${numberField("world-reflection-order", t("Reflection order"), scene.max_order, { min: 0, max: state.limits.reflection_order, step: 1, attrs: 'data-scene="reflection-order"' })}
+          ${selectField("world-occlusion", t("Obstacle acoustics"), settings.occlusion, [["fresnel_kirchhoff", t("Fresnel diffraction")], ["visibility", t("Hard blocking")], ["interactions", t("Object reflections and diffraction")], ["none", t("Ignore path blocking")]], 'data-render-field="occlusion"')}
+          ${knob(t("Geometry step · ms"), "geometry_step_ms")}
+          ${knob(t("Path-filter step · ms"), "path_filter_step_ms")}
+          ${knob(t("Boundary filter tail · ms"), "boundary_tail_ms")}
+          ${knob(t("Admittance reference · Hz"), "admittance_reference_hz")}
+          ${option(t("Air filter taps"), "air_filter_taps")}
+        </div>${toggle(t("Apply air absorption"), 'data-render-field="air_absorption"', settings.air_absorption)}`)}
+      ${group("tail", t("Reverberant tail"), `
+        ${toggle(t("Render late reverberation"), 'data-scene="late-reverb"', scene.late_reverb)}
+        ${toggle(t("Directional decay and wall scattering"), 'data-render-field="directional_decay"', settings.directional_decay)}
+        <small class="field-hint">${esc(t("Directional decay uses each source’s starting position."))}</small>
+        <div class="world-grid-2">
+          ${knob(t("Mixing time · ms"), "mixing_time_ms")}${knob(t("Crossfade · ms"), "transition_ms")}
+          ${option(t("FDN delay lines"), "fdn_delay_lines")}${option(t("FDN filter order"), "fdn_filter_order")}
+          ${knob(t("Late-field reflection order"), "late_field_order")}${knob(t("Late pose spacing · m"), "late_pose_spacing_m")}
+          ${knob(t("Late pose angle · °"), "late_pose_turn_deg")}
+        </div>`)}`;
+  }
+
+  function surfaceSettings(room) {
+    const choices = room.surfaces.flatMap((surface, index) => [[String(index), surface.boundary],
+      ...surface.patches.map((patch, p) => [`${index}:${p}`, `${surface.boundary} · ${patch.role}`])]);
+    if (!choices.some(([id]) => id === state.surfaceChoice)) state.surfaceChoice = choices[0][0];
+    const [index, patch] = state.surfaceChoice.split(":").map(Number);
+    const surface = room.surfaces[index];
+    const face = patch === undefined ? surface : surface.patches[patch];
+    const material = room.materials[face.material_id];
+    const spectrum = material[state.materialProperty];
+    const materials = Object.entries(room.materials).map(([id, item]) => [id, item.name]);
+    return `${selectField("world-surface", t("Wall, floor, ceiling or patch"), state.surfaceChoice, choices, 'data-world-surface="selection"')}
+      ${selectField("world-surface-material", t("Assigned material"), face.material_id, materials, 'data-world-surface="material"')}
+      ${patch === undefined ? "" : numberField("world-surface-fraction", t("Patch area fraction"), face.area_fraction,
+        { min: 0, max: 0.99, step: 0.01, attrs: 'data-world-surface="fraction"' })}
+      ${selectField("world-spectrum", t("Material spectrum"), state.materialProperty, acousticProperties(), 'data-world-surface="property"')}
+      <small class="field-hint">${esc(t("Spectrum changes apply to every surface using this material."))}</small>
+      <div class="world-grid-3">${spectrum.values.map((value, band) =>
+        numberField(`world-band-${band}`, `${spectrum.center_frequencies_hz[band]} Hz`, value,
+          { min: 0, max: 1, step: "any", attrs: `data-world-band="${band}"` })).join("")}</div>`;
+  }
+
+  function obstacleSettings(room) {
+    state.obstacleIndex = Math.max(0, Math.min(state.obstacleIndex, room.objects.length - 1));
+    const item = room.objects[state.obstacleIndex];
+    const actions = `<div class="world-file-actions"><button class="button button-secondary button-small" type="button" data-action="add-obstacle"${room.objects.length >= 8 ? " disabled" : ""}>${esc(t("Add obstacle"))}</button>
+      ${item ? `<button class="button button-secondary button-small" type="button" data-action="remove-obstacle">${esc(t("Remove obstacle"))}</button>` : ""}</div>`;
+    if (!item) return actions;
+    const [x, y, width, depth] = obstacleBounds(item);
+    const fields = [["x", "X · m", x, room.dimensions_m[0]], ["y", "Y · m", y, room.dimensions_m[1]],
+      ["width", t("Width"), width, room.dimensions_m[0]], ["depth", t("Depth"), depth, room.dimensions_m[1]],
+      ["z_min", t("Bottom · m"), item.z_min, room.dimensions_m[2]], ["z_max", t("Top · m"), item.z_max, room.dimensions_m[2]],
+      ...acousticProperties().map(([key, label]) => [key, label, item[key], 1])];
+    return `${selectField("world-obstacle", t("Obstacle"), state.obstacleIndex, room.objects.map((entry, index) => [index, entry.object_id]), 'data-world-obstacle="selection"')}
+      <div class="world-grid-2">${fields.map(([key, label, value, max]) => numberField(`world-obstacle-${key}`, label, value,
+        { min: key === "width" || key === "depth" ? 0.05 : 0, max, step: "any", attrs: `data-world-obstacle="${key}"` })).join("")}</div>${actions}`;
+  }
+
+  function obstacleBounds(item) {
+    const xs = item.footprint.map((point) => point[0]);
+    const ys = item.footprint.map((point) => point[1]);
+    const x = Math.min(...xs), y = Math.min(...ys);
+    return [x, y, Math.max(...xs) - x, Math.max(...ys) - y];
   }
 
   function aicousticsSettings() {
@@ -404,6 +528,7 @@
         ${numberField(`world-gain-${s}`, t("Gain · dB"), source.gain_db, { min: state.limits.gain_db[0], max: state.limits.gain_db[1], step: 1, attrs: `data-source="${s}" data-field="gain"` })}
         ${numberField(`world-start-${s}`, t("Starts at · s"), source.start_s, { min: 0, max: scene.duration_s, step: 0.1, attrs: `data-source="${s}" data-field="start"` })}
       </div>
+      ${scene.rir_algorithm === "v2" ? sourceV2Settings(scene, source, s) : ""}
       <label class="toggle-row"><input type="checkbox" data-source="${s}" data-field="repeat"${source.repeat ? " checked" : ""} /><span class="toggle-ui"></span><span>${esc(t(source.role === "noise" ? "Loop the clip" : "Repeat complete clips"))}</span></label>
       ${source.role === "noise" ? "" : `<small class="field-hint">${esc(t("Speech plays whole clips only. Repeats stop before one would overrun the scene; the remaining time is quiet, with reverberation preserved."))}</small>`}
       <label class="toggle-row"><input type="checkbox" data-source="${s}" data-field="still"${still ? " checked" : ""} /><span class="toggle-ui"></span><span>${esc(t("Stays still"))}</span></label>
@@ -411,6 +536,16 @@
         <tbody>${source.keyframes.map((key, k) => keyRow(source, s, key, k, fields)).join("")}</tbody></table></div>
       <div class="world-key-foot">${foot}</div>
     </fieldset>`;
+  }
+
+  function sourceV2Settings(scene, source, index) {
+    const transducer = scene.room.sources.find((item) => item.transducer_id === source.source_id);
+    return `<div class="world-grid-2">
+      ${selectField(`world-source-pattern-${index}`, t("Source directivity"), transducer.directivity_id,
+        directivityOptions(state.limits.renderer.source_directivities), `data-source="${index}" data-field="directivity"`)}
+      ${numberField(`world-source-spl-${index}`, t("Source level at 1 m · dB SPL"), transducer.power_db_spl_at_1m,
+        { min: 30, max: 110, step: "any", attrs: `data-source="${index}" data-field="spl"` })}
+    </div>`;
   }
 
   function addSourceRow() {
@@ -492,6 +627,13 @@
       return;
     }
     const target = event.target;
+    if (target.type === "number" && (target.value || target.dataset.worldEnv === "sound_speed_m_s") && target.validity.valid) {
+      if (target.dataset.field === "spl") {
+        onSourceChange(target, Number(target.dataset.source));
+        return;
+      }
+      if (updateV2Setting(target, Number(target.value), { report: false })) return;
+    }
     if (target.dataset.field !== "values") return;
     const a = Number(target.dataset.axisIndex);
     state.axes[a].text = target.value;
@@ -517,7 +659,13 @@
     const value = Number(target.value);
     const kind = target.dataset.scene;
     try {
-      if (target.id === "world-preset") {
+      if (kind === "renderer") {
+        scene.rir_algorithm = target.value;
+        changed({ settings: true });
+        $("#world-renderer").focus({ preventScroll: true });
+      } else if (updateV2Setting(target, value)) {
+        return;
+      } else if (target.id === "world-preset") {
         loadPreset(target.value);
         applyDefaultPolicy();
         changed({ settings: true, room: true });
@@ -568,10 +716,93 @@
     }
   }
 
+  function updateV2Setting(target, value, { report = true } = {}) {
+    const { renderField, worldEnv, worldMic, worldSurface, worldBand, worldObstacle } = target.dataset;
+    const kind = target.dataset.scene;
+    if (!(renderField || worldEnv || worldMic || worldSurface || worldBand !== undefined || worldObstacle
+          || kind === "reflection-order" || kind === "late-reverb")) return false;
+    const scene = state.scene;
+    const room = scene.room;
+    if (target.type === "number" && (!target.checkValidity() || (!target.value && worldEnv !== "sound_speed_m_s"))) {
+      if (report) target.reportValidity();
+      return true;
+    }
+    if (renderField) {
+      scene.render_settings ||= { ...state.limits.renderer.defaults };
+      scene.render_settings[renderField] = target.type === "checkbox" ? target.checked
+        : renderField === "occlusion" ? target.value : value;
+    } else if (kind === "reflection-order") {
+      scene.max_order = value;
+    } else if (kind === "late-reverb") {
+      scene.late_reverb = target.checked;
+    } else if (worldEnv) {
+      const air = room.environment;
+      const wasCustom = customSpeed(air);
+      air[worldEnv] = target.value === "" ? null : value;
+      if (worldEnv !== "sound_speed_m_s" && !wasCustom) air.sound_speed_m_s = null;
+      $("#world-env-sound_speed_m_s").placeholder = round(calculatedSpeed(air), 1);
+    } else if (worldMic) {
+      const mic = room.receivers[0];
+      if (worldMic === "yaw" || worldMic === "pitch") mic.pose.orientation_ypr_deg[worldMic === "yaw" ? 0 : 1] = value;
+      else mic[worldMic] = worldMic === "directivity_id" ? target.value : value;
+    } else if (worldObstacle) {
+      if (worldObstacle === "selection") {
+        state.obstacleIndex = value;
+        renderV2Selection(target);
+        return true;
+      }
+      const item = room.objects[state.obstacleIndex];
+      const fields = ["x", "y", "width", "depth"];
+      if (fields.includes(worldObstacle)) {
+        const original = obstacleBounds(item);
+        const bounds = [...original];
+        bounds[fields.indexOf(worldObstacle)] = value;
+        if (bounds[0] + bounds[2] > room.dimensions_m[0] || bounds[1] + bounds[3] > room.dimensions_m[1]) {
+          if (report) {
+            shell().toast(t("The obstacle must fit inside the room."), true);
+            target.value = round(original[fields.indexOf(worldObstacle)]);
+          }
+          return true;
+        }
+        item.footprint = item.footprint.map(([x, y]) => [bounds[0] + (x - original[0]) * bounds[2] / original[2],
+          bounds[1] + (y - original[1]) * bounds[3] / original[3]]);
+      } else item[worldObstacle] = value;
+    } else {
+      if (worldSurface === "selection" || worldSurface === "property") {
+        if (worldSurface === "selection") state.surfaceChoice = target.value;
+        else state.materialProperty = target.value;
+        renderV2Selection(target);
+        return true;
+      }
+      const [surface, patch] = state.surfaceChoice.split(":").map(Number);
+      const base = room.surfaces[surface];
+      const slot = patch === undefined ? base : base.patches[patch];
+      if (worldSurface === "material") {
+        slot.material_id = target.value;
+        renderV2Selection(target);
+      } else if (worldSurface === "fraction") slot.area_fraction = value;
+      else room.materials[slot.material_id][state.materialProperty].values[Number(worldBand)] = value;
+    }
+    changed({ room: Boolean(worldObstacle || worldMic || worldSurface || worldBand !== undefined) });
+    return true;
+  }
+
+  function renderV2Selection(target) {
+    const restore = document.activeElement === target;
+    renderSettings();
+    if (restore) document.getElementById(target.id)?.focus({ preventScroll: true });
+  }
+
   async function onSourceChange(target, s) {
     const source = state.scene.sources[s];
     const field = target.dataset.field;
     if (field === "gain") source.gain_db = Number(target.value);
+    else if (field === "directivity" || field === "spl") {
+      const transducer = state.scene.room.sources.find((item) => item.transducer_id === source.source_id);
+      if (field === "directivity") transducer.directivity_id = target.value;
+      else if (target.value && target.checkValidity()) transducer.power_db_spl_at_1m = Number(target.value);
+      else { target.value = transducer.power_db_spl_at_1m; return; }
+    }
     else if (field === "start") source.start_s = Math.max(0, Number(target.value));
     else if (field === "repeat") source.repeat = target.checked;
     else if (field === "still") {
@@ -629,6 +860,18 @@
       addSource(button.dataset.kind);
     } else if (action === "remove-source") {
       removeSource(Number(button.dataset.source));
+    } else if (action === "add-obstacle" || action === "remove-obstacle") {
+      const { objects, materials } = state.scene.room;
+      if (action === "remove-obstacle") objects.splice(state.obstacleIndex, 1);
+      else {
+        if (objects.length >= 8) return;
+        const id = Array.from({ length: 8 }, (_, i) => `obstacle-${i + 1}`).find((id) => !objects.some((item) => item.object_id === id));
+        const offset = 0.12 + objects.length * 0.12;
+        objects.push({ object_id: id, family: "partition", footprint: [[offset, 0.15], [offset + 0.35, 0.15], [offset + 0.35, 0.55], [offset, 0.55]],
+          z_min: 0, z_max: 1, material_id: Object.keys(materials)[0], absorption: 0.2, scattering: 0.3, transmission: 0.05 });
+        state.obstacleIndex = objects.length - 1;
+      }
+      changed({ settings: true, room: true });
     } else if (action === "set-role") {
       state.scene = M.withRole(state.scene, Number(button.dataset.source), button.dataset.role);
       changed({ settings: true, room: true });
@@ -1191,7 +1434,8 @@
   function renderResultText() {
     const report = state.report;
     const cell = state.cell;
-    $("#world-result-title").textContent = report.model ? report.model.display_name || report.model.id : t("Room only, no model");
+    const title = report.model ? report.model.display_name || report.model.id : t("Room only, no model");
+    $("#world-result-title").textContent = report.scene?.rir_algorithm === "v2" ? `${title} · V2` : title;
     const banner = $("#world-cell-banner");
     banner.hidden = !cell;
     banner.innerHTML = cell ? `<span>${esc(t("Limit-map cell: {x} × {y}", { x: axisValue(0, cell.x), y: axisValue(1, cell.y) }))}</span><button class="link-button" type="button" data-action="back-to-map">${esc(t("Back to the map"))}</button>` : "";

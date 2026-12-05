@@ -74,7 +74,12 @@
         2.81
       ],
       "sources": 5,
-      "obstacles": 4
+      "obstacles": 4,
+      "v2": {
+        "file": "rooms-v2/items/room_000030_000000.wav",
+        "rt60": 2.158,
+        "render_revision": 21
+      }
     },
     {
       "id": "room_000015_000000",
@@ -87,7 +92,12 @@
         3.23
       ],
       "sources": 5,
-      "obstacles": 6
+      "obstacles": 6,
+      "v2": {
+        "file": "rooms-v2/items/room_000015_000000.wav",
+        "rt60": 0.367,
+        "render_revision": 21
+      }
     },
     {
       "id": "room_000029_000000",
@@ -100,7 +110,12 @@
         2.81
       ],
       "sources": 5,
-      "obstacles": 6
+      "obstacles": 6,
+      "v2": {
+        "file": "rooms-v2/items/room_000029_000000.wav",
+        "rt60": 0.339,
+        "render_revision": 21
+      }
     },
     {
       "id": "room_000020_000000",
@@ -113,7 +128,12 @@
         3.07
       ],
       "sources": 5,
-      "obstacles": 5
+      "obstacles": 5,
+      "v2": {
+        "file": "rooms-v2/items/room_000020_000000.wav",
+        "rt60": 0.333,
+        "render_revision": 21
+      }
     }
   ]
 }
