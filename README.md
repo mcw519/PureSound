@@ -77,12 +77,22 @@ uv run puresound infer speaker-verification-ps-spk-v1-1 \
 
 The speaker-verification call prints the cosine similarity and the verdict.
 
-Measure the streaming models on this machine, frame by frame and as whole clips.
-Which variant is faster depends on the CPU, so this is how to choose between a
-model's default and `flash` artifacts (compare them in the `stream` rows):
+Measure streaming models one manifest hop per call (usually 160 samples / 10 ms).
+The benchmark warms up 50 hops, then records each call without real-time sleeps.
+It reports mean RTF, p95/p99 latency, calls over the hop budget and cold start.
+The JSON record includes hashes for the model, manifest, input and benchmark code
+so results can be reproduced and compared across CI runs:
 
 ```bash
 uv run puresound models benchmark
+```
+
+On Apple Silicon, pass the optional native frame library to compare it with the
+portable ONNX path:
+
+```bash
+uv run puresound models benchmark \
+  --native-frame-library build/libpuresound_dpcrn.dylib
 ```
 
 Start the local web UI at <http://127.0.0.1:7860>:
@@ -169,7 +179,7 @@ variant; on GitHub's M1 runners it has measured faster. Measure on your own Mac
 and compare the `stream` rows:
 
 ```bash
-uv run puresound models benchmark --mode stream \
+uv run puresound models benchmark \
   --native-frame-library build/libpuresound_dpcrn.dylib
 ```
 
