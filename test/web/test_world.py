@@ -287,8 +287,19 @@ def test_overview_offers_task_defaults_and_every_sample():
     assert overview["policy_defaults"] == {"noise_suppression": "speech", "voice_isolation": "near"}
     assert {"speaker-a-2", "hum", "babble"} <= {a["id"] for a in overview["assets"]}
     assert overview["limits"]["sources"] == 8
+    assert overview["limits"]["renderer"]["defaults"]["mixing_time_ms"] == 24
     assert overview["sweep_parameters"] == ["noise_gain_change_db", "interferer_gain_change_db", "target_distance_change_m"]
     assert overview["sweep_roles"] == {"noise_gain_change_db": "noise", "interferer_gain_change_db": "interferer", "target_distance_change_m": "target"}
+
+
+def test_v2_advanced_settings_are_validated_as_part_of_the_scene():
+    payload = request()
+    payload["scene"].update(rir_algorithm="v2", render_settings={"mixing_time_ms": 37, "air_absorption": False})
+    spec = validate_request(payload)
+    assert spec.render_settings.mixing_time_ms == 37 and not spec.render_settings.air_absorption
+    payload["scene"]["render_settings"]["fdn_delay_lines"] = 7
+    with pytest.raises(ValueError, match="fdn_delay_lines"):
+        validate_request(payload)
 
 
 def test_a_v1_scene_package_still_validates():

@@ -15,7 +15,7 @@ its references and limits are documented in
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from typing import Callable
 import hashlib
 
@@ -26,6 +26,7 @@ from scipy.signal import fftconvolve
 from puresound.audio.rir.path_events import (
     generate_scene_shoebox_path_events,
     material_absorption_relaxation_models,
+    receiver_support_reflector,
     render_path_events,
 )
 from puresound.audio.rir.path_events.band_filter import BAND_FILTER_TAPS
@@ -35,18 +36,17 @@ from puresound.audio.rir.path_events.fractional_delay import (
     fractional_read,
     windowed_sinc_kernel,
 )
-from puresound.audio.rir.physics.propagation import air_adjusted_rt60_s
+from puresound.audio.rir.physics.propagation import air_adjusted_rt60_s, make_path_air_absorption_filter
 from puresound.audio.rir.render.coupling import (
     PATH_EVENT_FDN_COUPLING_POLICY,
     couple_path_event_rir_with_fdn,
     transition_samples,
 )
-from puresound.audio.rir.scene.dynamic import TALKER_ROLES, DynamicSceneSpec
+from puresound.audio.rir.render.directional_decay import estimate_directional_decay
+from puresound.audio.rir.scene.dynamic import TALKER_ROLES, DynamicRenderSettings, DynamicSceneSpec
 from puresound.audio.rir.scene.schema import Pose
 
 DYNAMIC_RENDER_VERSION = "puresound.dynamic_geometric_fdn.v2.1"
-GEOMETRY_STEP_S = 0.01
-PATH_FILTER_STEP_S = 0.04
 EARLY_WINDOW_S = 0.05
 DIRECT_WINDOW_S = 0.006
 # How long after its direct sound each reference type keeps a source's
@@ -58,17 +58,8 @@ REFERENCE_WINDOWS_S = {
     "full": None,
     "anechoic": 0.0,
 }
-MIXING_TIME_S = 0.024
-TRANSITION_S = 0.016
-BOUNDARY_TAIL_S = 0.024
-OCCLUSION_MODEL = "fresnel_kirchhoff"
-# The late field's energy is extrapolated from the coherent tail of a
-# second-order path field, whatever order the scene renders coherently, so
-# the diffuse level belongs to the room rather than to ``max_order``.
-LATE_FIELD_ORDER = 2
-# Late responses are computed at poses this close along each path.
-LATE_POSE_SPACING_M = 1.0
-LATE_POSE_TURN_DEG = 45.0
+LEGACY_SETTINGS = DynamicRenderSettings()
+V2_RENDER_VERSION = "puresound.dynamic_geometric_fdn.v2.2"
 
 
 def near_weights(distance, radius=1.0):
@@ -148,6 +139,9 @@ def render_dynamic_scene(
     sr = spec.sample_rate
     n = int(round(spec.duration_s * sr))
     environment = spec.room.environment
+    v2 = spec.rir_algorithm == "v2"
+    settings = spec.render_settings if v2 else LEGACY_SETTINGS
+    air_absorption = not v2 or settings.air_absorption
     # Material decay plus air absorption, the target the static FDN backends use.
     rt60 = {
         float(k): air_adjusted_rt60_s(
@@ -157,21 +151,26 @@ def render_dynamic_scene(
             temperature_c=float(environment.temperature_c),
             relative_humidity_percent=float(environment.relative_humidity_percent),
             pressure_pa=float(environment.pressure_pa),
-        )
+        ) if air_absorption else float(v)
         for k, v in spec.room.predicted_octave_rt60_s(
-            [125, 250, 500, 1000, 2000, 4000]
+            [125, 250, 500, 1000, 2000, 4000], include_transmission=v2,
         ).items()
     }
     if max(rt60.values()) > 10:
         raise ValueError("room decay exceeds the supported 10 second tail")
     sound_speed = environment.sound_speed_m_s
     diagonal_delay = np.linalg.norm(spec.room.dimensions_m) / sound_speed
-    max_path_delay = max(3 * diagonal_delay, diagonal_delay + BOUNDARY_TAIL_S)
-    tail = max(max(rt60.values()) if spec.late_reverb else 0, BOUNDARY_TAIL_S)
+    boundary_tail_s = settings.boundary_tail_ms / 1000
+    if v2 and air_absorption:
+        boundary_tail_s += (settings.air_filter_taps // 2) / sr
+    max_path_delay = max(3 * diagonal_delay, diagonal_delay + boundary_tail_s)
+    tail = max(max(rt60.values()) if spec.late_reverb else 0, boundary_tail_s)
     length = n + int(np.ceil((tail + max_path_delay) * sr)) + 4
-    context = _RenderContext(spec, rt60, length, block_size)
+    context = _RenderContext(spec, settings, rt60, length, block_size)
     stems, reference_stems, near_stems, timeline = {}, {}, {}, {}
     hashes, source_audio, seeds = {}, {}, {}
+    channel_gains = dict(zip((source.transducer_id for source in spec.room.sources),
+                             spec.room.transducer_channel_gains(reference_source_spl_db=65.0))) if v2 else {}
     for si, source in enumerate(spec.sources):
         raw = np.asarray(assets[source.asset_id], dtype=np.float32).astype(np.float64)
         if raw.ndim != 1 or not np.isfinite(raw).all() or raw.size > 120 * sr:
@@ -188,7 +187,7 @@ def render_dynamic_scene(
         rendered = _render_source(
             context,
             source,
-            _emission(spec, source, raw, n),
+            _emission(spec, source, raw, n) * channel_gains.get(source.source_id, 1.0),
             seeds[source.source_id],
             lambda value, phase: notify(low + value * (high - low), phase),
         )
@@ -213,7 +212,9 @@ def render_dynamic_scene(
         "near": total(near_stems, TALKER_ROLES),
     }
     metadata = {
-        "renderer": DYNAMIC_RENDER_VERSION,
+        "renderer": V2_RENDER_VERSION if v2 else DYNAMIC_RENDER_VERSION,
+        "rir_algorithm": spec.rir_algorithm,
+        "render_settings": asdict(settings),
         "scene": spec.to_dict(),
         "sample_rate": sr,
         "source_duration_s": spec.duration_s,
@@ -223,15 +224,15 @@ def render_dynamic_scene(
         "max_propagation_and_predelay_s": max_path_delay,
         "input_gain": gain,
         "asset_hashes": hashes,
-        "geometry_step_s": GEOMETRY_STEP_S,
-        "path_filter_step_s": PATH_FILTER_STEP_S,
+        "geometry_step_s": settings.geometry_step_ms / 1000,
+        "path_filter_step_s": settings.path_filter_step_ms / 1000,
         "reference_rir": spec.reference_rir,
         "reference_window_s": REFERENCE_WINDOWS_S[spec.reference_rir],
         "fractional_delay": (
             f"kaiser_windowed_sinc_{2 * WINDOWED_SINC_HALF_WIDTH}"
             f"_beta{WINDOWED_SINC_BETA:g}"
         ),
-        "occlusion_model": OCCLUSION_MODEL,
+        "occlusion_model": settings.occlusion,
         "source_directivity": {
             tr.transducer_id: tr.directivity_id for tr in spec.room.sources
         },
@@ -242,10 +243,10 @@ def render_dynamic_scene(
             else "none"
         ),
         "late_coupling_policy": PATH_EVENT_FDN_COUPLING_POLICY,
-        "late_field_path_order": LATE_FIELD_ORDER,
-        "late_pose_spacing": {"metres": LATE_POSE_SPACING_M, "degrees": LATE_POSE_TURN_DEG},
-        "mixing_time_s": MIXING_TIME_S,
-        "transition_s": TRANSITION_S,
+        "late_field_path_order": settings.late_field_order,
+        "late_pose_spacing": {"metres": settings.late_pose_spacing_m, "degrees": settings.late_pose_turn_deg},
+        "mixing_time_s": settings.mixing_time_ms / 1000,
+        "transition_s": settings.transition_ms / 1000,
         "fdn_seeds": seeds,
         "wave_solver": False,
         "rt60_s": rt60,
@@ -264,8 +265,9 @@ def render_dynamic_scene(
 class _RenderContext:
     """Per-scene constants and helpers shared by every source."""
 
-    def __init__(self, spec, rt60, length, block_size):
+    def __init__(self, spec, settings, rt60, length, block_size):
         self.spec = spec
+        self.settings = settings
         self.rt60 = rt60
         self.length = length
         self.block_size = block_size
@@ -274,22 +276,36 @@ class _RenderContext:
         self.mic = np.array(spec.room.mic_pos)
         self.times = np.unique(
             np.r_[
-                np.arange(0, spec.duration_s, GEOMETRY_STEP_S),
+                np.arange(0, spec.duration_s, settings.geometry_step_ms / 1000),
                 spec.duration_s,
                 [k.time_s for s in spec.sources for k in s.keyframes],
             ]
         )
-        self.boundary_tail = int(BOUNDARY_TAIL_S * self.sr)
-        self.taps = self.boundary_tail + BAND_FILTER_TAPS + 4
+        self.boundary_tail = int(settings.boundary_tail_ms / 1000 * self.sr)
+        air_tail = settings.air_filter_taps // 2 if spec.rir_algorithm == "v2" and settings.air_absorption else 0
+        self.taps = self.boundary_tail + BAND_FILTER_TAPS + air_tail + 4
         # Filtered signals run one filter length past the source end.
         self.filtered_length = int(round(spec.duration_s * self.sr)) + self.taps
-        self.boundaries, _ = material_absorption_relaxation_models(spec.room)
+        self.boundaries, _ = material_absorption_relaxation_models(
+            spec.room, rir_algorithm=spec.rir_algorithm, reference_frequency_hz=settings.admittance_reference_hz,
+        )
         self.surface_models = {
             s.surface_id: self.boundaries[s.boundary] for s in spec.room.surfaces
         }
-        origin = 10 * self.taps
+        self.propagation_filter = None
+        if spec.rir_algorithm == "v2":
+            if (support := receiver_support_reflector(spec.room)) is not None:
+                self.surface_models[support[1]] = support[2]
+            if settings.air_absorption:
+                env = spec.room.environment
+                self.propagation_filter = make_path_air_absorption_filter(
+                    self.sr, temperature_c=env.temperature_c,
+                    relative_humidity_percent=env.relative_humidity_percent, pressure_pa=env.pressure_pa,
+                    num_taps=settings.air_filter_taps,
+                )
+        origin = max(10 * self.taps, int(self.sr * (settings.mixing_time_ms + settings.transition_ms) / 1000) + 1)
         _, start, end = transition_samples(
-            2 * origin, self.sr, origin, MIXING_TIME_S, TRANSITION_S
+            2 * origin, self.sr, origin, settings.mixing_time_ms / 1000, settings.transition_ms / 1000,
         )
         self.transition = (start - origin, end - origin)
 
@@ -309,7 +325,10 @@ class _RenderContext:
             replace(self.spec.room, sources=transducers),
             source_index=index,
             max_order=self.spec.max_order if max_order is None else max_order,
-            occlusion_model=OCCLUSION_MODEL,
+            occlusion_model="fresnel_kirchhoff" if self.settings.occlusion == "fresnel_kirchhoff" else "visibility",
+            resolve_object_visibility=self.settings.occlusion != "none",
+            include_scene_interactions=self.settings.occlusion == "interactions",
+            rir_algorithm=self.spec.rir_algorithm,
             boundary_admittance_models=self.boundaries,
         ).events
 
@@ -386,7 +405,7 @@ def _render_source(context, source, dry, seed, notify):
     # position is interpolated too, which is exact: images are affine in the
     # source position, and the source moves linearly between keyframes, all of
     # which are update frames.
-    update = _update_frames(times, source)
+    update = _update_frames(context, source)
     events_by_pose, tracks = {}, {}
     for count, j in enumerate(update):
         key = tuple(np.round(pose[j], 9))
@@ -431,6 +450,7 @@ def _render_source(context, source, dry, seed, notify):
                     include_propagation_delay=False,
                     surface_admittance_models=context.surface_models,
                     maximum_boundary_filter_tail_samples=context.boundary_tail,
+                    propagation_filter=context.propagation_filter,
                 )
             update_kernels[row] = kernels_by_pose[cache_key]
         _bridge_gaps(update_kernels, times[update], np.isin(update, occupied))
@@ -505,28 +525,52 @@ def _late_field(context, source, emitted, weighted, direct_delay, seed, window):
     near-reference contributions; the references keep the field's first
     ``window`` seconds after the direct sound (all of it for None).
     """
-    sr = context.sr
-    times, poses = _late_poses(source)
-    response_length = int(np.ceil(max(context.rt60.values()) * sr)) + context.taps
+    sr, settings = context.sr, context.settings
+    v2 = context.spec.rir_algorithm == "v2"
+    times, poses = _late_poses(source, settings)
+    duration = max(context.rt60.values())
+    if v2:
+        duration = max(duration, (settings.mixing_time_ms + settings.transition_ms) / 1000)
+    response_length = int(np.ceil(duration * sr)) + context.taps
+    directional_decay = None
+    if v2 and settings.directional_decay:
+        room = context.spec.room
+        source_index = next(i for i, transducer in enumerate(room.sources) if transducer.transducer_id == source.source_id)
+        directional_decay = estimate_directional_decay(
+            room, sample_rate=sr, duration_s=response_length / sr,
+            centers_hz=tuple(context.rt60), filter_order=settings.fdn_filter_order,
+            minimum_center_hz=500.0, source_index=source_index, surface_models=context.surface_models,
+            include_scattering=True, air_absorption=settings.air_absorption,
+        )
     responses = []
     for state in poses:
         arrival = np.linalg.norm(state[:3] - context.mic) / context.sound_speed * sr
-        start = int(round(arrival))
+        start = int(np.floor(arrival)) if v2 else int(round(arrival))
+        events = context.events_at(source, state, settings.late_field_order)
+        if not events:
+            responses.append(np.zeros(response_length))
+            continue
+        direct_visible = any(event.path_type == "direct" for event in events)
         rir = render_path_events(
-            context.events_at(source, state, LATE_FIELD_ORDER),
+            events,
             sample_rate_hz=sr,
             num_samples=start + response_length,
-            fractional_delay="windowed_sinc",
+            fractional_delay="arrival_safe_sinc" if v2 and direct_visible else "windowed_sinc",
             surface_admittance_models=context.surface_models,
             maximum_boundary_filter_tail_samples=context.boundary_tail,
+            propagation_filter=context.propagation_filter,
         )
         diffuse = couple_path_event_rir_with_fdn(
             rir,
             sr,
             start,
             context.rt60,
-            mixing_time_s=MIXING_TIME_S,
-            transition_duration_s=TRANSITION_S,
+            mixing_time_s=settings.mixing_time_ms / 1000,
+            transition_duration_s=settings.transition_ms / 1000,
+            delay_line_count=settings.fdn_delay_lines,
+            filter_order=settings.fdn_filter_order,
+            directional_decay=directional_decay,
+            rir_algorithm=context.spec.rir_algorithm,
             seed=seed,
         ).diffuse_component
         responses.append(
@@ -556,7 +600,7 @@ def _late_field(context, source, emitted, weighted, direct_delay, seed, window):
     return out
 
 
-def _late_poses(source):
+def _late_poses(source, settings):
     """Times and poses for late responses: every keyframe, and evenly spaced
     poses between two keyframes that move or turn far apart."""
     keys = source.keyframes
@@ -567,7 +611,7 @@ def _late_poses(source):
             abs((b.yaw_deg - a.yaw_deg + 180.0) % 360.0 - 180.0),
             abs((b.pitch_deg - a.pitch_deg + 180.0) % 360.0 - 180.0),
         )
-        steps = max(1, int(np.ceil(moved / LATE_POSE_SPACING_M)), int(np.ceil(turned / LATE_POSE_TURN_DEG)))
+        steps = max(1, int(np.ceil(moved / settings.late_pose_spacing_m)), int(np.ceil(turned / settings.late_pose_turn_deg)))
         times.extend(np.linspace(a.time_s, b.time_s, steps + 1)[:-1])
     times = np.array([*times, keys[-1].time_s])
     return times, source.pose_at(times)
@@ -609,13 +653,18 @@ def _bridge_gaps(kernels, times, present):
     kernels[gaps] = kernels[lower] * (1 - fraction) + kernels[upper] * fraction
 
 
-def _update_frames(times, source):
-    """Frames on which path filters are evaluated: every ``PATH_FILTER_STEP_S``,
-    the last frame, and the source's keyframe instants."""
-    stride = max(1, int(round(PATH_FILTER_STEP_S / GEOMETRY_STEP_S)))
+def _update_frames(context, source):
+    """Filter update frames, including the last frame and keyframe instants."""
+    times, settings = context.times, context.settings
+    if context.spec.rir_algorithm == "v2":
+        offsets = np.arange(0, times[-1], settings.path_filter_step_ms / 1000)
+        scheduled = np.searchsorted(times, offsets - 1e-9)
+    else:
+        stride = max(1, int(round(settings.path_filter_step_ms / settings.geometry_step_ms)))
+        scheduled = np.arange(0, len(times), stride)
     keyframes = np.searchsorted(times, [k.time_s for k in source.keyframes])
     return np.unique(
-        np.r_[np.arange(0, len(times), stride), len(times) - 1, keyframes]
+        np.r_[scheduled, len(times) - 1, keyframes]
     )
 
 
