@@ -1,47 +1,24 @@
-"""Real-time factor of the catalog's streaming artifacts on this machine.
+"""Per-hop latency and real-time factor for streaming catalog artifacts.
 
-Each artifact is measured the two ways an application runs it:
-
-``stream``
-    Frame by frame, as a live session does: ``load_model(...).open_stream()``
-    fed one hop (10 ms) at a time. Nothing is batched and the manifest's thread
-    count (one) is used, so this is the figure a realtime budget is held to.
-``clip``
-    The whole clip at once through ``load_model(...).infer()``. A float artifact
-    with a frame-block companion runs several hops per graph call once the
-    look-ahead has filled.
-
-Every row is held to one ONNX Runtime thread, the companion's included, so
-variants and machines compare. An application's ``infer()`` runs the companion
-on up to its own thread count (4); that figure is recorded beside the clip row
-as a ``parallel`` reference row. ``cpu_per_audio`` (process CPU time over audio
-time) shows what each spent.
-
-Each is measured with the portable ONNX graphs (``engine: portable``) and,
-when its library is given, with an optional native engine: ``native-ssm`` (the
-custom-op SSM companion, Linux and macOS) or ``native-frame`` (the single-hop
-DPCRN kernels, Apple Silicon). A native row is kept only when the engine was
-actually engaged; native frame is a single-hop engine, so a whole clip that the
-multi-frame companion runs has no native-frame row. Native frame also splits
-each hop's recurrent layers across two workers, so it is not one thread. The RTF is the facade's own -- STFT, graph, overlap-add --
-over the clip divided by its length; creating the ONNX Runtime session is
-reported on its own, as the cold-start time.
-
-Only streaming (``stft_frame_ort``) artifacts are measured: they are the ones
-with a per-frame budget. A shared CI machine or a laptop on battery moves these
-numbers by tens of percent, so compare runs from one machine, or read a trend.
+The timed unit is one ``process_samples`` call with exactly one manifest hop
+(normally 160 samples / 10 ms). Calls are made back-to-back without sleeping,
+as in common open-source streaming RTF loops. Session creation is reported
+separately; each fresh stream processes 50 unmeasured warm-up hops, then timing
+continues on that stream. Raw per-hop times are retained for auditability.
 """
 
 from __future__ import annotations
 
 import os
 import platform
+import hashlib
+import json
 import re
 import statistics
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,20 +28,172 @@ import numpy as np
 
 STREAMING_PROCESSOR = "stft_frame_ort"
 SCHEMA_VERSION = 2
-#: How an artifact is driven: hop by hop like a live session, or a whole clip.
-MODES = ("stream", "clip")
-#: The optional native engines, each with the variable that hands it its library.
+WARMUP_HOPS = 50
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 NATIVE_ENGINES = {
     "native-ssm": "PURESOUND_ORT_SSM_LIBRARY",
     "native-frame": "PURESOUND_DPCRN_FRAME_LIBRARY",
 }
-ENGINES = ("portable", *NATIVE_ENGINES)
-#: Every variable that switches a native engine on; cleared for the portable runs.
 _NATIVE_ENV = (*NATIVE_ENGINES.values(), "PURESOUND_VI_FRAME_LIBRARY")
-#: Hops fed to a fresh stream before it is timed.
-_STREAM_WARMUP_HOPS = 50
 #: A packaged speech-in-noise clip, so a run needs no data of its own.
 SAMPLE_CLIP = Path(__file__).resolve().parents[1] / "web/static/samples/noisy-speech.wav"
+
+
+def _sha256_file(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+@contextmanager
+def _engine(engine: str, libraries: dict[str, Path]):
+    """Create a runtime with exactly the selected engine enabled."""
+    saved = {name: os.environ.pop(name, None) for name in _NATIVE_ENV}
+    try:
+        if engine != "portable":
+            os.environ[NATIVE_ENGINES[engine]] = str(libraries[engine])
+        yield
+    finally:
+        for name in _NATIVE_ENV:
+            os.environ.pop(name, None)
+            if saved[name] is not None:
+                os.environ[name] = saved[name]
+
+
+def _summarize_hops(timings_ns: Sequence[int], hop_ms: float) -> dict[str, Any]:
+    """Summarize individual streaming-call timings using the hop as RTF unit."""
+    values_ms = np.asarray(timings_ns, dtype=np.float64) / 1e6
+    if values_ms.size == 0 or hop_ms <= 0 or np.any(values_ms < 0):
+        raise ValueError("hop timings and hop duration must be positive")
+    p50, p95, p99 = np.percentile(values_ms, [50, 95, 99])
+    mean_ms = float(values_ms.mean())
+    return {
+        "timed_hops": int(values_ms.size),
+        "mean_hop_ms": mean_ms,
+        "p50_hop_ms": float(p50),
+        "p95_hop_ms": float(p95),
+        "p99_hop_ms": float(p99),
+        "max_hop_ms": float(values_ms.max()),
+        "over_hop_budget": int(np.count_nonzero(values_ms > hop_ms)),
+        "rtf": mean_ms / hop_ms,
+    }
+
+
+def _measure_stream(runtime, samples: np.ndarray, repeats: int) -> dict[str, Any]:
+    """Measure one hop per call without pacing, matching open-source RTF loops."""
+    hop = int(runtime.hop_length)
+    rate = int(runtime.sample_rate)
+    count = samples.size // hop * hop
+    if count < hop * (WARMUP_HOPS + 1):
+        raise ValueError(f"benchmark audio must contain more than {WARMUP_HOPS} complete hops")
+    samples = np.ascontiguousarray(samples[:count], dtype=np.float32)
+    packets = [samples[start:start + hop] for start in range(0, count, hop)]
+    hop_ms = 1000.0 * hop / rate
+
+    trial_summaries = []
+    raw_timings = []
+    cpu_per_audio = []
+    cold_start = None
+    warmup_hops = WARMUP_HOPS
+    timed_packets = packets[warmup_hops:]
+    timed_audio_seconds = len(timed_packets) * hop / rate
+    stream = None
+    for _ in range(repeats):
+        setup_started = time.perf_counter_ns()
+        stream = runtime.open_stream()
+        setup_seconds = (time.perf_counter_ns() - setup_started) / 1e9
+        if cold_start is None:
+            cold_start = setup_seconds
+        for packet in packets[:warmup_hops]:
+            stream.process_samples(packet)
+
+        timings_ns = []
+        cpu_started = time.process_time_ns()
+        for packet in timed_packets:
+            tick = time.perf_counter_ns()
+            stream.process_samples(packet)
+            timings_ns.append(time.perf_counter_ns() - tick)
+        cpu_per_audio.append((time.process_time_ns() - cpu_started) / 1e9 / timed_audio_seconds)
+        trial_summaries.append(_summarize_hops(timings_ns, hop_ms))
+        raw_timings.append(timings_ns)
+
+    pooled = [value for trial in raw_timings for value in trial]
+    summary = _summarize_hops(pooled, hop_ms)
+    try:
+        session_options = stream.session.get_session_options()
+        intra_op_threads = int(session_options.intra_op_num_threads)
+        inter_op_threads = int(session_options.inter_op_num_threads)
+    except AttributeError:
+        intra_op_threads = inter_op_threads = None
+    return {
+        **summary,
+        "rtf_repeats": [trial["rtf"] for trial in trial_summaries],
+        "trial_summaries": trial_summaries,
+        "hop_latency_ns_repeats": raw_timings,
+        "cpu_per_audio": statistics.mean(cpu_per_audio),
+        "cold_start_seconds": cold_start,
+        "provider": ",".join(stream.providers),
+        "execution_graph": stream.execution_path.name,
+        "native_ssm": bool(stream.native_ssm_enabled),
+        "native_vi_frame": bool(stream.native_vi_frame_enabled),
+        "native_mamba_frame": bool(stream.native_mamba_frame_enabled),
+        "native_pcm": bool(stream.native_pcm_enabled),
+        "intra_op_threads": intra_op_threads,
+        "inter_op_threads": inter_op_threads,
+        "hop_samples": hop,
+        "hop_duration_ms": hop_ms,
+        "audio_seconds": count / rate,
+        "timed_audio_seconds": timed_audio_seconds,
+        "warmup_hops": warmup_hops,
+        "frame_block_hops": int(stream.frame_block_hops),
+        "frame_block_graph": (
+            stream.frame_block.spec.path.name if stream.frame_block is not None else None
+        ),
+        "frame_block_size": (
+            int(stream.frame_block.spec.hops) if stream.frame_block is not None else None
+        ),
+        "frame_block_intra_op_threads": (
+            int(stream.frame_block.threads) if stream.frame_block is not None else None
+        ),
+        "latency_ms": 1000.0 * float(stream.dry_delay) / rate,
+        "pacing": "none",
+    }
+
+
+def _engaged(engine: str, details: dict[str, Any]) -> bool:
+    if engine == "native-ssm":
+        return bool(details.get("native_ssm"))
+    if engine == "native-frame":
+        return bool(details.get("native_vi_frame") or details.get("native_mamba_frame"))
+    return True
+
+
+def _supports_native_engine(zoo, artifact, engine: str) -> bool:
+    """Whether this artifact declares the companion graph an engine needs."""
+    if engine == "portable":
+        return True
+    manifest_path = zoo.path_for(artifact.manifest)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    optimization = manifest.get("cpu_optimization") or {}
+    if engine == "native-frame":
+        return any(optimization.get(f"{kind}_frame_sha256") for kind in ("vi", "mamba"))
+    if engine == "native-ssm":
+        return bool(optimization.get("native_graph"))
+    raise ValueError(f"unknown benchmark engine: {engine}")
+
+
+def _worktree_dirty() -> bool | None:
+    try:
+        result = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True, text=True, check=True,
+            cwd=Path(__file__).resolve().parents[2],
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return bool(result.stdout.strip())
 
 
 def streaming_artifacts(
@@ -146,202 +275,96 @@ def flash_deviation(zoo, model, seconds: float = 2.5) -> float | None:
     return float(np.linalg.norm(enhanced("flash") - reference) / np.linalg.norm(reference))
 
 
-def native_libraries(
-    ssm: str | Path | None = None, frame: str | Path | None = None,
-) -> dict[str, Path]:
-    """The native engines to measure: the libraries given, else from the environment."""
-    chosen = {"native-ssm": ssm or os.environ.get(NATIVE_ENGINES["native-ssm"]),
-              "native-frame": frame or os.environ.get(NATIVE_ENGINES["native-frame"])
-              or os.environ.get("PURESOUND_VI_FRAME_LIBRARY")}
-    return {engine: Path(path) for engine, path in chosen.items() if path}
-
-
-@contextmanager
-def _engine(engine: str, libraries: dict[str, Path]) -> Iterator[None]:
-    """Sessions created inside see only this engine's library, or none."""
-    saved = {name: os.environ.pop(name, None) for name in _NATIVE_ENV}
-    try:
-        if engine != "portable":
-            os.environ[NATIVE_ENGINES[engine]] = str(libraries[engine])
-        yield
-    finally:
-        for name in _NATIVE_ENV:
-            os.environ.pop(name, None)
-            if saved[name] is not None:
-                os.environ[name] = saved[name]
-
-
-def _engaged(engine: str, details: dict[str, Any]) -> bool:
-    if engine == "native-ssm":
-        return bool(details.get("native_ssm"))
-    if engine == "native-frame":
-        # On a whole clip the multi-frame companion takes every hop past the
-        # look-ahead, so the single-hop kernels barely run: not this engine's figure.
-        return bool(details.get("native_vi_frame") or details.get("native_mamba_frame")) and not details.get(
-            "frame_block_hops")
-    return True
-
-
-def _measure_clip(runtime, samples: np.ndarray, repeats: int) -> dict[str, Any]:
-    # The first call creates the session; it is the cold start, not a repeat.
-    first = runtime.infer({"audio": samples})
-    duration = samples.size / float(runtime.sample_rate)
-    rtfs, cpus = [], []
-    for _ in range(repeats):
-        cpu = time.process_time()
-        rtfs.append(float(runtime.infer({"audio": samples}).rtf))
-        cpus.append((time.process_time() - cpu) / duration)
-    metadata = first.metadata
-    return {
-        "rtf": statistics.median(rtfs),
-        "rtf_repeats": rtfs,
-        "cpu_per_audio": statistics.median(cpus),
-        "cold_start_seconds": float(metadata.get("setup_seconds", 0.0)),
-        "provider": first.provider,
-        "execution_graph": metadata.get("execution_graph"),
-        "native_ssm": metadata.get("native_ssm"),
-        "native_vi_frame": metadata.get("native_vi_frame"),
-        "native_mamba_frame": metadata.get("native_mamba_frame"),
-        "intra_op_threads": metadata.get("intra_op_threads"),
-        "frame_block_graph": metadata.get("frame_block_graph"),
-        "frame_block_size": metadata.get("frame_block_size"),
-        "frame_block_hops": metadata.get("frame_block_hops", 0),
-        "frame_block_intra_op_threads": metadata.get("frame_block_intra_op_threads"),
-        "latency_ms": metadata.get("latency_ms"),
-    }
-
-
-def _measure_stream(runtime, samples: np.ndarray, repeats: int) -> dict[str, Any]:
-    """One hop per call, as a live session feeds it; each repeat is a fresh stream."""
-    hop = int(runtime.hop_length)
-    rate = float(runtime.sample_rate)
-    started = time.perf_counter()
-    stream = runtime.open_stream()
-    cold_start = time.perf_counter() - started
-    for start in range(0, min(samples.size - hop + 1, _STREAM_WARMUP_HOPS * hop), hop):
-        stream.process_samples(samples[start:start + hop])
-    count = (samples.size // hop) * hop
-    duration = count / rate
-    rtfs, cpus = [], []
-    for _ in range(repeats):
-        # A new stream shares the session but starts from silence, like a new call.
-        stream = runtime.open_stream()
-        cpu, wall = time.process_time(), time.perf_counter()
-        for start in range(0, count, hop):
-            stream.process_samples(samples[start:start + hop])
-        rtfs.append((time.perf_counter() - wall) / duration)
-        cpus.append((time.process_time() - cpu) / duration)
-    try:
-        threads = int(stream.session.get_session_options().intra_op_num_threads)
-    except AttributeError:
-        threads = None
-    return {
-        "rtf": statistics.median(rtfs),
-        "rtf_repeats": rtfs,
-        "cpu_per_audio": statistics.median(cpus),
-        "cold_start_seconds": cold_start,
-        "provider": ",".join(stream.providers),
-        "execution_graph": stream.execution_path.name,
-        "native_ssm": bool(stream.native_ssm_enabled),
-        "native_vi_frame": stream.native_vi_frame_enabled,
-        "native_mamba_frame": stream.native_mamba_frame_enabled,
-        "intra_op_threads": threads,
-        "hop_samples": hop,
-        "latency_ms": 1000.0 * float(stream.dry_delay) / rate,
-    }
-
-
-def _measure(model, artifact, engine, mode, native, provider, zoo, clips, seconds, repeats, *,
-             threads: int | None) -> dict[str, Any]:
-    from puresound.inference.runtime import load_model
-
-    with _engine(engine, native):
-        runtime = load_model(model.id, provider=provider, zoo=zoo, variant=artifact.variant)
-        # Before the first call: the session, and the companion's, take this count.
-        runtime.intra_op_num_threads = threads
-        rate = int(runtime.sample_rate)
-        samples = clips.setdefault(rate, benchmark_clip(seconds, rate))
-        measure = _measure_stream if mode == "stream" else _measure_clip
-        return measure(runtime, samples, repeats)
-
-
 def run_benchmark(
     zoo,
     *,
     models: Sequence[str] | None = None,
     variants: Sequence[str] | None = None,
-    modes: Sequence[str] = MODES,
-    native: dict[str, Path] | None = None,
     provider: str = "cpu",
     seconds: float = 10.0,
     repeats: int = 3,
+    native_libraries: dict[str, str | Path] | None = None,
     progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    """Measure every selected artifact, each mode and engine; a JSON-ready record.
+    """Measure selected artifacts per hop and return a JSON-ready record.
 
-    Every row runs ONNX Runtime on one thread, the multi-frame companion
-    included, so rows compare across variants and machines. A whole-clip row
-    whose artifact has a companion gets a second, ``parallel`` row on the
-    companion's own thread count: what ``infer()`` gives an application here.
-
-    ``native`` maps a native engine (``native-ssm``, ``native-frame``) to its
-    library; the portable engine is always measured, with every native library
-    variable cleared, so its rows mean the same on every machine.
+    Portable is always measured. Supplying a native library adds another row
+    for each artifact whose manifest declares that companion engine.
     """
+    from puresound.inference.runtime import load_model
+
     if seconds <= 0 or repeats < 1:
         raise ValueError("seconds must be positive and repeats at least one")
-    unknown = set(modes) - set(MODES)
-    if unknown or not modes:
-        raise ValueError(f"modes must be among {', '.join(MODES)}")
-    native = dict(native or {})
-    if set(native) - set(NATIVE_ENGINES):
-        raise ValueError(f"native engines are {', '.join(NATIVE_ENGINES)}")
-    for engine, library in native.items():
-        if not Path(library).is_file():
-            raise FileNotFoundError(f"{engine} library not found: {library}")
+    native_libraries = {name: Path(path) for name, path in (native_libraries or {}).items()}
+    unknown_engines = set(native_libraries) - set(NATIVE_ENGINES)
+    if unknown_engines:
+        raise ValueError("unknown native engine(s): " + ", ".join(sorted(unknown_engines)))
+    missing_libraries = sorted(name for name, path in native_libraries.items() if not path.is_file())
+    if missing_libraries:
+        raise FileNotFoundError("native benchmark library not found: " + ", ".join(missing_libraries))
     pairs = streaming_artifacts(zoo, models, variants)
     # Import the runtime up front, so the first artifact's cold start is session
     # creation alone, as every later one's is, and not the process's imports.
     import onnxruntime  # noqa: F401
     import puresound.streaming  # noqa: F401
     clips: dict[int, np.ndarray] = {}
-    deviations: dict[str, float | None] = {}
+    flash_errors: dict[str, float | None] = {}
     results = []
-    engines = ["portable", *(engine for engine in NATIVE_ENGINES if engine in native)]
     for model, artifact in pairs:
-        if artifact.variant == "flash" and model.id not in deviations:
-            # The flash graph's distance from its float graph on this machine.
-            deviations[model.id] = flash_deviation(zoo, model)
+        artifact_path = zoo.path_for(artifact.path)
+        artifact_sha = _sha256_file(artifact_path)
+        declared_sha = getattr(artifact, "sha256", None)
+        if declared_sha and artifact_sha.lower() != str(declared_sha).lower():
+            raise ValueError(
+                f"artifact SHA256 mismatch for {model.id} [{artifact.variant}]: "
+                f"catalog={declared_sha}, actual={artifact_sha}"
+            )
+        manifest_path = zoo.path_for(artifact.manifest)
+        manifest_sha = _sha256_file(manifest_path)
+        engines = ["portable"] + [
+            engine for engine in native_libraries
+            if _supports_native_engine(zoo, artifact, engine)
+        ]
         for engine in engines:
-            for mode in modes:
-                if progress is not None:
-                    progress(f"{model.id} [{artifact.variant}, {engine}, {mode}]")
-                details = _measure(model, artifact, engine, mode, native, provider, zoo, clips,
-                                   seconds, repeats, threads=1)
-                if not _engaged(engine, details):
-                    continue
-                row = {
-                    "model_id": model.id,
-                    "task": model.task,
-                    "variant": artifact.variant,
-                    "engine": engine,
-                    "mode": mode,
-                    "parallel": False,
-                    "int8_relative_error": (
-                        deviations.get(model.id) if artifact.variant == "flash" else None
-                    ),
-                }
-                results.append({**row, **details})
-                if mode != "clip" or not details.get("frame_block_hops"):
-                    continue
-                # What an application's infer() gets on this machine: the multi-frame
-                # companion on its own thread count. A reference, not the trend.
-                if progress is not None:
-                    progress(f"{model.id} [{artifact.variant}, {engine}, clip, parallel]")
-                parallel = _measure(model, artifact, engine, mode, native, provider, zoo, clips,
-                                    seconds, repeats, threads=None)
-                if (parallel.get("frame_block_intra_op_threads") or 1) > 1 and _engaged(engine, parallel):
-                    results.append({**row, "parallel": True, **parallel})
+            if progress is not None:
+                progress(f"{model.id} [{artifact.variant}] ({engine})")
+            with _engine(engine, native_libraries):
+                runtime = load_model(model.id, provider=provider, zoo=zoo, variant=artifact.variant)
+                rate = int(runtime.sample_rate)
+                if rate not in clips:
+                    clips[rate] = benchmark_clip(seconds, rate)
+                samples = clips[rate]
+                timing = _measure_stream(runtime, samples, repeats)
+            if not _engaged(engine, timing):
+                raise RuntimeError(
+                    f"requested benchmark engine {engine!r} was not active for "
+                    f"{model.id} [{artifact.variant}]"
+                )
+            if artifact.variant == "flash":
+                if model.id not in flash_errors:
+                    flash_errors[model.id] = flash_deviation(zoo, model)
+                flash_error = flash_errors[model.id]
+            else:
+                flash_error = None
+            library = native_libraries.get(engine)
+            results.append({
+                "model_id": model.id,
+                "task": model.task,
+                "variant": artifact.variant,
+                "engine": engine,
+                **timing,
+                "artifact_path": artifact.path,
+                "artifact_sha256": artifact_sha,
+                "artifact_catalog_sha256": declared_sha,
+                "manifest_path": artifact.manifest,
+                "manifest_sha256": manifest_sha,
+                "input_source_path": str(SAMPLE_CLIP.relative_to(REPOSITORY_ROOT)),
+                "input_source_sha256": _sha256_file(SAMPLE_CLIP),
+                "input_samples_sha256": hashlib.sha256(samples.tobytes()).hexdigest(),
+                "native_library_path": str(library) if library else None,
+                "native_library_sha256": _sha256_file(library) if library else None,
+                "int8_relative_error": flash_error,
+            })
     measured = {model.id: model for model, _ in pairs}
     return {
         "schema_version": SCHEMA_VERSION,
@@ -349,11 +372,24 @@ def run_benchmark(
         "revision": _revision(),
         "title": _revision_title(),
         "trigger": os.environ.get("GITHUB_EVENT_NAME"),
+        "worktree_dirty": _worktree_dirty(),
         "repository": _repository(),
+        "benchmark_script": str(Path(__file__).resolve().relative_to(REPOSITORY_ROOT)),
+        "benchmark_script_sha256": _sha256_file(__file__),
+        "input_source_sha256": _sha256_file(SAMPLE_CLIP),
         "machine": machine_info(),
-        "settings": {"provider": provider, "seconds": seconds, "repeats": repeats, "threads": 1,
-                     "modes": list(modes), "engines": engines,
-                     "clip": "puresound/web/static/samples/noisy-speech.wav, repeated"},
+        "settings": {
+            "provider": provider,
+            "seconds": seconds,
+            "repeats": repeats,
+            "protocol": "process_samples_one_manifest_hop_v1",
+            "pacing": "none",
+            "warmup_hops": WARMUP_HOPS,
+            "engines": ["portable", *native_libraries],
+            "clip": "puresound/web/static/samples/noisy-speech.wav, repeated",
+            "ort_frame_block": os.environ.get("PURESOUND_ORT_FRAME_BLOCK", "auto"),
+            "frame_block_policy": "not prepared; one-hop calls do not fill the multi-hop block buffer",
+        },
         "models": {model_id: model_card(zoo, model) for model_id, model in measured.items()},
         "results": results,
     }
@@ -448,18 +484,12 @@ def _revision() -> str | None:
 
 
 def revision_title(message: str | None, head: str | None = None) -> str | None:
-    """A commit message's one-line title; a pull request's merge gives the PR's.
-
-    GitHub's merge commit reads "Merge pull request #27 from owner/branch" with
-    the PR title as its first body line, so that becomes "#27 <title>"; with no
-    body, the first line of ``head`` (the PR's first commit subject) stands in.
-    """
+    """Return the commit subject, using the PR title for GitHub merge commits."""
     lines = [line.strip() for line in (message or "").splitlines() if line.strip()]
     if not lines:
         return None
     merge = re.match(r"Merge pull request (#\d+)", lines[0])
     if merge:
-        # A merge with no body: the pull request's first commit, ``head``, names it.
         named = lines[1:] or [line.strip() for line in (head or "").splitlines() if line.strip()]
         if named:
             return f"{merge.group(1)} {named[0]}"
@@ -470,7 +500,7 @@ def _git_log(*args: str) -> str | None:
     try:
         return subprocess.run(
             ["git", "log", *args], capture_output=True, text=True, check=True,
-            cwd=Path(__file__).resolve().parent,
+            cwd=REPOSITORY_ROOT,
         ).stdout
     except (OSError, subprocess.SubprocessError):
         return None
@@ -478,43 +508,39 @@ def _git_log(*args: str) -> str | None:
 
 def _revision_title() -> str | None:
     revision = os.environ.get("GITHUB_SHA") or "HEAD"
-    # A merge's pull request is named by its first commit, the oldest on its side.
-    return revision_title(_git_log("-1", "--format=%B", revision),
-                          _git_log("--reverse", "--format=%s", f"{revision}^1..{revision}^2"))
+    return revision_title(
+        _git_log("-1", "--format=%B", revision),
+        _git_log("--reverse", "--format=%s", f"{revision}^1..{revision}^2"),
+    )
 
 
 def format_table(record: dict[str, Any]) -> str:
-    """The results as an aligned text table, one row per artifact, engine and mode."""
-    rows = [("model", "variant", "engine", "mode", "RTF", "CPU/audio", "cold start", "graph")]
+    """The results as an aligned text table, one row per artifact."""
+    rows = [("model", "variant", "engine", "RTF", "mean hop", "p95 hop", "over / calls", "cold start")]
     for item in record["results"]:
-        graph = "frame + block" if item.get("frame_block_hops") else "frame"
-        mode = item["mode"] + (" (parallel)" if item.get("parallel") else "")
-        rows.append((item["model_id"], item["variant"], item["engine"], mode,
-                     f"{item['rtf']:.4f}", f"{item['cpu_per_audio']:.4f}",
-                     f"{item['cold_start_seconds']:.2f} s", graph))
+        rows.append((
+            item["model_id"], item["variant"], item["engine"], f"{item['rtf']:.4f}",
+            f"{item['mean_hop_ms']:.3f} ms", f"{item['p95_hop_ms']:.3f} ms",
+            f"{item['over_hop_budget']}/{item['timed_hops']}",
+            f"{item['cold_start_seconds']:.2f} s",
+        ))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows]
     machine = record["machine"]
     lines.append(
         f"{machine['cpu']} ({machine['system']} {machine['machine']}), "
         f"onnxruntime {machine['onnxruntime']}, {record['settings']['seconds']:g} s clip, "
-        f"median of {record['settings']['repeats']}, one thread; stream = one hop per call, "
-        f"clip = whole clip (batches hops); parallel = clip on the companion's own threads"
+        f"{record['settings']['repeats']} repeats, one hop per call, no pacing"
     )
     return "\n".join(lines)
 
 
 __all__ = [
-    "ENGINES",
-    "MODES",
-    "NATIVE_ENGINES",
     "SAMPLE_CLIP",
     "STREAMING_PROCESSOR",
     "benchmark_clip",
     "format_table",
     "machine_info",
-    "native_libraries",
-    "revision_title",
     "run_benchmark",
     "streaming_artifacts",
 ]

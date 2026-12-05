@@ -18,7 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from puresound.inference import ModelZoo, load_model  # noqa: E402
-from puresound.inference.benchmark import machine_info  # noqa: E402
+from puresound.inference.benchmark import WARMUP_HOPS, machine_info  # noqa: E402
 
 SAMPLES = ROOT / "puresound/web/static/samples"
 TASKS = {"voice_isolation": "near-and-far.wav", "noise_suppression": "noisy-speech.wav"}
@@ -27,7 +27,6 @@ VI_LIBRARY = "PURESOUND_VI_FRAME_LIBRARY"
 SSM_LIBRARY = "PURESOUND_ORT_SSM_LIBRARY"
 HOP_SAMPLES = 160
 HOP_SECONDS = 0.01
-WARMUP_HOPS = 40
 
 
 def measure(stream, packets, *, paced, diagnostics=None):
@@ -68,13 +67,23 @@ def measure(stream, packets, *, paced, diagnostics=None):
 
 
 def summary(timings):
+    mean = float(np.mean(timings))
     median, p95, p99 = np.percentile(timings, [50, 95, 99])
+    maximum = float(np.max(timings))
+    over_hop_budget = int(np.count_nonzero(np.asarray(timings) > HOP_SECONDS * 1000))
     return {
         "timed_hops": len(timings),
+        "mean_hop_ms": float(mean),
+        "p50_hop_ms": float(median),
+        "p95_hop_ms": float(p95),
+        "p99_hop_ms": float(p99),
+        "max_hop_ms": maximum,
+        "over_hop_budget": over_hop_budget,
+        "rtf": float(mean) / (HOP_SECONDS * 1000),
         "median_ms": float(median),
         "p95_ms": float(p95),
         "p99_ms": float(p99),
-        "over_10_ms": sum(ms > 10.0 for ms in timings),
+        "over_10_ms": over_hop_budget,
     }
 
 
@@ -142,6 +151,7 @@ def benchmark(library, repeats, *, paced=True, task=None, model_id=None, referen
         raise ValueError("the benchmark needs more packets than its warm-up")
     report = {
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "protocol": "process_samples_one_manifest_hop_v1",
         "machine": machine_info(),
         "provider": "CPUExecutionProvider",
         "library_sha256": hashlib.sha256(library.read_bytes()).hexdigest(),

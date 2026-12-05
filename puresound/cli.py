@@ -121,7 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     validate.add_argument("--no-hash", action="store_true", help="skip SHA256 checks")
     validate.add_argument("--no-graph", action="store_true", help="skip ONNX Runtime graph loading")
     bench = model_sub.add_parser(
-        "benchmark", help="measure the real-time factor of the streaming artifacts on this machine"
+        "benchmark", help="measure per-hop latency and real-time factor of streaming artifacts"
     )
     bench.add_argument("--model", dest="models", action="append", metavar="MODEL_ID",
                        help="measure only this model (repeatable; default: every streaming model)")
@@ -131,16 +131,11 @@ def build_parser() -> argparse.ArgumentParser:
                        help="ONNX Runtime provider (default: cpu)")
     bench.add_argument("--seconds", type=float, default=10.0, help="clip length per run (default: 10)")
     bench.add_argument("--repeats", type=int, default=3,
-                       help="timed runs per artifact after a warm-up run; the median is reported (default: 3)")
-    bench.add_argument("--mode", dest="modes", action="append", choices=("stream", "clip"),
-                       help="stream: one 10 ms hop per call, as a live session; clip: the whole clip "
-                       "through infer(), which may batch hops on several threads (repeatable; default: both)")
+                       help="timed per-hop runs per artifact after 50 warm-up hops (default: 3)")
     bench.add_argument("--native-ssm-library", type=Path, metavar="PATH",
-                       help="also measure the native SSM engine with this library "
-                       "(default: PURESOUND_ORT_SSM_LIBRARY)")
+                       help="also measure the declared native SSM engine with this shared library")
     bench.add_argument("--native-frame-library", type=Path, metavar="PATH",
-                       help="also measure the Apple Silicon native frame engine with this library "
-                       "(default: PURESOUND_DPCRN_FRAME_LIBRARY)")
+                       help="also measure the declared native per-frame engine with this shared library")
     bench.add_argument("--json", type=Path, metavar="PATH", help="also write the full record as JSON")
 
     infer = subparsers.add_parser("infer", help="run a catalog model")
@@ -235,15 +230,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(_json_dump(_model_payload(zoo.get(args.model_id), zoo)))
                 return 0
             if args.models_command == "benchmark":
-                from puresound.inference.benchmark import (
-                    MODES, format_table, native_libraries, run_benchmark,
-                )
+                from puresound.inference.benchmark import format_table, run_benchmark
 
                 record = run_benchmark(
                     zoo, models=args.models, variants=args.variants, provider=args.provider,
-                    modes=args.modes or MODES,
-                    native=native_libraries(args.native_ssm_library, args.native_frame_library),
                     seconds=args.seconds, repeats=args.repeats,
+                    native_libraries={
+                        **({"native-ssm": args.native_ssm_library} if args.native_ssm_library else {}),
+                        **({"native-frame": args.native_frame_library} if args.native_frame_library else {}),
+                    } or None,
                     progress=lambda label: print(f"measuring {label}", file=sys.stderr, flush=True),
                 )
                 print(format_table(record))

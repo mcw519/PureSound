@@ -103,11 +103,8 @@ jobs:
           --skip-ruff --paths test/streaming test/inference
 
       # Outside pull requests, each platform adds one point to the project
-      # site's benchmarks: same machine and install as the tests, measured after them.
-      # Every artifact is timed frame by frame (stream) and as a whole clip, with
-      # the portable graphs and with each native engine this runner can build:
-      # the SSM custom op on Linux and macOS, the single-hop frame kernels on
-      # Apple Silicon. A library that fails to build only drops its rows.
+      # site's benchmarks after the tests. Every timed call receives exactly
+      # one manifest hop; the same protocol is used by the local CLI benchmark.
       - name: Native engines
         if: ${{ !cancelled() && github.event_name != 'pull_request' && runner.os != 'Windows' }}
         shell: bash
@@ -115,8 +112,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/native"
           uv run --no-sync python -m puresound.streaming.native.build \
             --output "$RUNNER_TEMP/native/libpuresound_ssm.so" || true
-          if [ "$RUNNER_OS" = macOS ]; then
-            uv run --no-sync python -m puresound.streaming.native.build --dpcrn-frame \
+          if [ "$RUNNER_OS" = macOS ] && [ "$(uname -m)" = arm64 ]; then
+            uv run --no-sync python -m puresound.streaming.native.build --vi-frame \
               --output "$RUNNER_TEMP/native/libpuresound_dpcrn_frame.dylib" || true
           fi
       - name: Benchmark
@@ -128,7 +125,8 @@ jobs:
           frame="$RUNNER_TEMP/native/libpuresound_dpcrn_frame.dylib"
           [ -f "$ssm" ] && args+=(--native-ssm-library "$ssm")
           [ -f "$frame" ] && args+=(--native-frame-library "$frame")
-          uv run --no-sync puresound models benchmark "${args[@]}" --json "bench/$RUNNER_OS.json"
+          uv run --no-sync puresound models benchmark \
+            --json "bench/$RUNNER_OS.json" "${args[@]}"
       - name: Upload benchmark
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
         uses: actions/upload-artifact@v7
