@@ -20,6 +20,9 @@ from puresound.audio.rir.bank.schema import RIRBankManifest
 REPO_ROOT = Path(__file__).resolve().parents[5]
 GENERATOR = REPO_ROOT / "egs/rir_generation/generate_hybrid_rir.py"
 FIXTURE_DURATION_S = 1.6
+FIXTURE_SPLIT_SEED = 20260805
+FIXTURE_SPLIT_SEED_ATTEMPTS = 16
+_MISSING_SPLIT_ERROR = "ValueError: M6 task plan must contain train, validation, and test; missing "
 DEFAULT_OUTPUT_ROOT = REPO_ROOT / "egs/rir_generation/exp/rir_realism/m6/rir_m6_reproducible_generation"
 DEFAULT_OUTPUT_REPORT = (
     REPO_ROOT / "egs/rir_generation/phases/m6_bank/reports/m6_reproducible_generation_report.json"
@@ -98,9 +101,8 @@ def _common_args(
         "puresound-m6-reproducibility-fixture",
         "--m6-code-revision",
         code_revision,
-        # The fixed office scenes cover each split twice under this seed.
         "--m6-split-seed",
-        "20260805",
+        str(FIXTURE_SPLIT_SEED),
         "--m6-train-fraction",
         "0.5",
         "--m6-validation-fraction",
@@ -135,16 +137,30 @@ def _run_generator(
         python_path.append(environment["PYTHONPATH"])
     environment["PYTHONPATH"] = os.pathsep.join(python_path)
     environment.setdefault("MPLCONFIGDIR", "/tmp/puresound-m6-matplotlib")
-    completed = subprocess.run(
-        command,
-        cwd=REPO_ROOT,
-        env=environment,
-        check=True,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    # Room IDs hash floating-point scene data, so the preferred seed may leave
+    # one of the three splits empty on another runner. The generator checks
+    # coverage before rendering. Try the same seed sequence for fresh and resume.
+    seed_index = command.index("--m6-split-seed") + 1
+    for offset in range(FIXTURE_SPLIT_SEED_ATTEMPTS):
+        command[seed_index] = str(FIXTURE_SPLIT_SEED + offset)
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=REPO_ROOT,
+                env=environment,
+                check=True,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except subprocess.CalledProcessError as error:
+            last_line = (error.stderr or "").rstrip().rsplit("\n", 1)[-1]
+            if (not last_line.startswith(_MISSING_SPLIT_ERROR)
+                    or offset + 1 == FIXTURE_SPLIT_SEED_ATTEMPTS):
+                raise
+        else:
+            break
     manifest_path = output / "rir_bank_manifest.json"
     audit_path = output / "rir_bank_generation_audit.json"
     return {
