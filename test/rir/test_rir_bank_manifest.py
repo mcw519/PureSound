@@ -1,9 +1,11 @@
+import subprocess
 from dataclasses import replace
 
 import numpy as np
 import pytest
 import soundfile as sf
 
+from egs.rir_generation.phases.m6_bank.scripts import validate_m6_reproducible_generation
 from egs.rir_generation.phases.m6_bank.scripts.validate_m6_bank_contract import build_fixture
 from puresound.audio.rir.bank.loader import PreGeneratedRoomBank
 from puresound.audio.rir.bank.schema import (
@@ -34,6 +36,32 @@ def test_split_policy_and_manifest_digest_are_deterministic(tmp_path):
     round_trip = RIRBankManifest.from_json(manifest.to_json())
     assert round_trip.content_sha256() == manifest.manifest_sha256
     assert round_trip.to_dict() == manifest.to_dict()
+
+
+def test_generation_fixture_retries_when_the_preferred_seed_leaves_a_split_empty(
+    tmp_path, monkeypatch
+):
+    fixture = validate_m6_reproducible_generation
+    manifest = build_fixture(tmp_path)
+    (tmp_path / "rir_bank_generation_audit.json").write_text("{}", encoding="utf-8")
+    attempted_seeds = []
+
+    def generate(command, **kwargs):
+        seed = int(command[command.index("--m6-split-seed") + 1])
+        attempted_seeds.append(seed)
+        if seed == fixture.FIXTURE_SPLIT_SEED:
+            raise subprocess.CalledProcessError(
+                1, command,
+                stderr="ValueError: M6 task plan must contain train, validation, and test; "
+                       "missing ['test']. Increase --n-rooms or choose another --m6-split-seed.\n",
+            )
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(fixture.subprocess, "run", generate)
+    result = fixture._run_generator(tmp_path, workers=1)
+
+    assert attempted_seeds == [fixture.FIXTURE_SPLIT_SEED, fixture.FIXTURE_SPLIT_SEED + 1]
+    assert result["manifest"].manifest_sha256 == manifest.manifest_sha256
 
 
 def test_bank_audit_fails_closed_on_tamper_and_unbacked_claims(tmp_path):
