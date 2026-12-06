@@ -25,7 +25,7 @@ Dependencies may only point downwards::
             v
     render, calibration, bank
             v
-    path_events, scene, metrics
+    path_events, scene, metrics, validation
             v
     physics, contracts
             v

@@ -225,6 +225,7 @@ BUT ReverbDB）之完整指令見
 | `inspect_bank.py` | 單一 RIR 目錄的 metadata 統計分佈 |
 | `compare_bank_acoustics.py` | 跨 bank 的 DRR、C50、RT60 與頻譜比較 |
 | `compare_modal_acoustics.py` | 低頻模態峰值、間距與 $Q$ 值統計比較 |
+| `compare_analytic_acoustics.py` | 移動音源渲染器（`legacy` vs `v2`）對解析直達聲的比較 |
 
 低頻壓力場動畫範例：
 
@@ -233,6 +234,42 @@ PYTHONPATH=. .venv/bin/python egs/rir_generation/plot_rir.py low-field \
   --rir <bank>/room_000349/room_000349_000000.wav \
   --backend pytard --channel 0 --t-ms 80 --gif
 ```
+
+### 解析直達聲驗證（`legacy` vs `v2`）
+
+不需要實測 RIR 的另一種比較依據。`compare_analytic_acoustics.py` 以各個
+`rir_algorithm` 經 `render_dynamic_scene` 渲染多音訊號，只保留直達聲
+（`max_order=0`、無晚期混響），再由 `puresound.audio.rir.validation` 與解析解
+比對：每個音在發射時刻 τ（解 `|s(τ) − m| = c (t − τ)`）的相位不變，振幅依
+`1/r` 與 ISO 9613-1 空氣吸收衰減。
+
+- **移動音源：** 1、4、5.5、7 kHz，音源以 1 m/s 從 4 m 直線走近到 0.5 m，
+  檢查分數延遲與都卜勒。參考解採用與渲染器相同的空氣吸收設定（`legacy`
+  沒有空氣吸收）。`lag` 是延遲（取樣點），`overall` 與各頻率欄位是 SNR
+  （dB），`ripple` 是渲染／參考包絡比的最大峰對峰值（dB），內插造成的振幅
+  顫動會在這裡現形。
+- **靜態音源：** 1、4、6、7 kHz，距離 3.37、4.00、4.01 m，延遲的小數部分
+  分別為 0.73、0.02、0.49 取樣點；各頻率相對 `1/r` × ISO 9613-1 的位準誤差
+  （dB）檢查分數延遲造成的高頻損失與空氣吸收。
+
+```bash
+PYTHONPATH=. .venv/bin/python egs/rir_generation/compare_analytic_acoustics.py \
+  --output egs/rir_generation/exp/analytic_acoustics.json
+```
+
+目前結果（CPU 上數秒）：
+
+| `rir_algorithm` | 移動 SNR (dB) | 移動 ripple (dB) | 靜態最大誤差 (dB) |
+|---|---:|---:|---:|
+| `legacy` | 69.2 | 0.009 | +0.33（7 kHz、4 m） |
+| `v2` | 49.7 | 0.009 | 0.00 |
+
+兩者共用同一套傳播時間映射與 32-tap windowed-sinc 讀取：關掉空氣吸收後，
+`v2` 與 `legacy` 逐位元相同（腳本會印出差值）。`legacy` 的 SNR 就是這個讀取
+的上限；它的靜態誤差來自缺少逐路徑空氣吸收，距離越遠越大。`v2` 的移動 SNR
+受限於空氣吸收 FIR 只在整數公尺設計、中間線性內插，靜態位準則與
+ISO 9613-1 一致。若出現退化，會表現為 SNR 下降、`lag` 不為零，或 `ripple`
+明顯高於 0.01 dB。
 
 ### 同場景對照圖（`pyroomacoustics` vs `path-events-m4`）
 
@@ -281,7 +318,7 @@ egs/rir_generation/
 ├── render_spatial_rir.py        # 陣列／FOA／BRIR 渲染
 ├── plot_rir.py                  # 診斷繪圖與模態場動畫
 ├── inspect_bank.py              # Metadata 統計檢查
-├── compare_*_acoustics.py       # 跨 bank 聲學與模態比較
+├── compare_*_acoustics.py       # 跨 bank 與解析解比較
 ├── assets/                      # 本文件連結之圖檔與音訊樣本
 ├── examples/                    # 可重現建庫範例配方
 ├── tools/                       # 輔助腳本（試聽、symlink view、實測語料轉換）

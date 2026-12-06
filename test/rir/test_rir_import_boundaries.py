@@ -3,7 +3,7 @@
 The enforced dependency direction is::
 
     api / CLI adapter  ->  render, calibration, bank  ->  path_events, scene,
-    metrics  ->  physics, contracts  ->  numpy / scipy
+    metrics, validation  ->  physics, contracts  ->  numpy / scipy
 
 Two kinds of guard live here:
 
@@ -36,6 +36,7 @@ LAYER_RANK: dict[str, int] = {
     "scene": 2,
     "path_events": 2,
     "metrics": 2,
+    "validation": 2,
     "render": 3,
     "calibration": 3,
     "bank": 3,
@@ -59,6 +60,7 @@ LIGHTWEIGHT_MODULES = (
     "puresound.audio.rir.scene.geometry",
     "puresound.audio.rir.scene.sampling",
     "puresound.audio.rir.metrics",
+    "puresound.audio.rir.validation",
     "puresound.audio.rir.path_events",
     "puresound.audio.rir.physics.propagation",
     "puresound.audio.rir.physics.impedance.admittance",
