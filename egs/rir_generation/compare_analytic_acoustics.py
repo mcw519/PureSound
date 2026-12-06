@@ -92,6 +92,11 @@ def row(label: str, *cells: object) -> str:
     return f"{label:<10}" + "".join(f"{cell!s:>9}" for cell in cells)
 
 
+def ripple_cell(tones) -> str:
+    ripples = [tone.envelope_ripple_db for tone in tones if tone.envelope_ripple_db is not None]
+    return f"{max(ripples):.3f}" if ripples else "N/A"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -130,9 +135,8 @@ def main() -> None:
     print("Moving source, 1 m/s approach: SNR (dB) against the analytic direct sound")
     print(row("algorithm", "lag", "overall", *map(int, MOVING_TONES.frequencies_hz), "ripple"))
     for algorithm, score in moving.items():
-        ripple = max(tone.envelope_ripple_db for tone in score.tones)
         snrs = [f"{snr:.1f}" for snr in (score.snr_db, *(tone.snr_db for tone in score.tones))]
-        print(row(algorithm, f"{score.lag_samples:.3f}", *snrs, f"{ripple:.3f}"))
+        print(row(algorithm, f"{score.lag_samples:.3f}", *snrs, ripple_cell(score.tones)))
     difference = np.max(np.abs(rendered["legacy"] - v2_without_air))
     print(f"max |legacy - v2 without air absorption| = {difference:.3g}")
 

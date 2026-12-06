@@ -62,10 +62,21 @@ def test_moving_score_recovers_lag_snr_and_modulation():
 
 
 @pytest.mark.parametrize(
-    "lag, max_lag", [(7.5, 8), (-7.5, 8), (-3.5, 8), (4.5, 8), (3.3, 8), (8.0, 8)]
+    "tones, lag, max_lag",
+    [
+        (WIDE_TONES, 7.5, 8),
+        (WIDE_TONES, -7.5, 8),
+        (WIDE_TONES, -3.5, 8),
+        (WIDE_TONES, 4.5, 8),
+        (WIDE_TONES, 3.3, 8),
+        (WIDE_TONES, 8.0, 8),
+        # Two incommensurate tones whose correlation has a stronger false peak
+        # at the search bound than at the true fractional lag.
+        (Multitone((4000.0, 6001.0), 0.2), 0.12, 8),
+    ],
 )
-def test_lag_search_finds_the_true_lag_within_its_bounds(lag, max_lag):
-    approach = case(((0.0, 3.0), (2.0, 1.0)), tones=WIDE_TONES)
+def test_lag_search_finds_the_true_lag_within_its_bounds(tones, lag, max_lag):
+    approach = case(((0.0, 3.0), (2.0, 1.0)), tones=tones)
     score = score_moving_source(
         delayed(approach, lag), approach, sample_rate=SAMPLE_RATE, window_s=WINDOW_S, max_lag_samples=max_lag
     )
@@ -86,8 +97,13 @@ def test_lag_search_stays_inside_its_bounds(true_lag, max_lag):
     assert abs(score.lag_samples) <= max_lag
 
 
-def test_a_faithful_render_has_no_envelope_ripple():
-    approach = case(((0.0, 3.0), (2.0, 1.0)), tones=WIDE_TONES)
+@pytest.mark.parametrize(
+    "tones",
+    [WIDE_TONES, Multitone((1000.0, 1501.0), 0.2)],
+    ids=["wide", "just-over-band-spacing"],
+)
+def test_a_faithful_render_has_no_envelope_ripple(tones):
+    approach = case(((0.0, 3.0), (2.0, 1.0)), tones=tones)
     score = score_moving_source(
         delayed(approach, 0.0), approach, sample_rate=SAMPLE_RATE, window_s=WINDOW_S, max_lag_samples=2
     )
@@ -128,3 +144,27 @@ def test_static_gain_error_measures_level_against_spreading_and_air():
     )
     error = static_gain_error_db(rendered, static, sample_rate=SAMPLE_RATE, window_s=(0.25, 0.75))
     assert error == pytest.approx([0.5, 0.5], abs=1e-6)
+
+
+def test_compare_script_reports_missing_ripple_and_writes_json(tmp_path):
+    import json
+    from dataclasses import asdict
+
+    from egs.rir_generation.compare_analytic_acoustics import ripple_cell
+
+    approach = case(((0.0, 3.0), (2.0, 1.0)))
+    silent = score_moving_source(
+        np.zeros(SAMPLE_RATE * 2),
+        approach,
+        sample_rate=SAMPLE_RATE,
+        window_s=WINDOW_S,
+        max_lag_samples=2,
+    )
+    assert ripple_cell(silent.tones) == "N/A"
+    json.loads(json.dumps(asdict(silent)))
+
+    scored = score_moving_source(
+        delayed(approach, 0.0), approach, sample_rate=SAMPLE_RATE, window_s=WINDOW_S, max_lag_samples=2
+    )
+    assert ripple_cell(scored.tones) == f"{max(t.envelope_ripple_db for t in scored.tones):.3f}"
+

@@ -126,6 +126,18 @@ def _isolate_tone(signal: np.ndarray, frequency_hz: float, sample_rate: int) -> 
     return sosfiltfilt(butter(4, band, btype="band", fs=sample_rate, output="sos"), signal)
 
 
+
+def _refine_lag(residual, coarse: float, max_lag_samples: int) -> float:
+    return float(
+        minimize_scalar(
+            residual,
+            bounds=(max(coarse - 0.5, -max_lag_samples), min(coarse + 0.5, max_lag_samples)),
+            method="bounded",
+            options={"xatol": 1e-4},
+        ).x
+    )
+
+
 def score_moving_source(
     signal: np.ndarray,
     case: DirectSoundCase,
@@ -136,11 +148,12 @@ def score_moving_source(
 ) -> MovingSourceScore:
     """Score a rendered direct path against ``case`` over ``window_s``.
 
-    The lag is the best cross-correlation lag within ``max_lag_samples`` on a
-    quarter-sample grid, refined to within half a sample of it and never
-    beyond the limit; levels are compared as rendered. Each tone's envelope is
-    measured on the rendered and the reference tone alike, so a faithful
-    render has no ripple.
+    The lag is chosen by refining each cross-correlation peak and both search
+    bounds, within half a sample and never beyond ``max_lag_samples``, and
+    keeping the candidate with the smallest residual; levels are compared as
+    rendered. Each tone's envelope is measured by the same band-pass and
+    Hilbert transform on the full rendered and reference mixtures, so a
+    faithful render has no ripple.
     """
     y = np.asarray(signal, dtype=np.float64)
     index = _window(window_s, sample_rate, y.size)
@@ -163,22 +176,25 @@ def score_moving_source(
     correlation = correlate(
         reference(fine / _LAG_OVERSAMPLING).sum(axis=0), spread, mode="valid", method="fft"
     )
-    coarse = max_lag_samples - int(np.argmax(correlation)) / _LAG_OVERSAMPLING
-    lag = float(
-        minimize_scalar(
-            residual,
-            bounds=(max(coarse - 0.5, -max_lag_samples), min(coarse + 0.5, max_lag_samples)),
-            method="bounded",
-            options={"xatol": 1e-4},
-        ).x
+    lags = max_lag_samples - np.arange(correlation.size) / _LAG_OVERSAMPLING
+    peaks = np.flatnonzero(
+        np.r_[True, correlation[1:] >= correlation[:-1]]
+        & np.r_[correlation[:-1] >= correlation[1:], True]
+    )
+    candidates = {float(lags[0]), float(lags[-1]), *(float(lags[i]) for i in peaks)}
+    lag = min(
+        (_refine_lag(residual, coarse, max_lag_samples) for coarse in candidates),
+        key=residual,
     )
     tones = reference(np.arange(y.size) - lag)
+    reference_mix = tones.sum(axis=0)
     frequencies = np.fft.rfftfreq(index.size, 1 / sample_rate)
     scores = []
     for frequency, tone in zip(case.multitone.frequencies_hz, tones):
         isolated = _isolate_tone(y, frequency, sample_rate)
         rendered_envelope = np.abs(hilbert(isolated))[index]
-        reference_envelope = np.abs(hilbert(_isolate_tone(tone, frequency, sample_rate)))[index]
+        reference_isolated = _isolate_tone(reference_mix, frequency, sample_rate)
+        reference_envelope = np.abs(hilbert(reference_isolated))[index]
         ripple_db = modulation_hz = None
         if np.all(rendered_envelope > 0):
             ratio_db = detrend(20 * np.log10(rendered_envelope / reference_envelope))
