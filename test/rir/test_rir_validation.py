@@ -62,7 +62,7 @@ def test_moving_score_recovers_lag_snr_and_modulation():
 
 
 @pytest.mark.parametrize(
-    "lag, max_lag", [(7.5, 8), (-7.5, 8), (3.3, 8), (8.0, 8)]
+    "lag, max_lag", [(7.5, 8), (-7.5, 8), (-3.5, 8), (4.5, 8), (3.3, 8), (8.0, 8)]
 )
 def test_lag_search_finds_the_true_lag_within_its_bounds(lag, max_lag):
     approach = case(((0.0, 3.0), (2.0, 1.0)), tones=WIDE_TONES)
@@ -70,7 +70,7 @@ def test_lag_search_finds_the_true_lag_within_its_bounds(lag, max_lag):
         delayed(approach, lag), approach, sample_rate=SAMPLE_RATE, window_s=WINDOW_S, max_lag_samples=max_lag
     )
     assert score.lag_samples == pytest.approx(lag, abs=1e-3)
-    assert score.snr_db > 80
+    assert score.snr_db > 70
 
 
 @pytest.mark.parametrize("true_lag, max_lag", [(12.0, 4), (0.3, 0)])

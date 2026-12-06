@@ -13,7 +13,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.optimize import minimize_scalar
-from scipy.signal import butter, detrend, hilbert, sosfiltfilt
+from scipy.signal import butter, correlate, detrend, hilbert, sosfiltfilt
 
 from puresound.audio.rir.physics.propagation import atmospheric_absorption_db_per_m
 from puresound.audio.rir.scene.dynamic import DynamicSource
@@ -25,9 +25,10 @@ TONE_BAND_HZ = 250.0
 #: Each fixed-point step shrinks the emission-time error by the Mach number,
 #: so a handful reaches machine precision at any walking or driving speed.
 _EMISSION_ITERATIONS = 8
-#: Lag search spacing, fine enough that the best grid point lies inside the
-#: basin of the true lag even for the highest tones at 16 kHz.
-_LAG_GRID_STEP = 0.25
+#: The lag search steps by ``1 / _LAG_OVERSAMPLING`` samples. A whole-sample
+#: search can rank a spurious lag, at which a few tones happen to line up,
+#: above a true lag that falls between samples.
+_LAG_OVERSAMPLING = 4
 
 
 @dataclass(frozen=True)
@@ -66,9 +67,12 @@ class DirectSoundCase:
         return emission
 
     def reference(self, reception_s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """Per-tone pressure and its envelope, each ``(tones, samples)``."""
-        emission = self.emission_times(reception_s)
-        distance = self._distance(emission)
+        """Per-tone pressure and its envelope at ``reception_s``, each ``(tones, samples)``."""
+        return self.reference_at(self.emission_times(reception_s))
+
+    def reference_at(self, emission_s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Per-tone pressure and its envelope of the sound emitted at ``emission_s``."""
+        distance = self._distance(emission_s)
         frequencies = np.asarray(self.multitone.frequencies_hz)[:, None]
         alpha = (
             atmospheric_absorption_db_per_m(
@@ -81,7 +85,7 @@ class DirectSoundCase:
             else np.zeros_like(frequencies)
         )
         envelope = self.multitone.amplitude / distance * 10 ** (-alpha * distance / 20)
-        return envelope * np.sin(2 * np.pi * frequencies * emission), envelope
+        return envelope * np.sin(2 * np.pi * frequencies * emission_s), envelope
 
 
 @dataclass(frozen=True)
@@ -132,33 +136,43 @@ def score_moving_source(
 ) -> MovingSourceScore:
     """Score a rendered direct path against ``case`` over ``window_s``.
 
-    The lag is searched within ``max_lag_samples`` on a quarter-sample grid,
-    then refined around the best grid point; levels are compared as rendered.
-    Each tone's envelope is measured on the rendered and the reference tone
-    alike, so a faithful render has no ripple.
+    The lag is the best cross-correlation lag within ``max_lag_samples`` on a
+    quarter-sample grid, refined to within half a sample of it and never
+    beyond the limit; levels are compared as rendered. Each tone's envelope is
+    measured on the rendered and the reference tone alike, so a faithful
+    render has no ripple.
     """
     y = np.asarray(signal, dtype=np.float64)
     index = _window(window_s, sample_rate, y.size)
+    pad = max_lag_samples + 1
+    grid = np.arange(-pad, y.size + pad)
+    emission = case.emission_times(grid / sample_rate)
+
+    def reference(samples: np.ndarray) -> np.ndarray:
+        return case.reference_at(np.interp(samples, grid, emission))[0]
 
     def residual(lag: float) -> float:
-        tones, _ = case.reference((index - lag) / sample_rate)
-        return float(np.sum((y[index] - tones.sum(axis=0)) ** 2))
+        return float(np.sum((y[index] - reference(index - lag).sum(axis=0)) ** 2))
 
-    steps = round(2 * max_lag_samples / _LAG_GRID_STEP)
-    grid = np.linspace(-max_lag_samples, max_lag_samples, steps + 1)
-    coarse = min(grid, key=residual)
+    fine = np.arange(
+        _LAG_OVERSAMPLING * (index[0] - max_lag_samples),
+        _LAG_OVERSAMPLING * (index[-1] + 1 + max_lag_samples),
+    )
+    spread = np.zeros(_LAG_OVERSAMPLING * index.size)
+    spread[::_LAG_OVERSAMPLING] = y[index]
+    correlation = correlate(
+        reference(fine / _LAG_OVERSAMPLING).sum(axis=0), spread, mode="valid", method="fft"
+    )
+    coarse = max_lag_samples - int(np.argmax(correlation)) / _LAG_OVERSAMPLING
     lag = float(
         minimize_scalar(
             residual,
-            bounds=(
-                max(coarse - _LAG_GRID_STEP, -max_lag_samples),
-                min(coarse + _LAG_GRID_STEP, max_lag_samples),
-            ),
+            bounds=(max(coarse - 0.5, -max_lag_samples), min(coarse + 0.5, max_lag_samples)),
             method="bounded",
             options={"xatol": 1e-4},
         ).x
     )
-    tones, _ = case.reference((np.arange(y.size) - lag) / sample_rate)
+    tones = reference(np.arange(y.size) - lag)
     frequencies = np.fft.rfftfreq(index.size, 1 / sample_rate)
     scores = []
     for frequency, tone in zip(case.multitone.frequencies_hz, tones):
