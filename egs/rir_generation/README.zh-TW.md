@@ -247,7 +247,9 @@ PYTHONPATH=. .venv/bin/python egs/rir_generation/plot_rir.py low-field \
   檢查分數延遲與都卜勒。參考解採用與渲染器相同的空氣吸收設定（`legacy`
   沒有空氣吸收）。`lag` 是延遲（取樣點），`overall` 與各頻率欄位是 SNR
   （dB），`ripple` 是渲染／參考包絡比的最大峰對峰值（dB），內插造成的振幅
-  顫動會在這裡現形。
+  顫動會在這裡現形。兩端的包絡都經過相同的帶通與 Hilbert 轉換，因此參考解
+  本身的 ripple 低於 0.002 dB；兩個渲染器約 0.01 dB 的值來自它們 32-tap
+  windowed-sinc 讀取的殘差。
 - **靜態音源：** 1、4、6、7 kHz，距離 3.37、4.00、4.01 m，延遲的小數部分
   分別為 0.73、0.02、0.49 取樣點；各頻率相對 `1/r` × ISO 9613-1 的位準誤差
   （dB）檢查分數延遲造成的高頻損失與空氣吸收。
@@ -262,7 +264,7 @@ PYTHONPATH=. .venv/bin/python egs/rir_generation/compare_analytic_acoustics.py \
 | `rir_algorithm` | 移動 SNR (dB) | 移動 ripple (dB) | 靜態最大誤差 (dB) |
 |---|---:|---:|---:|
 | `legacy` | 69.2 | 0.009 | +0.33（7 kHz、4 m） |
-| `v2` | 49.7 | 0.009 | 0.00 |
+| `v2` | 49.7 | 0.010 | 0.00 |
 
 兩者共用同一套傳播時間映射與 32-tap windowed-sinc 讀取：關掉空氣吸收後，
 `v2` 與 `legacy` 逐位元相同（腳本會印出差值）。`legacy` 的 SNR 就是這個讀取

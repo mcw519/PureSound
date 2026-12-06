@@ -267,8 +267,11 @@ scaled by `1/r` and ISO 9613-1 air absorption.
   Doppler. It is scored against the reference with the renderer's own air
   absorption (none for `legacy`). `lag` is the latency in samples, `overall`
   and the per-tone columns are SNR in dB, and `ripple` is the largest
-  peak-to-peak of the rendered/reference envelope in dB, which exposes
-  interpolation that modulates the level.
+  peak-to-peak of the rendered/reference envelope ratio in dB, which exposes
+  interpolation that modulates the level. Both envelopes go through the same
+  band-pass and Hilbert transform, so the reference itself scores below
+  0.002 dB; the ≈0.01 dB of both renderers is the residual of their 32-tap
+  windowed-sinc read.
 - **Static source:** 1, 4, 6 and 7 kHz at 3.37, 4.00 and 4.01 m, whose delays
   end in 0.73, 0.02 and 0.49 samples; the level error per tone in dB against
   `1/r` × ISO 9613-1 checks high-frequency loss from the fractional delay and
@@ -284,7 +287,7 @@ Current results (a few seconds on CPU):
 | `rir_algorithm` | Moving SNR (dB) | Moving ripple (dB) | Worst static error (dB) |
 |---|---:|---:|---:|
 | `legacy` | 69.2 | 0.009 | +0.33 (7 kHz, 4 m) |
-| `v2` | 49.7 | 0.009 | 0.00 |
+| `v2` | 49.7 | 0.010 | 0.00 |
 
 Both share the transport and the 32-tap windowed-sinc read: with air
 absorption off, `v2` matches `legacy` bit for bit (the script prints the
@@ -292,7 +295,7 @@ difference). `legacy`'s SNR is the limit of that read; its static error is the
 missing per-path air absorption and grows with distance. `v2`'s moving SNR is
 bounded by its air-absorption FIR, designed at whole metres and interpolated
 in between, while its static level matches ISO 9613-1. A regression shows up
-as a lower SNR, a nonzero lag, or a ripple well above 0.01 dB.
+as a lower SNR, a nonzero lag, or a ripple clearly above 0.01 dB.
 
 ### Example scene comparison (`pyroomacoustics` vs `path-events-m4`)
 

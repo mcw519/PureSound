@@ -25,6 +25,9 @@ TONE_BAND_HZ = 250.0
 #: Each fixed-point step shrinks the emission-time error by the Mach number,
 #: so a handful reaches machine precision at any walking or driving speed.
 _EMISSION_ITERATIONS = 8
+#: Lag search spacing, fine enough that the best grid point lies inside the
+#: basin of the true lag even for the highest tones at 16 kHz.
+_LAG_GRID_STEP = 0.25
 
 
 @dataclass(frozen=True)
@@ -85,10 +88,11 @@ class DirectSoundCase:
 class ToneScore:
     frequency_hz: float
     snr_db: float
-    #: Peak-to-peak of the detrended rendered/reference envelope ratio.
-    envelope_ripple_db: float
-    #: Strongest frequency in that ratio.
-    modulation_hz: float
+    #: Peak-to-peak of the detrended rendered/reference envelope ratio; ``None``
+    #: when the rendered tone is silent and the ratio is undefined.
+    envelope_ripple_db: float | None
+    #: Strongest frequency in that ratio; ``None`` under the same condition.
+    modulation_hz: float | None
 
 
 @dataclass(frozen=True)
@@ -103,8 +107,19 @@ def _snr_db(estimate: np.ndarray, reference: np.ndarray) -> float:
     return float(10 * np.log10(np.sum(reference**2) / np.sum((estimate - reference) ** 2)))
 
 
-def _window(window_s: tuple[float, float], sample_rate: int) -> np.ndarray:
-    return np.arange(round(window_s[0] * sample_rate), round(window_s[1] * sample_rate))
+def _window(window_s: tuple[float, float], sample_rate: int, length: int) -> np.ndarray:
+    start, stop = (round(edge * sample_rate) for edge in window_s)
+    if not 0 <= start <= stop - 2 <= length - 2:
+        raise ValueError(
+            f"window {window_s} s must span at least two samples inside the "
+            f"{length / sample_rate:.3f} s signal"
+        )
+    return np.arange(start, stop)
+
+
+def _isolate_tone(signal: np.ndarray, frequency_hz: float, sample_rate: int) -> np.ndarray:
+    band = (frequency_hz - TONE_BAND_HZ, frequency_hz + TONE_BAND_HZ)
+    return sosfiltfilt(butter(4, band, btype="band", fs=sample_rate, output="sos"), signal)
 
 
 def score_moving_source(
@@ -117,41 +132,53 @@ def score_moving_source(
 ) -> MovingSourceScore:
     """Score a rendered direct path against ``case`` over ``window_s``.
 
-    The lag is the integer within ``max_lag_samples`` with the smallest
-    residual, refined to a fraction; levels are compared as rendered.
+    The lag is searched within ``max_lag_samples`` on a quarter-sample grid,
+    then refined around the best grid point; levels are compared as rendered.
+    Each tone's envelope is measured on the rendered and the reference tone
+    alike, so a faithful render has no ripple.
     """
     y = np.asarray(signal, dtype=np.float64)
-    index = _window(window_s, sample_rate)
-
-    def reference(lag: float) -> tuple[np.ndarray, np.ndarray]:
-        return case.reference((index - lag) / sample_rate)
+    index = _window(window_s, sample_rate, y.size)
 
     def residual(lag: float) -> float:
-        return float(np.sum((y[index] - reference(lag)[0].sum(axis=0)) ** 2))
+        tones, _ = case.reference((index - lag) / sample_rate)
+        return float(np.sum((y[index] - tones.sum(axis=0)) ** 2))
 
-    coarse = min(range(-max_lag_samples, max_lag_samples + 1), key=residual)
+    steps = round(2 * max_lag_samples / _LAG_GRID_STEP)
+    grid = np.linspace(-max_lag_samples, max_lag_samples, steps + 1)
+    coarse = min(grid, key=residual)
     lag = float(
         minimize_scalar(
-            residual, bounds=(coarse - 1, coarse + 1), method="bounded", options={"xatol": 1e-4}
+            residual,
+            bounds=(
+                max(coarse - _LAG_GRID_STEP, -max_lag_samples),
+                min(coarse + _LAG_GRID_STEP, max_lag_samples),
+            ),
+            method="bounded",
+            options={"xatol": 1e-4},
         ).x
     )
-    tones, envelopes = reference(lag)
+    tones, _ = case.reference((np.arange(y.size) - lag) / sample_rate)
     frequencies = np.fft.rfftfreq(index.size, 1 / sample_rate)
     scores = []
-    for frequency, tone, envelope in zip(case.multitone.frequencies_hz, tones, envelopes):
-        band = (frequency - TONE_BAND_HZ, frequency + TONE_BAND_HZ)
-        isolated = sosfiltfilt(butter(4, band, btype="band", fs=sample_rate, output="sos"), y)
-        ratio_db = detrend(20 * np.log10(np.abs(hilbert(isolated))[index] / envelope))
-        spectrum = np.abs(np.fft.rfft(ratio_db))
+    for frequency, tone in zip(case.multitone.frequencies_hz, tones):
+        isolated = _isolate_tone(y, frequency, sample_rate)
+        rendered_envelope = np.abs(hilbert(isolated))[index]
+        reference_envelope = np.abs(hilbert(_isolate_tone(tone, frequency, sample_rate)))[index]
+        ripple_db = modulation_hz = None
+        if np.all(rendered_envelope > 0):
+            ratio_db = detrend(20 * np.log10(rendered_envelope / reference_envelope))
+            ripple_db = float(np.ptp(ratio_db))
+            modulation_hz = float(frequencies[1 + np.argmax(np.abs(np.fft.rfft(ratio_db))[1:])])
         scores.append(
             ToneScore(
                 frequency_hz=frequency,
-                snr_db=_snr_db(isolated[index], tone),
-                envelope_ripple_db=float(np.ptp(ratio_db)),
-                modulation_hz=float(frequencies[1 + np.argmax(spectrum[1:])]),
+                snr_db=_snr_db(isolated[index], tone[index]),
+                envelope_ripple_db=ripple_db,
+                modulation_hz=modulation_hz,
             )
         )
-    return MovingSourceScore(lag, _snr_db(y[index], tones.sum(axis=0)), tuple(scores))
+    return MovingSourceScore(lag, _snr_db(y[index], tones[:, index].sum(axis=0)), tuple(scores))
 
 
 def static_gain_error_db(
@@ -166,7 +193,7 @@ def static_gain_error_db(
     Meant for a static source; ``window_s`` should hold whole periods of
     every tone so the single-bin amplitudes do not leak.
     """
-    index = _window(window_s, sample_rate)
+    index = _window(window_s, sample_rate, np.size(signal))
     frequencies = np.asarray(case.multitone.frequencies_hz)[:, None]
     basis = np.exp(-2j * np.pi * frequencies * index / sample_rate)
     measured = 2 * np.abs(basis @ np.asarray(signal, dtype=np.float64)[index]) / index.size
