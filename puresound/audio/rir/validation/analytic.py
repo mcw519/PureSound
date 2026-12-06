@@ -108,7 +108,8 @@ class MovingSourceScore:
 
 
 def _snr_db(estimate: np.ndarray, reference: np.ndarray) -> float:
-    return float(10 * np.log10(np.sum(reference**2) / np.sum((estimate - reference) ** 2)))
+    with np.errstate(divide="ignore"):
+        return float(10 * np.log10(np.sum(reference**2) / np.sum((estimate - reference) ** 2)))
 
 
 def _window(window_s: tuple[float, float], sample_rate: int, length: int) -> np.ndarray:
@@ -151,9 +152,9 @@ def score_moving_source(
     The lag is chosen by refining each cross-correlation peak and both search
     bounds, within half a sample and never beyond ``max_lag_samples``, and
     keeping the candidate with the smallest residual; levels are compared as
-    rendered. Each tone's envelope is measured by the same band-pass and
-    Hilbert transform on the full rendered and reference mixtures, so a
-    faithful render has no ripple.
+    rendered. Each tone's SNR compares the full rendered and reference
+    mixtures after the same band-pass filter. The Hilbert envelopes of
+    those filtered signals are used to measure ripple.
     """
     y = np.asarray(signal, dtype=np.float64)
     index = _window(window_s, sample_rate, y.size)
@@ -186,11 +187,10 @@ def score_moving_source(
         (_refine_lag(residual, coarse, max_lag_samples) for coarse in candidates),
         key=residual,
     )
-    tones = reference(np.arange(y.size) - lag)
-    reference_mix = tones.sum(axis=0)
+    reference_mix = reference(np.arange(y.size) - lag).sum(axis=0)
     frequencies = np.fft.rfftfreq(index.size, 1 / sample_rate)
     scores = []
-    for frequency, tone in zip(case.multitone.frequencies_hz, tones):
+    for frequency in case.multitone.frequencies_hz:
         isolated = _isolate_tone(y, frequency, sample_rate)
         rendered_envelope = np.abs(hilbert(isolated))[index]
         reference_isolated = _isolate_tone(reference_mix, frequency, sample_rate)
@@ -203,12 +203,12 @@ def score_moving_source(
         scores.append(
             ToneScore(
                 frequency_hz=frequency,
-                snr_db=_snr_db(isolated[index], tone[index]),
+                snr_db=_snr_db(isolated[index], reference_isolated[index]),
                 envelope_ripple_db=ripple_db,
                 modulation_hz=modulation_hz,
             )
         )
-    return MovingSourceScore(lag, _snr_db(y[index], tones[:, index].sum(axis=0)), tuple(scores))
+    return MovingSourceScore(lag, _snr_db(y[index], reference_mix[index]), tuple(scores))
 
 
 def static_gain_error_db(
@@ -221,11 +221,13 @@ def static_gain_error_db(
     """Per-tone rendered level minus the reference level, in dB.
 
     Meant for a static source; ``window_s`` should hold whole periods of
-    every tone so the single-bin amplitudes do not leak.
+    every tone so the single-bin amplitudes do not leak. A zero measured
+    level against a positive reference yields negative infinity.
     """
     index = _window(window_s, sample_rate, np.size(signal))
     frequencies = np.asarray(case.multitone.frequencies_hz)[:, None]
     basis = np.exp(-2j * np.pi * frequencies * index / sample_rate)
     measured = 2 * np.abs(basis @ np.asarray(signal, dtype=np.float64)[index]) / index.size
     _, envelope = case.reference(index / sample_rate)
-    return 20 * np.log10(measured / envelope.mean(axis=1))
+    with np.errstate(divide="ignore"):
+        return 20 * np.log10(measured / envelope.mean(axis=1))

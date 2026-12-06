@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -97,11 +98,23 @@ def ripple_cell(tones) -> str:
     return f"{max(ripples):.3f}" if ripples else "N/A"
 
 
+def _json_safe(value: object) -> object:
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--output", type=Path, help="Also write the scores as JSON.")
+    parser.add_argument(
+        "--output", type=Path, help="Also write the scores as JSON (non-finite values become null)."
+    )
     args = parser.parse_args()
     sample_rate = SCENE.sample_rate
     environment = SCENE.room.environment
@@ -157,7 +170,9 @@ def main() -> None:
                 for algorithm, errors in static.items()
             },
         }
-        args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        args.output.write_text(
+            json.dumps(_json_safe(report), indent=2, allow_nan=False), encoding="utf-8"
+        )
 
 
 if __name__ == "__main__":

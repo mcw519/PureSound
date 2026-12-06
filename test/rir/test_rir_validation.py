@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pytest
 
@@ -108,6 +110,7 @@ def test_a_faithful_render_has_no_envelope_ripple(tones):
         delayed(approach, 0.0), approach, sample_rate=SAMPLE_RATE, window_s=WINDOW_S, max_lag_samples=2
     )
     assert all(tone.envelope_ripple_db < 0.005 for tone in score.tones)
+    assert all(tone.snr_db > 80 for tone in score.tones)
 
 
 def test_a_silent_render_scores_without_a_ripple():
@@ -146,25 +149,28 @@ def test_static_gain_error_measures_level_against_spreading_and_air():
     assert error == pytest.approx([0.5, 0.5], abs=1e-6)
 
 
-def test_compare_script_reports_missing_ripple_and_writes_json(tmp_path):
-    import json
-    from dataclasses import asdict
+def test_compare_script_writes_strict_json_for_a_silent_renderer(tmp_path, monkeypatch, capsys):
+    from egs.rir_generation import compare_analytic_acoustics as comparison
 
-    from egs.rir_generation.compare_analytic_acoustics import ripple_cell
+    def render_silence(source, tones, seconds, algorithm, air_absorption=True):
+        return np.zeros(round(seconds * SAMPLE_RATE))
 
-    approach = case(((0.0, 3.0), (2.0, 1.0)))
-    silent = score_moving_source(
-        np.zeros(SAMPLE_RATE * 2),
-        approach,
-        sample_rate=SAMPLE_RATE,
-        window_s=WINDOW_S,
-        max_lag_samples=2,
-    )
-    assert ripple_cell(silent.tones) == "N/A"
-    json.loads(json.dumps(asdict(silent)))
+    def reject_nonfinite(token):
+        pytest.fail(f"JSON report contains an invalid number: {token}")
 
-    scored = score_moving_source(
-        delayed(approach, 0.0), approach, sample_rate=SAMPLE_RATE, window_s=WINDOW_S, max_lag_samples=2
-    )
-    assert ripple_cell(scored.tones) == f"{max(t.envelope_ripple_db for t in scored.tones):.3f}"
+    output = tmp_path / "report.json"
+    monkeypatch.setattr(comparison, "render", render_silence)
+    monkeypatch.setattr("sys.argv", ["compare_analytic_acoustics.py", "--output", str(output)])
+    comparison.main()
 
+    assert capsys.readouterr().out.count("N/A") == len(comparison.ALGORITHMS)
+    report = json.loads(output.read_text(encoding="utf-8"), parse_constant=reject_nonfinite)
+    assert report["legacy_vs_v2_without_air_max_abs"] == 0.0
+    for algorithm in comparison.ALGORITHMS:
+        moving = report["moving"][algorithm]
+        assert moving["snr_db"] == 0.0
+        assert all(tone["envelope_ripple_db"] is None for tone in moving["tones"])
+        assert report["static_error_db"][algorithm] == {
+            str(distance): [None] * len(comparison.STATIC_TONES.frequencies_hz)
+            for distance in comparison.STATIC_DISTANCES_M
+        }
