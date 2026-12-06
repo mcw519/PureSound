@@ -243,6 +243,7 @@ DiffRIR, openSLR-28, and BUT ReverbDB), see
 | `inspect_bank.py` | Per-folder metadata distributions |
 | `compare_bank_acoustics.py` | DRR, C50, RT60, and spectral comparisons across banks |
 | `compare_modal_acoustics.py` | Low-frequency modal peaks, spacing, and Q comparisons |
+| `compare_analytic_acoustics.py` | Moving-source renderer (`legacy` vs `v2`) against analytic direct sound |
 
 Low-band pressure-field animation example:
 
@@ -251,6 +252,50 @@ PYTHONPATH=. .venv/bin/python egs/rir_generation/plot_rir.py low-field \
   --rir <bank>/room_000349/room_000349_000000.wav \
   --backend pytard --channel 0 --t-ms 80 --gif
 ```
+
+### Analytic direct-sound check (`legacy` vs `v2`)
+
+A comparison basis that needs no measured RIRs. `compare_analytic_acoustics.py`
+renders a multitone through `render_dynamic_scene` with direct sound only
+(`max_order=0`, no late reverb) for each `rir_algorithm`, and
+`puresound.audio.rir.validation` scores it against the closed form: each tone
+keeps its phase at the emission time τ solving `|s(τ) − m| = c (t − τ)` and is
+scaled by `1/r` and ISO 9613-1 air absorption.
+
+- **Moving source:** 1, 4, 5.5 and 7 kHz on a source walking from 4 m to
+  0.5 m towards the microphone at 1 m/s; checks the fractional delay and
+  Doppler. It is scored against the reference with the renderer's own air
+  absorption (none for `legacy`). `lag` is the latency in samples, `overall`
+  and the per-tone columns are SNR in dB, and `ripple` is the largest
+  peak-to-peak of the rendered/reference envelope ratio in dB, which exposes
+  interpolation that modulates the level. Both envelopes go through the same
+  band-pass and Hilbert transform, so the reference itself scores below
+  0.002 dB; the ≈0.01 dB of both renderers is the residual of their 32-tap
+  windowed-sinc read.
+- **Static source:** 1, 4, 6 and 7 kHz at 3.37, 4.00 and 4.01 m, whose delays
+  end in 0.73, 0.02 and 0.49 samples; the level error per tone in dB against
+  `1/r` × ISO 9613-1 checks high-frequency loss from the fractional delay and
+  the air absorption.
+
+```bash
+PYTHONPATH=. .venv/bin/python egs/rir_generation/compare_analytic_acoustics.py \
+  --output egs/rir_generation/exp/analytic_acoustics.json
+```
+
+Current results (a few seconds on CPU):
+
+| `rir_algorithm` | Moving SNR (dB) | Moving ripple (dB) | Worst static error (dB) |
+|---|---:|---:|---:|
+| `legacy` | 69.2 | 0.009 | +0.33 (7 kHz, 4 m) |
+| `v2` | 49.7 | 0.010 | 0.00 |
+
+Both share the transport and the 32-tap windowed-sinc read: with air
+absorption off, `v2` matches `legacy` bit for bit (the script prints the
+difference). `legacy`'s SNR is the limit of that read; its static error is the
+missing per-path air absorption and grows with distance. `v2`'s moving SNR is
+bounded by its air-absorption FIR, designed at whole metres and interpolated
+in between, while its static level matches ISO 9613-1. A regression shows up
+as a lower SNR, a nonzero lag, or a ripple clearly above 0.01 dB.
 
 ### Example scene comparison (`pyroomacoustics` vs `path-events-m4`)
 
@@ -299,7 +344,7 @@ egs/rir_generation/
 ├── render_spatial_rir.py        # Array / FOA / BRIR rendering
 ├── plot_rir.py                  # Diagnostic plots and modal field animations
 ├── inspect_bank.py              # Metadata summary tool
-├── compare_*_acoustics.py       # Cross-bank acoustic and modal comparison tools
+├── compare_*_acoustics.py       # Cross-bank and analytic comparison tools
 ├── assets/                      # Figures and audition clips linked above
 ├── examples/                    # Reproducible bank recipes
 ├── tools/                       # Helper utilities (audition, symlink views, measured corpora)
