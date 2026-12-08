@@ -19,7 +19,7 @@ SR = 16000
 N = 1600
 
 
-def _tone(freq, length=N // 4):
+def _tone(freq, length=N):
     t = torch.arange(length) / SR
     return torch.sin(2 * math.pi * freq * t).view(1, -1)
 

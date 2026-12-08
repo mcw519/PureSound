@@ -1,6 +1,8 @@
 """`AudioEffectAugmentor`: what reaches the noise mixing step, and how its noise and
 RIR folders are listed."""
 
+import math
+
 import pytest
 import torch
 
@@ -79,7 +81,31 @@ def test_a_float32_speed_resamples_at_the_rate_it_names(monkeypatch):
     augmentor = AudioEffectAugmentor()
     for speed in torch.arange(0.9, 1.1 + 0.025, 0.05):
         augmentor.sox_speed_perturbed(torch.zeros(1, 1600), speed=speed.item(), sr=16000)
-    assert seen == [(14400, 16000), (15200, 16000), (16000, 16000), (16800, 16000), (17600, 16000)]
+    assert seen == [(14400, 16000), (15200, 16000), (16800, 16000), (17600, 16000)]
+
+
+@pytest.mark.parametrize("speed", [0.95, 1.05])
+@pytest.mark.parametrize("tone_hz", [1000.0, 6800.0])
+def test_a_speed_change_moves_a_tone_and_adds_nothing(speed, tone_hz):
+    """Playing a tone ``speed`` times faster gives the tone at ``speed`` times
+    its frequency, at the same level, and no other component."""
+    sr = 16000
+    time = torch.arange(4 * sr, dtype=torch.float64) / sr
+    tone = torch.sin(2 * math.pi * tone_hz * time).float().view(1, -1)
+
+    out, _ = AudioEffectAugmentor().sox_speed_perturbed(tone, speed=speed, sr=sr)
+
+    out = out[0, 4000:-4000].double()
+    window = torch.hann_window(out.shape[-1], dtype=torch.float64)
+    index = torch.arange(out.shape[-1], dtype=torch.float64)
+    moved = torch.exp(-2j * math.pi * tone_hz * speed / sr * index)
+    level = (out * window * moved).sum().abs() / (window.sum() / 2)
+    spectrum = torch.fft.rfft(out * window).abs() / (window.sum() / 2)
+    bin_hz = sr / out.shape[-1]
+    spectrum[int((tone_hz * speed - 30) / bin_hz) : int((tone_hz * speed + 30) / bin_hz)] = 0.0
+
+    assert 20 * math.log10(float(level)) == pytest.approx(0.0, abs=0.01)
+    assert 20 * math.log10(float(spectrum.max())) < -100.0
 
 
 def test_folders_with_spaces_in_their_names_are_listed_by_their_real_paths(tmp_path, write_tone_wav):
@@ -156,3 +182,36 @@ def test_rir_targets_share_the_direct_arrival_and_full_response_scale():
     expected_legacy[0, 0] = -0.5
     torch.testing.assert_close(legacy, expected_legacy, atol=1e-6, rtol=0)
     torch.testing.assert_close(legacy, explicit_legacy, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("mode", ["direct", "early"])
+def test_a_windowed_rir_target_is_the_matching_part_of_the_full_mixture(mode):
+    # The strongest sample is a reflection of opposite sign after the window:
+    # the case where anchoring on a peak moves the target against its mixture.
+    from puresound.audio.impulse_response import wav_apply_rir
+    from puresound.utils import fftconvolve
+
+    generator = torch.Generator().manual_seed(0)
+    dry = torch.randn(1, 4000, generator=generator)
+    direct = 40
+    window_end = direct + int(16000 * {"direct": 0.006, "early": 0.05}[mode])
+    impulse = 0.05 * torch.randn(1, 2400, generator=generator)
+    impulse[0, :direct] = 0.0
+    impulse[0, direct] = 1.0
+    impulse[0, 1600] = -1.3
+
+    def apply(response, rir_mode):
+        return wav_apply_rir(
+            dry, response, 16000, rir_mode, direct_index=direct, rir_algorithm="v2"
+        )
+
+    # Mixture minus target is the dry signal through what the window left out,
+    # at the same gain and delay.
+    left_out = impulse / 1.3
+    left_out[0, :window_end] = 0.0
+    expected = fftconvolve(dry, left_out, mode="full")[..., direct : direct + dry.shape[-1]]
+    torch.testing.assert_close(
+        apply(impulse, "full") - apply(impulse, mode), expected, atol=1e-5, rtol=0
+    )
+    # Inverting the response inverts the output and nothing else.
+    torch.testing.assert_close(apply(-impulse, mode), -apply(impulse, mode), atol=0, rtol=0)

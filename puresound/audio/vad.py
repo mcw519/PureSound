@@ -43,6 +43,26 @@ def activity_from_timestamps(
     return activity
 
 
+def active_power(
+    wav: torch.Tensor, frame_length: int = 400, hop_length: int = 160, threshold_db: float = -40.0
+) -> float:
+    """Mean power of ``wav`` over the frames that carry sound: its level while it sounds.
+
+    A frame counts when it lies within ``threshold_db`` of the loudest one, the
+    rule ``EnergyVADLabeler`` labels activity by. Silence does not lower the
+    figure, as it does a mean over the whole signal: a pause, zero padding or a
+    gate changes how long a talker is heard, not how loud.
+    """
+    wav = _as_mono(wav)
+    if wav.shape[-1] < frame_length:
+        wav = F.pad(wav, (0, frame_length - wav.shape[-1]))
+    power = wav.unfold(-1, frame_length, hop_length).square().mean(dim=-1).squeeze(0)
+    loudest = power.max()
+    if loudest <= 0.0:
+        return 0.0
+    return float(power[power > loudest * 10.0 ** (threshold_db / 10.0)].mean())
+
+
 class EnergyVADLabeler:
     def __init__(
         self,
