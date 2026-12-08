@@ -47,11 +47,11 @@ optimizer/scheduler/epoch）。已發布的推論設定包含 `dry_blend 0.9`—
   future-buffering 處理它（`../scripts/streaming_onnx.py`）。
 - **Early target**（`target_rir_type: early`）：target 是去混響後的近場語音，
   所以 passthrough 無法直接命中它，分離仍是一個真正的目標。
-- **Hard SIR** `[-10, 10]` 加上 `mix_mode`：前景可能比干擾者還安靜最多 10 dB，
+- **Hard SIR** `[-11, 9]` 加上 `mix_mode`，指兩人各自說話時的位準：前景可能比干擾者還安靜最多 11 dB，
   因此光靠音量無法解這個任務。
 - **Measured-capture realism 開啟**（僅預設 recipe）：噪音與語音卷積同一個
-  房間、絕對 dBFS 麥克風底噪，以及讓 `mix_mode distance_level` 從場景幾何
-  抽出 SIR。沒有這些的合成資料，乾淨程度會不切實際地遠勝真實錄音，這樣只會
+  房間、絕對 dBFS 麥克風底噪，以及讓 `mix_mode physical` 保留每位語者的通道
+  給它的位準。沒有這些的合成資料，乾淨程度會不切實際地遠勝真實錄音，這樣只會
   教會模型「乾淨就等於可壓制」而不是「遠就等於可壓制」。
 - **合成 `target_absent`：關閉。** 強制靜音的列會教模型「不確定時就輸出
   靜音」，這在訓練域之外會誤發。絕對抑制的監督改由真實錄音列提供
@@ -70,7 +70,7 @@ checkpoint 都能被 benchmark。從不用於訓練。
 
 | config | 用途 |
 |---|---|
-| `eval_but_real.yaml` | 實測 RIR benchmark，RT60 1.15–1.84（遠超訓練域）；WER 各關用它的 `model:` 建模型 |
+| `eval_but_real.yaml` | 實測 RIR benchmark（BUT ReverbDB 房間，T20 0.45–1.94 s）；WER 各關用它的 `model:` 建模型 |
 | `eval_targetabsent_probe.yaml` | far-only／noise-only 洩漏探針（強制開啟 `augmentation_target_absent`） |
 | `eval_indomain_phase1.yaml` | in-domain SI-SDRi + solo-leakage + turn-taking buckets |
 | `eval_targetabsent_probe_high.yaml` | 未見高殘響房間上的 far-only 探針 |

@@ -1,4 +1,4 @@
-"""`VoiceIsolationDataset`: the real-recording pools, the distance-level SIR and
+"""`VoiceIsolationDataset`: the real-recording pools, the physical mix level and
 the scalar metadata each row carries.
 
 The real far-field branch replaces the clean-speech-convolved-with-RIR far
@@ -9,11 +9,15 @@ foreground is such a recording.
 
 import json
 import math
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
+import soundfile as sf
 import torch
 
-from puresound.config.augmentation import MixModeEntry
+from puresound.audio.augmentation import AudioEffectAugmentor
+from puresound.config.augmentation import MixModeConfig, MixModeEntry
 from puresound.task.voice_isolation import MIX_MODE_CODES, VoiceIsolationDataset
 
 NAN = float("nan")
@@ -224,28 +228,161 @@ def test_real_near_turn_taking_silences_the_target_for_far_solo_stretches(
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.parametrize(
-    "fg,interferers,expected",
-    [
-        # the nearest interferer is the loudest: 20 log10(2.0 / 0.5)
-        ({"source_receiver_distance": 0.5},
-         [{"source_receiver_distance": 3.0}, {"source_receiver_distance": 2.0}],
-         20.0 * math.log10(2.0 / 0.5)),
-        # unknown geometry falls back to the mode's other draw
-        (None, [{"source_receiver_distance": 2.0}], None),
-        ({"source_receiver_distance": 0.5}, [], None),
-        ({"source_receiver_distance": None}, [{"source_receiver_distance": 2.0}], None),
-    ],
-    ids=["inverse-distance", "no-foreground", "no-interferer", "unknown-distance"],
-)
-def test_distance_level_sir_follows_the_inverse_distance_law(fg, interferers, expected):
+def _physical_sirs(distances, *, order, rt60=0.4, speech_args=None):
+    """Realized SIR of a 0.5 m foreground against one interferer per distance.
+
+    Every source plays the same noise in one simulated room, so the SIR is the
+    level relationship the mix gives the channels and nothing else.
+    """
+    torch.manual_seed(0)
+    np.random.seed(0)
+    augmentor = AudioEffectAugmentor()
+    augmentor.init_room_simulator({
+        "room_dim_range": [[6.0, 6.0], [5.0, 5.0], [3.0, 3.0]],
+        "rt60_range": [rt60, rt60],
+        "source_receiver_distance_range": [0.5, 0.5],
+        "order": order,
+        "hp_filter": False,
+    })
+    scene = {"room_dim": [6.0, 5.0, 3.0], "receiver": [3.0, 2.5, 1.5], "rt60": rt60}
+    dry = torch.randn(1, 16000)
+
+    def source(distance):
+        applied = augmentor.apply_rir(
+            wav=dry, sr=16000, room_scene=scene, distance_range_override=[distance] * 2
+        )
+        assert applied.detail.metadata["source_receiver_distance"] == pytest.approx(distance)
+        return applied.wav, applied.detail.metadata
+
     vi = object.__new__(VoiceIsolationDataset)
-    mode = MixModeEntry(name="distance_level", distance_level=True, jitter_db=[0.0, 0.0])
-    sir = vi._distance_level_sir(mode, fg, interferers)
-    if expected is None:
-        assert sir is None
-    else:
-        assert sir == pytest.approx(expected)
+    vi.augmentation_speech_args = SimpleNamespace(
+        snr_range=[7.0, 7.0],
+        mix_mode=MixModeConfig(
+            used=True, modes=[MixModeEntry(name="physical", prob=1.0, physical=True)]
+        ),
+        **(speech_args or {}),
+    )
+    plan = SimpleNamespace(session=None, use_realfar=False)
+    fg_wav, fg_metadata = source(0.5)
+    sirs = []
+    for distance in distances:
+        wav, metadata = source(distance)
+        *_, sir = vi._mix_foreground_with_interferers(
+            fg_wav, [wav], (fg_wav, [wav]), plan,
+            fg_metadata=fg_metadata, interferer_metadata=[metadata],
+        )
+        sirs.append(sir)
+    return sirs
+
+
+def test_a_drawn_sir_is_the_talkers_level_difference_whatever_the_gate_lets_through(tmp_path):
+    # Two talkers in bursts, the interferer gated to a varying share of the row.
+    # While it is audible it stays 6 dB under the foreground; the whole-row
+    # energy ratio moves with the gate.
+    rows = ["uttid, spkid, gender, path, length, sample rate, channels"]
+    time = np.arange(32000) / 16000
+    for speaker in range(2):
+        bursts = np.sin(2 * np.pi * (1.5 + speaker) * time) > 0
+        wav = 0.1 * np.sin(2 * np.pi * (200 + 300 * speaker) * time) * bursts
+        path = tmp_path / f"s{speaker}.wav"
+        sf.write(str(path), wav.astype("float32"), 16000)
+        rows.append(f"s{speaker}, s{speaker}, m, {path}, 32000, 16000, 1")
+    (tmp_path / "meta.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    dataset = VoiceIsolationDataset(
+        **_dataset_args(tmp_path / "meta.csv", min_utts_in_each_speaker=1,
+                        training_sample_length_in_seconds=2.0),
+        augmentation_speech_args={
+            **SPEECH_ARGS,
+            "overlap_control": {"used": True, "no_overlap_prob": 0.0, "high_overlap_prob": 0.0},
+            "mix_mode": {"used": True, "modes": [
+                {"name": "fixed", "prob": 1.0, "sir_range": [6.0, 6.0]}]},
+        },
+        vad_label_args={"used": True, "backend": "energy",
+                        "args": {"frame_length": 400, "hop_length": 160}},
+    )
+
+    talking, whole_row = [], []
+    for seed in range(8):
+        sample = dataset[("s0", 16000, seed)]
+        near, far = sample["clean_speech"], sample["noisy_speech"] - sample["clean_speech"]
+        talking.append(20.0 * math.log10(float(near.abs().max() / far.abs().max())))
+        whole_row.append(10.0 * math.log10(float(near.square().sum() / far.square().sum())))
+
+    assert talking == pytest.approx([6.0] * 8, abs=1.0)
+    assert max(whole_row) - min(whole_row) > 3.0
+
+
+def test_the_far_talker_reference_keeps_step_with_a_row_whose_speed_changed(tmp_path):
+    # With no room and no noise the input is the target plus the far talker, so
+    # what the target leaves of it is the far talker's reference -- also after a
+    # speed change, where a copy taken before it would be a different pitch and
+    # up to 5 % out of step.
+    rows = ["uttid, spkid, gender, path, length, sample rate, channels"]
+    time = np.arange(32000) / 16000
+    for speaker in range(2):
+        wav = 0.1 * np.sin(2 * np.pi * (200 + 300 * speaker) * time)
+        path = tmp_path / f"s{speaker}.wav"
+        sf.write(str(path), wav.astype("float32"), 16000)
+        rows.append(f"s{speaker}, s{speaker}, m, {path}, 32000, 16000, 1")
+    (tmp_path / "meta.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    dataset = VoiceIsolationDataset(
+        **_dataset_args(tmp_path / "meta.csv", min_utts_in_each_speaker=1,
+                        training_sample_length_in_seconds=2.0),
+        augmentation_speech_args=SPEECH_ARGS,
+        augmentation_speed_args={"used": True, "prob": 1.0, "speed_range": [0.95, 0.95]},
+    )
+
+    sample = dataset[("s0", 16000, 0)]
+    far = sample["noisy_speech"] - sample["clean_speech"]
+    error = (far - sample["far_target"]).square().sum() / far.square().sum()
+    assert float(error) < 1e-3
+
+
+def test_a_physical_mix_follows_the_inverse_distance_law_in_a_free_field():
+    # No reflections: a source at d metres arrives at 1/d of its level at 1 m.
+    sirs = _physical_sirs([1.0, 2.0], order=0)
+    assert sirs == pytest.approx(
+        [20.0 * math.log10(1.0 / 0.5), 20.0 * math.log10(2.0 / 0.5)], abs=0.1
+    )
+
+
+def test_a_physical_mix_keeps_a_farther_talker_quieter_than_a_nearer_one():
+    # In a room the reverberant field does not fall with distance, so a talker
+    # 3.2 times farther away is quieter, but by less than the 10.1 dB the
+    # direct sound alone would lose.
+    near, far = _physical_sirs([0.75, 2.4], order=-1)
+    assert 0.0 < near < far < near + 20.0 * math.log10(2.4 / 0.75)
+
+
+@pytest.mark.parametrize(
+    "fg,interferers",
+    [
+        (None, [{"physical_gain": 0.2}]),
+        ({"physical_gain": 0.5}, [{"physical_gain": None}]),
+        ({"physical_gain": 0.5}, [{}]),
+        ({"physical_gain": 0.5}, []),
+    ],
+    ids=["no-foreground-channel", "uncalibrated-channel", "folder-rir", "channel-count"],
+)
+def test_a_physical_mix_without_a_common_level_scale_draws_the_hard_sir(fg, interferers):
+    vi = object.__new__(VoiceIsolationDataset)
+    vi.augmentation_speech_args = SimpleNamespace(
+        snr_range=[7.0, 7.0],
+        mix_mode=MixModeConfig(
+            used=True, modes=[MixModeEntry(name="physical", prob=1.0, physical=True)]
+        ),
+    )
+    torch.manual_seed(0)
+    fg_wav, interferer = torch.randn(1, 4000), 3.0 * torch.randn(1, 4000)
+    *_, mode, sir = vi._mix_foreground_with_interferers(
+        fg_wav,
+        [interferer],
+        (fg_wav, [interferer]),
+        SimpleNamespace(session=None, use_realfar=False),
+        fg_metadata=fg,
+        interferer_metadata=interferers,
+    )
+    assert (mode, sir) == ("legacy", pytest.approx(7.0))
 
 
 # --------------------------------------------------------------------------- #

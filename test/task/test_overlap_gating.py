@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from puresound.config.augmentation import OverlapControlConfig
-from puresound.task.overlap_gating import OverlapGating, _Envelope
+from puresound.task.overlap_gating import OverlapGating, _Envelope, _runs
 
 SR = 16000
 HOP = 160
@@ -115,6 +115,20 @@ def test_a_row_that_gates_nothing_is_free_and_says_so(build, n_interferers):
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.parametrize("turn_taking_prob", [0.0, 1.0], ids=["blocks", "turn-taking"])
+def test_playback_plays_through_while_the_talker_beside_it_is_gated(turn_taking_prob):
+    """A television does not wait for a pause or take a turn. The interferer a
+    row marks as playback comes back as it went in, the talker beside it is
+    gated as ever, and all of the target's speech counts as talked over."""
+    talker, playback = _speech(), _speech()
+    result = _gating(turn_taking_prob=turn_taking_prob, no_overlap_prob=1.0).apply(
+        _speech(), [talker.clone(), playback.clone()], sr=SR, plays_through=(False, True)
+    )
+    assert torch.equal(result.interferers[1], playback)
+    assert not torch.equal(result.interferers[0], talker)
+    assert result.overlap_fraction == 1.0
+
+
 @pytest.mark.parametrize(
     "block_rate,apply_kwargs,turn_taking",
     [
@@ -129,12 +143,12 @@ def test_a_row_that_gates_nothing_is_free_and_says_so(build, n_interferers):
         (0.0, {"turn_taking_prob": 1.0}, 1.0),
         (1.0, {"turn_taking_prob": 0.0}, 0.0),
     ],
-    ids=["bernoulli", "turn-taking", "target-absent", "row-forces-on", "row-forces-off"],
+    ids=["blocks", "turn-taking", "target-absent", "row-forces-on", "row-forces-off"],
 )
-def test_bernoulli_gates_the_interferer_and_turn_taking_gates_the_target(
+def test_blocks_gate_the_interferer_and_turn_taking_gates_the_target(
     block_rate, apply_kwargs, turn_taking
 ):
-    """Bernoulli rows change only who talks over the target, which stays the
+    """Block rows change only who talks over the target, which stays the
     reference. Turn-taking rows gate the target and its mix with one envelope:
     gating the label alone would claim the near speaker talked through frames
     the mixture has silence in."""
@@ -203,18 +217,65 @@ def test_the_gate_fades_rather_than_switching():
     assert float(curve[boundary + fade : -fade].min()) == pytest.approx(1.0)
 
 
+# --------------------------------------------------------------------------- #
+# The stretches an interferer talks in
+# --------------------------------------------------------------------------- #
+
+
+def test_an_interferer_talks_and_pauses_like_conversational_speech():
+    """ITU-T P.59, conversational speech: talk-spurts of 1.004 s and pauses of
+    1.587 s on average, a talker active 38.53 % of the time. A gate at that rate
+    gives stretches of those lengths, each fully on or fully off."""
+    n_frames, rate, fps = 300_000, 0.3853, SR / HOP
+    torch.manual_seed(0)
+    wanted = _gating()._draw_blocks(torch.ones(n_frames, dtype=torch.bool), rate, rate, fps)
+
+    talks = [count / fps for on, count in _runs(wanted) if on]
+    pauses = [count / fps for on, count in _runs(wanted) if not on]
+    assert sum(talks) / len(talks) == pytest.approx(1.004, rel=0.1)
+    assert sum(pauses) / len(pauses) == pytest.approx(1.587, rel=0.1)
+    assert min(talks + pauses) >= 0.2 - 1e-9
+
+    curve = _Envelope(HOP, 400).curve(wanted[:20_000], 20_000 * HOP)
+    settled = (curve < 1e-6) | (curve > 1.0 - 1e-6)
+    assert float(settled.float().mean()) > 0.9
+
+
+def test_an_interferer_takes_a_real_pause_and_not_the_gap_between_two_words():
+    """In the no-overlap regime the interferer talks only where the target does
+    not. A pause too short for a block is not such a place."""
+    active = torch.ones(300, dtype=torch.bool)
+    active[50:60] = False  # 0.1 s between two words
+    active[150:250] = False  # a 1 s pause
+    gating = OverlapGating(
+        _cfg(no_overlap_prob=1.0, fill_on_silent_range=[1.0, 1.0]), _Labeler(active)
+    )
+
+    interferer = gating.apply(_speech(300), [_speech(300)], sr=SR).interferers[0]
+
+    heard = interferer.view(300, HOP).abs().amax(dim=-1) > 0.1
+    assert not bool(heard[50:60].any())
+    assert bool(heard[151:249].all())
+    assert not bool(heard[:149].any()) and not bool(heard[251:].any())
+
+
+def test_a_block_cannot_average_less_than_its_minimum():
+    with pytest.raises(ValueError, match="block_mean_seconds"):
+        _cfg(block_min_seconds=0.5, block_mean_seconds=0.3)
+
+
 def test_the_turn_taking_coin_is_inside_the_short_circuit():
     """A row that cannot take the turn-taking branch must not pay for the coin.
 
     The pass-through cases above return before the branch entirely, so none of
-    them can see this: it is the *default* Bernoulli row, where gating
+    them can see this: it is the *default* block row, where gating
     runs but turn-taking is off, that would silently shift if the draw were
     hoisted above the `allow_turn_taking and prob > 0.0` guard. Pinned as an
     absolute count, because "off" and "did not trigger" both draw nothing and so
     cannot be told apart by comparing them to each other.
 
-    With `no_overlap_prob` at 1.0 the Bernoulli path's consumption is exactly:
-    the regime roll, the fill rate, and one value per frame.
+    With `no_overlap_prob` at 1.0 the block path's consumption is exactly: the
+    regime roll, the fill rate, and the blocks' own draws.
     """
     n_frames, fill = 100, 0.4
     gating = OverlapGating(
@@ -229,5 +290,5 @@ def test_the_turn_taking_coin_is_inside_the_short_circuit():
     torch.manual_seed(0)
     torch.rand(1)  # which overlap regime
     torch.empty(1).uniform_(fill, fill)  # rate for the target's silences
-    torch.rand(n_frames)  # per-frame coin flips
+    gating._draw_blocks(torch.ones(n_frames, dtype=torch.bool), 0.0, fill, SR / HOP)
     assert after_apply == float(torch.rand(1))

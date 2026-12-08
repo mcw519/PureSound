@@ -39,9 +39,10 @@ augmentation_speech:
   add_n_cases:        # number of interferers (far speakers) per item
     - 1
     - 2
-  snr_range:          # HARD SIR: foreground may be up to 10 dB QUIETER than the
-    - -10             # interferer, so loudness alone cannot solve it and the
-    - 10              # in-domain SI-SDRi metric stays sensitive (no passthrough rows).
+  snr_range:          # HARD SIR, each talker's level while talking: the foreground
+    - -12             # may be up to 12 dB QUIETER than the interferer, so loudness
+    - 8               # alone cannot solve it and the in-domain SI-SDRi metric stays
+                      # sensitive (no passthrough rows).
   media_voice:        # TV/loudspeaker-style band-limited interferer: the most common
     used: True        # non-human interferer in real near-field rooms.
     prob: 0.30
@@ -57,14 +58,14 @@ augmentation_speech:
     used: True        # no/mid/high regimes (else >80% overlap dominates training)
     # Row-level conversational turn-taking: near and far alternate in long
     # turns (far gets continuous multi-second solos, 50% row-initial) -- the
-    # structure per-frame Bernoulli gating never produces, and the regime where
-    # real far speech tends to pass through. The remaining 75% of rows use the
-    # per-interferer regimes below unchanged.
+    # structure the per-interferer regimes never produce, because they do not
+    # gate the near talker, and the regime where real far speech tends to pass
+    # through. The remaining 75% of rows use the per-interferer regimes below.
     turn_taking_prob: 0.25
     turn_near_seconds: [1.5, 3.0]
     turn_far_seconds: [2.5, 5.0]   # long far solos
-    turn_gap_seconds: [0.0, 0.4]
-    turn_overlap_seconds: [0.0, 0.3]
+    turn_gap_seconds: [0.1, 0.8]       # a change of speaker: a gap, or the two
+    turn_overlap_seconds: [0.1, 1.0]   # talking over each other (Heldner & Edlund 2010)
     far_first_prob: 0.5
     no_overlap_prob: 0.20
     high_overlap_prob: 0.35
@@ -78,15 +79,19 @@ augmentation_speech:
       - 0.50
       - 0.80
     fade_samples: 400
+    block_min_seconds: 0.2    # a stretch of talk or pause: 0.2 s at least, 0.6 s on
+    block_mean_seconds: 0.6   # average (the talk-spurts and pauses of ITU-T P.59)
   mix_mode:           # foreground/interferer level relationship (N+F rows only):
     used: True        # keep the natural physical cue most of the time, stress the rest.
     modes:
-      # physical: sum at natural post-RIR levels -> real DRR/proximity cue survives.
+      # physical: every interferer at the level its channel gives it.
       - {name: physical,      prob: 0.5, physical: True}
-      # moderate: mild rescale, keeps difficulty without routinely inverting levels.
-      - {name: moderate,      prob: 0.3, sir_range: [-3, 6]}
+      # A sir_range is the foreground's level over the interferers' while each is
+      # talking, whatever share of the row either one fills.
+      # moderate: around equal levels.
+      - {name: moderate,      prob: 0.3, sir_range: [-5, 4]}
       # counter_level: near deliberately quieter -> forces a non-energy cue (hardest).
-      - {name: counter_level, prob: 0.2, sir_range: [-10, 0]}
+      - {name: counter_level, prob: 0.2, sir_range: [-12, -2]}
 
 # ON at LOW prob: lone-far rows -- interferer-only mixture with a silence target. The
 # user is always within 1 m, so an isolated far voice is a bystander or a TV, never the

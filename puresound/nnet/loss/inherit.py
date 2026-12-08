@@ -40,9 +40,7 @@ needed and none is added: during the bystander's solo run the user is silent by
 construction, so ``noisy - target`` over the pre-onset frames *is* the bystander
 plus noise, already in every batch and already on the post-speed-perturbation
 grid (``task/ns.py``: ``consistency_noise`` is built from the final waveforms and
-``vad_reference`` is cloned after the speed block). It also avoids
-``background_speech_reference``, a pre-speed snapshot that is misaligned by the
-speed factor.
+``vad_reference`` is cloned after the speed block).
 
 **The -30 dB floor is load-bearing, not cosmetic.** Unfloored, the pooled hinge
 is dominated by a small tail of onsets whose output is anti-correlated with the
@@ -57,8 +55,7 @@ Row eligibility (evaluated per row; no dataset change, no new provider):
 * ``batch["n_interferers"] >= 1``,
 * at least ``min_pre_interferer_frames`` frames of interferer speech strictly
   before the user's first active frame. This is the **only** use of
-  ``background_vad_target``, and it is deliberately a row-level 1 s test: that
-  target comes from a pre-speed snapshot, and a +-5% timing error cannot flip it,
+  ``background_vad_target``, a row-level 1 s test,
 * the user's first active frame is at least ``min_onset_frame`` into the row,
 * at least ``onset_frames`` frames of user activity from that frame on, so the
   onset window is full rather than partial.

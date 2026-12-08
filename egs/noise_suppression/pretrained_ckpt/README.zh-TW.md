@@ -146,7 +146,8 @@ run 保留實驗名稱，v3 只用於已發布的模型。
 | [`train_dpcrn_mamba_capWL3_mg.yaml`](../config/train_dpcrn_mamba_capWL3_mg.yaml) | capWL3_ft ep1；PESQ MetricGAN 加 DNSMOS P.835 項（`DNSMOSLoss`） | 4／ep3、step8000 |
 
 配方保存這次使用的設定；語料與 RIR 路徑須指向自己的副本，短階段使用已移除全靜音檔的池。
-`target_clipping: own_quantile` 保留訓練時的值。發布的 checkpoint 包含推論權重與來源資訊，
+只有一行與那次訓練不同：當時用 `target_clipping: own_quantile` 削目標，配方現在設為
+`mixture_level`（目標依混音的門檻削）；要重現當時的訓練列就改回 `own_quantile`。發布的 checkpoint 包含推論權重與來源資訊，
 移除 critic、loss、optimizer 與 sampler 狀態；推論權重與 `ns_dpcrn-mamba_v3dm_mg` ep3 相同。
 
 ## 匯出驗證

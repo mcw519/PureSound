@@ -146,7 +146,7 @@ augmentation_volume:
     max:
     - 0.9
     - 1.0
-  target_clipping: own_quantile
+  target_clipping: mixture_level
 augmentation_codec:
   used: true
   prob: 0.2

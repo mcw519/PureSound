@@ -1,4 +1,5 @@
 import json
+import math
 import random
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -8,7 +9,8 @@ import torch
 from torch.nn.utils.rnn import pad_sequence
 
 from puresound.audio.io import AudioIO
-from puresound.audio.noise import add_bg_noise
+from puresound.audio.noise import mix_at_sir
+from puresound.audio.vad import active_power
 from puresound.config.augmentation import (
     MixModeConfig,
     MixModeEntry,
@@ -48,8 +50,7 @@ VOICE_ISOLATION_SCALAR_KEYS = (
     "noise_snr",
     "overlap_fraction",
     # 1.0 when the row used the conversational turn-taking gating (long
-    # alternating near/far turns) instead of the per-frame Bernoulli overlap
-    # gating.
+    # alternating near/far turns) instead of the block overlap gating.
     "turn_taking",
 )
 
@@ -60,7 +61,6 @@ MIX_MODE_CODES = {
     "physical": 2.0,
     "moderate": 3.0,
     "counter_level": 4.0,
-    "distance_level": 5.0,
     # A session row mixes its bystander bus with the same hard-SIR mechanics as
     # 'legacy' but draws the level from its own low-tailed distribution.
     "session": 6.0,
@@ -102,10 +102,9 @@ class VoiceIsolationDataset(NoiseSuppressionDataset):
       "lone far voice = suppress" decision while near speech stays elsewhere in
       the row.
     * **mix_mode** -- explicit foreground/interferer level relationships
-      ('physical' sums without rescaling -- a near-0 dB ratio in practice, since
-      per-channel RIR peak normalization removes the 1/r level cue; the distance
-      information that survives is DRR / tail shape / tilt. Rescale modes draw a
-      mode-specific SIR range).
+      ('physical' keeps the level each source's channel gives it, so a far
+      talker is quieter than a near one; rescale modes draw a mode-specific SIR
+      range).
 
     It also emits the task's scalar labels (DRR separability, distances,
     target-present flags, background-speech activity) for auxiliary heads.
@@ -306,7 +305,6 @@ class VoiceIsolationDataset(NoiseSuppressionDataset):
         if session is not None:
             plan.session = session
             plan.skip_overlap_gating = True
-            plan.speed_perturb_companions = True
             plan.force_speech_interferers = True
             plan.skip_whole_mix_reverb = True
             return plan, session.user_early
@@ -435,71 +433,63 @@ class VoiceIsolationDataset(NoiseSuppressionDataset):
         return None
 
     def _mix_foreground_with_interferers(
-        self, fg_wav, interfered_speech, plan, fg_metadata=None, interferer_metadata=None
+        self, fg_wav, interferers, talkers, plan, fg_metadata=None, interferer_metadata=None
     ):
         # mix_mode replaces the single hard SIR draw with explicit level
-        # relationships. NOTE on 'physical': it applies no additional rescale,
-        # but it does NOT deliver a 1/r level law -- sources are RMS-normalized
-        # at load and every RIR is peak-normalized per channel at convolution
-        # time (wav_apply_rir), so the summed ratio lands near 0 dB and the
-        # surviving distance cues are DRR / tail shape / spectral tilt, not
-        # level. The 'distance_level' mode reinstates the level cue explicitly
-        # (SIR from the inverse-distance law on the scene's actual geometry,
-        # plus jitter); the other rescale modes draw a mode-specific SIR range.
-        # Real-far rows skip mix_mode -- the simulated-near vs real-recorded-far
-        # level ratio is not physically meaningful -- and use the hard SIR draw.
+        # relationships. 'physical' puts every interferer at the level its
+        # channel gives it relative to the foreground (see _physical_gains);
+        # the other modes draw a mode-specific SIR range. Real-far rows skip
+        # mix_mode -- the simulated-near vs real-recorded-far level ratio is
+        # not physically meaningful -- and use the hard SIR draw.
         if plan.session is not None:
-            # Same add_bg_noise mechanics as every other row type; the level
+            # Same level mechanics as every other row type; the level
             # comes from the session block's own low-tailed draw, and the forced
             # capture floor goes on afterwards so a user gap is never silence.
-            return self.session_rows.mix(plan.session, fg_wav, interfered_speech)
+            return self.session_rows.mix(
+                plan.session,
+                fg_wav,
+                torch.cat(interferers, dim=0).sum(dim=0).reshape(1, -1),
+            )
         mm_cfg = (
             self.augmentation_speech_args.mix_mode
             if self.augmentation_speech_args
             else None
         )
         if not (mm_cfg and mm_cfg.used and not plan.use_realfar):
-            return super()._mix_foreground_with_interferers(fg_wav, interfered_speech, plan)
+            return super()._mix_foreground_with_interferers(fg_wav, interferers, talkers, plan)
         mode = self._sample_mix_mode(mm_cfg)
-        mix_mode_name = mode.name
-        if mode.distance_level:
-            sir = self._distance_level_sir(mode, fg_metadata, interferer_metadata)
-            if sir is None:
-                # geometry unavailable on this row -- fall back to the legacy
-                # hard-SIR draw so the row still trains
-                return super()._mix_foreground_with_interferers(
-                    fg_wav, interfered_speech, plan
-                )
-            noisy_speech, interfered_speech = add_bg_noise(
-                wav=fg_wav, noise=[interfered_speech], snr_list=[sir],
-            )
-            return noisy_speech[0], interfered_speech[0], "distance_level", sir
-        if mode.physical:
-            # No relative rescale: sum at natural post-RIR levels.
-            noisy_speech = fg_wav + interfered_speech
-            background_speech_reference = interfered_speech
-            fg_p = float(fg_wav.pow(2).sum())
-            itf_p = float(interfered_speech.pow(2).sum())
-            realized_speech_sir = float(10.0 * np.log10((fg_p + 1e-8) / (itf_p + 1e-8)))
-        else:
+        if not mode.physical:
             lo, hi = mode.sir_range
             sir = float(torch.empty(1).uniform_(float(lo), float(hi)).item())
-            noisy_speech, interfered_speech = add_bg_noise(
-                wav=fg_wav, noise=[interfered_speech], snr_list=[sir],
+            noisy_speech, interfered_speech = mix_at_sir(fg_wav, interferers, talkers, sir)
+            return noisy_speech, interfered_speech, mode.name, sir
+        gains = self._physical_gains(fg_metadata, interferer_metadata)
+        if gains is None or len(gains) != len(interferers):
+            # the row's channels carry no common level scale -- fall back
+            # to the hard SIR draw so the row still trains
+            return super()._mix_foreground_with_interferers(
+                fg_wav, interferers, talkers, plan
             )
-            noisy_speech = noisy_speech[0]
-            background_speech_reference = interfered_speech[0]
-            realized_speech_sir = sir
-        return noisy_speech, background_speech_reference, mix_mode_name, realized_speech_sir
+
+        def bus(wavs):
+            return sum(wav * gain for wav, gain in zip(wavs, gains)).reshape(1, -1)
+
+        interfered_speech = bus(interferers)
+        # The same quantity the drawn modes set: the talkers' level ratio.
+        fg_power, itf_power = active_power(talkers[0]), active_power(bus(talkers[1]))
+        realized_speech_sir = (
+            10.0 * math.log10(fg_power / itf_power)
+            if fg_power > 0.0 and itf_power > 0.0
+            else float("nan")
+        )
+        return fg_wav + interfered_speech, interfered_speech, mode.name, realized_speech_sir
 
     def _sample_mix_mode(self, mm_cfg: MixModeConfig) -> MixModeEntry:
         """Pick one foreground/interferer mixing mode by its prob weight.
 
         Modes come from ``augmentation_speech.mix_mode.modes``: a ``physical``
-        mode sums the post-RIR signals without rescaling (which, given the
-        per-source RMS normalization and per-channel RIR peak normalization,
-        yields a near-0 dB ratio -- see _mix_foreground_with_interferers); the
-        others carry an explicit ``sir_range``. Probs need not sum to 1.
+        mode keeps the level each source's channel gives it; the others carry
+        an explicit ``sir_range``. Probs need not sum to 1.
         """
         modes = mm_cfg.modes
         if not modes:
@@ -516,35 +506,21 @@ class VoiceIsolationDataset(NoiseSuppressionDataset):
                 return m
         return modes[-1]
 
-    def _distance_level_sir(
-        self, mode: MixModeEntry, fg_metadata, interferer_metadata
-    ) -> Optional[float]:
-        """SIR implied by the scene's geometry: 20*log10(d_itf / d_fg) + jitter.
+    @staticmethod
+    def _physical_gains(fg_metadata, interferer_metadata) -> Optional[List[float]]:
+        """Gain per interferer that restores its level relative to the foreground.
 
-        Reinstates the distance level cue the pipeline otherwise removes (see
-        _mix_foreground_with_interferers): a talker at 3 m really is ~15 dB
-        quieter at the mic than one at 0.5 m. Uses the NEAREST interferer (the
-        loudest under the 1/r law). Returns None when either distance is
-        unknown so the caller can fall back.
+        Sources are RMS-normalized at load and every channel is peak-normalized
+        at convolution, which leaves a far talker louder than a near one.
+        ``physical_gain`` (``AudioAugmentor.apply_rir``) undoes that per
+        channel; the foreground keeps its level, so only the ratio is applied.
+        Returns None when any channel of the row has no such gain.
         """
-
-        def _dist(meta) -> Optional[float]:
-            if not meta:
-                return None
-            value = meta.get("source_receiver_distance")
-            return float(value) if value is not None else None
-
-        d_fg = _dist(fg_metadata)
-        itf = [
-            _dist(m) for m in (interferer_metadata or []) if _dist(m) is not None
-        ]
-        if d_fg is None or d_fg <= 0 or not itf:
+        metadata = [fg_metadata, *(interferer_metadata or [])]
+        gains = [(m or {}).get("physical_gain") for m in metadata]
+        if len(gains) < 2 or any(g is None or g <= 0.0 for g in gains):
             return None
-        d_itf = min(itf)
-        sir = 20.0 * float(np.log10(d_itf / max(d_fg, 1e-3)))
-        lo, hi = mode.jitter_db
-        sir += float(torch.empty(1).uniform_(float(lo), float(hi)).item())
-        return sir
+        return [g / gains[0] for g in gains[1:]]
 
     def _emit_row_labels(
         self,

@@ -20,7 +20,7 @@ augmentation_speech:
   is_target: false
   prob: 0.7
   add_n_cases: [1, 2]
-  snr_range: [-10, 10]
+  snr_range: [-11, 9]
   media_voice:
     used: true
     prob: 0.3
@@ -40,13 +40,16 @@ augmentation_speech:
     high_overlap_range: [0.5, 1.0]
     fill_on_silent_range: [0.5, 0.8]
     fade_samples: 400
+    block_min_seconds: 0.2
+    block_mean_seconds: 0.6
+    turn_taking_prob: 0.25
+    turn_far_seconds: [2.5, 5.0]
   mix_mode:
     used: true
     modes:
-    - {name: physical, prob: 0.4, physical: true}
-    - {name: distance_level, prob: 0.2, distance_level: true, jitter_db: [-3, 3]}
-    - {name: moderate, prob: 0.25, sir_range: [-3, 6]}
-    - {name: counter_level, prob: 0.15, sir_range: [-10, 0]}
+    - {name: physical, prob: 0.6, physical: true}
+    - {name: moderate, prob: 0.25, sir_range: [-5, 4]}
+    - {name: counter_level, prob: 0.15, sir_range: [-12, -2]}
 
 augmentation_target_absent:
   used: false

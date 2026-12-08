@@ -89,7 +89,7 @@ import numpy as np
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from puresound.audio.noise import add_bg_noise
+from puresound.audio.noise import mix_at_sir
 from puresound.audio.vad import EnergyVADLabeler, frame_count
 
 # The same raised-cosine taper the turn-taking branch gates with, imported
@@ -797,9 +797,10 @@ class SessionRowBuilder:
             bystander_sum: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, str, float]:
         """Sum U and the bystander bus at the drawn SIR, then force a floor.
 
-        Level mechanics are the recipe's: the same ``add_bg_noise`` every other
-        row type mixes with, so the RMS normalisation and the realised-SIR
-        semantics are unchanged. The floor is added afterwards, to the mixture
+        Level mechanics are the recipe's: the same ``mix_at_sir`` every other
+        row type mixes with, so the SIR is the ratio of the user's level to the
+        bystander bus's while each is talking, whatever share of the row the
+        script gives them. The floor is added afterwards, to the mixture
         only, at an absolute level -- ``augmentation_noise.absolute_floor``'s
         contract -- and it is what makes "the user is away" audibly different
         from "the stream stopped".
@@ -809,10 +810,10 @@ class SessionRowBuilder:
             background = torch.zeros_like(bystander_sum)
             realized = float("nan")
         else:
-            mixed, scaled = add_bg_noise(
-                wav=fg_wav, noise=[bystander_sum], snr_list=[render.sir_db]
+            noisy, background = mix_at_sir(
+                fg_wav, [bystander_sum], (fg_wav, [bystander_sum]), render.sir_db
             )
-            noisy, background, realized = mixed[0], scaled[0], render.sir_db
+            realized = render.sir_db
         floor = torch.randn_like(noisy) * (10.0 ** (render.floor_dbfs / 20.0))
         return noisy + floor, background, "session", realized
 

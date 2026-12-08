@@ -106,9 +106,10 @@ augmentation_speech:
   add_n_cases:        # number of interferers (far speakers) per item
     - 1
     - 2
-  snr_range:          # HARD SIR: foreground may be up to 10 dB QUIETER than the
-    - -10             # interferer, so loudness alone cannot solve it and the
-    - 10              # in-domain SI-SDRi metric stays sensitive (no passthrough rows).
+  snr_range:          # HARD SIR, each talker's level while talking: the foreground
+    - -11             # may be up to 11 dB QUIETER than the interferer, so loudness
+    - 9               # alone cannot solve it and the in-domain SI-SDRi metric stays
+                      # sensitive (no passthrough rows).
   media_voice:        # TV/loudspeaker-style band-limited interferer: the most
     used: True        # common non-human interferer in a real near-field room.
     prob: 0.0         # curriculum
@@ -122,6 +123,17 @@ augmentation_speech:
     erle_db_range: [20, 35]
   overlap_control:    # spread the foreground/interferer temporal overlap across
     used: True        # no/mid/high regimes (else >80% overlap dominates training)
+    # Row-level conversational turn-taking: near and far alternate in long
+    # turns (far gets continuous multi-second solos, 50% row-initial) -- the
+    # structure the per-interferer regimes never produce, because they do not
+    # gate the near talker, and the regime where real far speech tends to pass
+    # through. The remaining 75% of rows use the per-interferer regimes below.
+    turn_taking_prob: 0.25
+    turn_near_seconds: [1.5, 3.0]
+    turn_far_seconds: [2.5, 5.0]   # long far solos
+    turn_gap_seconds: [0.1, 0.8]       # a change of speaker: a gap, or the two
+    turn_overlap_seconds: [0.1, 1.0]   # talking over each other (Heldner & Edlund 2010)
+    far_first_prob: 0.5
     no_overlap_prob: 0.20
     high_overlap_prob: 0.35
     mid_overlap_range:
@@ -134,21 +146,23 @@ augmentation_speech:
       - 0.50
       - 0.80
     fade_samples: 400
+    block_min_seconds: 0.2    # a stretch of talk or pause: 0.2 s at least, 0.6 s on
+    block_mean_seconds: 0.6   # average (the talk-spurts and pauses of ITU-T P.59)
   mix_mode:           # foreground/interferer level relationship (N+F rows only).
-    used: True        # NOTE: level is NOT a distance cue anywhere in this pipeline --
-    modes:            # sources are RMS-normalized and RIRs peak-normalized per channel,
-                      # so 'physical' = "no extra rescale" (a near-0 dB ratio); the cues
-                      # that survive are DRR / tail shape / tilt.
-      - {name: physical,      prob: 0.4, physical: True}
-      # distance_level: the true level cue -- SIR from the inverse-distance
-      # law on the scene's actual geometry (+jitter). A talker at 3 m really is
-      # much quieter than one at 0.5 m; every other path here strips that.
-      - {name: distance_level, prob: 0.2, distance_level: True, jitter_db: [-3, 3]}
-      # moderate: mild rescale, keeps difficulty without routinely inverting levels.
-      - {name: moderate,      prob: 0.25, sir_range: [-3, 6]}
+    used: True
+    modes:
+      # physical: every interferer at the level its channel gives it relative
+      # to the foreground, so a talker at 3 m is quieter than one at 0.5 m by
+      # what the room makes of it. A row whose channels carry no common level
+      # scale (folder RIR, no source-level reverb) draws snr_range instead.
+      - {name: physical,      prob: 0.6, physical: True}
+      # A sir_range is the foreground's level over the interferers' while each is
+      # talking, whatever share of the row either one fills.
+      # moderate: around equal levels.
+      - {name: moderate,      prob: 0.25, sir_range: [-5, 4]}
       # counter_level: near deliberately quieter -> forces a non-energy cue
       # (kept so level never becomes a trusted-alone shortcut).
-      - {name: counter_level, prob: 0.15, sir_range: [-10, 0]}
+      - {name: counter_level, prob: 0.15, sir_range: [-12, -2]}
 
 # OFF: synthetic target-absent silence injection. It teaches the model to emit
 # SILENCE whenever it judges the foreground absent, which mis-fires on recordings

@@ -51,8 +51,7 @@ def _recipe_dict(metafile, noise_dir, *, spell_out_defaults: bool) -> dict:
         "mix_mode": {
             "used": True,
             "modes": [
-                {"name": "physical", "prob": 0.4, "physical": True},
-                {"name": "distance_level", "prob": 0.3, "distance_level": True},
+                {"name": "physical", "prob": 0.7, "physical": True},
                 {"name": "moderate", "prob": 0.3, "sir_range": [0.0, 8.0]},
             ],
         },
@@ -91,7 +90,6 @@ def _recipe_dict(metafile, noise_dir, *, spell_out_defaults: bool) -> dict:
             turn_overlap_seconds=[0.0, 0.3],
             far_first_prob=0.5,
         )
-        speech["mix_mode"]["modes"][1]["jitter_db"] = [-3.0, 3.0]
         noise["absolute_floor"]["level_dbfs_range"] = [-55.0, -35.0]
         vad_label.update(frame_length=400, hop_length=160)
 
@@ -127,8 +125,8 @@ def _recipe_dict(metafile, noise_dir, *, spell_out_defaults: bool) -> dict:
         "augmentation_speech": speech,
         "augmentation_noise": noise,
         # A real room simulator, not just a folder RIR: source-level reverb is
-        # what produces the per-source distance/DRR metadata, and without it the
-        # `distance_level` mix mode falls back before it ever reads `jitter_db`.
+        # what produces the per-source distance/DRR/level metadata, and without
+        # it the `physical` mix mode falls back to the hard SIR draw.
         "augmentation_reverb": {
             "used": True,
             "prob": 1.0,
