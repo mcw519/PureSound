@@ -132,7 +132,7 @@ uv run python scripts/eval_wer.py "$CFG_WER" \
   --ckpt "$CKPT" --set-dir data_report/but_wer_set_office --device "$DEV" \
   --asr "$ASR" --asr-model "$ASR_MODEL" --dry-blend "$BLEND" $GATE_ARGS > "$OUT/7_but_office_wer.log" 2>&1 || FAILED+=("7_but_office_wer")
 
-say "8/9 BUT high/extreme-reverb WER (secondary extreme-OOD do-no-harm MONITOR, RT30 1.15-1.84; $ASR/$ASR_MODEL)"
+say "8/9 BUT high/extreme-reverb WER (secondary extreme-OOD do-no-harm MONITOR, corpus RelRT60 1.15-1.84, room T20 0.45-2.13; $ASR/$ASR_MODEL)"
 uv run python scripts/eval_wer.py "$CFG_WER" \
   --ckpt "$CKPT" --set-dir data_report/but_wer_set --device "$DEV" \
   --asr "$ASR" --asr-model "$ASR_MODEL" --dry-blend "$BLEND" $GATE_ARGS > "$OUT/8_but_reverb_wer.log" 2>&1 || FAILED+=("8_but_reverb_wer")

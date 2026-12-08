@@ -25,6 +25,7 @@ import torch
 
 from puresound.audio.impulse_response import compute_drr_db
 from puresound.audio.io import AudioIO
+from puresound.audio.rir.bank.measured_ingest import ASSUMED_MEASURED_ENVIRONMENT
 from puresound.audio.rir.bank.schema import BANK_SPLITS, RIRBankManifest
 from puresound.audio.rir.bank.production import (
     DEFAULT_PRODUCTION_DECISION_NAME,
@@ -36,6 +37,33 @@ from puresound.audio.rir.bank.release import (
     audit_m6_variant_release,
 )
 from puresound.audio.rir.contracts import RIRAlgorithm, resolve_sound_speed, validate_rir_algorithm
+
+
+def _measured_level_gain(
+    impulse: torch.Tensor, sample_rate: int, onset: Optional[int], distance: float
+) -> Optional[float]:
+    """Gain that puts a measured channel on the level scale of its room.
+
+    A measured file carries an unknown gain per microphone, so its amplitude
+    says nothing about how loud one channel is next to another. In a diffuse
+    field the energy a fixed time after the source emits is the same anywhere
+    in the room; the window 80-200 ms after emission is that reference. None
+    when the response start is unknown, the window does not lie between the
+    direct sound and the end of the file, or it is within 10 dB of the file's
+    last window of that length and may therefore be noise.
+    """
+    if onset is None:
+        return None
+    emission = onset - distance / ASSUMED_MEASURED_ENVIRONMENT.sound_speed_m_s * sample_rate
+    start = round(emission + 0.08 * sample_rate)
+    stop = round(emission + 0.20 * sample_rate)
+    if start <= onset or stop > impulse.shape[-1]:
+        return None
+    late = float(impulse[..., start:stop].pow(2).sum())
+    tail = float(impulse[..., start - stop :].pow(2).sum())
+    if late < 10.0 * tail or late <= 0.0:
+        return None
+    return late**-0.5
 
 
 class PreGeneratedRoomBank:
@@ -191,7 +219,8 @@ class PreGeneratedRoomBank:
         An item is unservable when its WAV is missing, its metadata is not
         readable JSON, or the metadata does not have the scene layout this loader
         reads (a mapping with a ``channel_map`` of entries carrying a channel
-        index and a numeric distance).
+        index and a numeric distance). Under ``rir_algorithm="v2"`` a measured
+        item whose foreground channels lack a recorded response start raises.
         """
         if not wav_path.is_file():
             return None
@@ -205,21 +234,20 @@ class PreGeneratedRoomBank:
             origin = scene.get("origin")
             sound_speed = None
             measured_onsets = {}
-            if self._rir_algorithm == "v2":
-                if origin == "real":
-                    alignment = meta.get("measured_alignment") or {}
-                    measured_onsets = {
-                        record["channel"]: (
-                            record["detected_onset_sample"] + record["shift_samples"]
-                        )
-                        for record in alignment.get("channels", [])
-                        if record.get("status") == "aligned"
-                    }
-                else:
-                    try:
-                        sound_speed = resolve_sound_speed(meta)
-                    except ValueError:  # Older bank files may have no time origin.
-                        pass
+            if origin == "real":
+                alignment = meta.get("measured_alignment") or {}
+                measured_onsets = {
+                    record["channel"]: (
+                        record["detected_onset_sample"] + record["shift_samples"]
+                    )
+                    for record in alignment.get("channels", [])
+                    if record.get("status") == "aligned"
+                }
+            elif self._rir_algorithm == "v2":
+                try:
+                    sound_speed = resolve_sound_speed(meta)
+                except ValueError:  # Older bank files may have no time origin.
+                    pass
             channels: list[dict] = []
             for entry in channel_map:
                 distance = entry.get("distance_m")
@@ -232,15 +260,18 @@ class PreGeneratedRoomBank:
                         "distance": float(distance),
                     }
                 )
+                onset = measured_onsets.get(int(entry["channel"]))
+                if origin == "real":
+                    channels[-1]["onset_sample"] = onset
                 if self._rir_algorithm == "v2":
-                    channels[-1]["direct_sample"] = measured_onsets.get(int(entry["channel"]))
+                    channels[-1]["direct_sample"] = onset
                     channels[-1]["arrival_time_s"] = (
                         float(distance) / sound_speed if sound_speed is not None else None
                     )
             if not channels:
                 return None
             rt60 = scene.get("rt60")
-            return {
+            room = {
                 "id": str(item_id),
                 "wav_path": str(wav_path),
                 "rt60": float(rt60) if rt60 is not None else None,
@@ -251,6 +282,20 @@ class PreGeneratedRoomBank:
             }
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
+        if self._rir_algorithm == "v2" and origin == "real":
+            # A measured response often peaks on a reflection, so the peak is
+            # not a stand-in for the start of a foreground channel.
+            near, far = self._split_pools(channels)
+            unmarked = [
+                c["label"] for c in near or far if c["direct_sample"] is None
+            ]
+            if unmarked:
+                raise ValueError(
+                    f"measured item {item_id!r} has no response start for "
+                    f"foreground channel(s) {unmarked}; rebuild the bank so its "
+                    "metadata carries measured_alignment"
+                )
+        return room
 
     def _split_pools(self, channels: list[dict]) -> tuple[list[dict], list[dict]]:
         near = [c for c in channels if c["label"] in self.near_labels]
@@ -295,7 +340,8 @@ class PreGeneratedRoomBank:
         """Return ``(impulse[1, L], metadata, sample_rate)`` for one source.
 
         ``foreground`` draws from the near pool, ``interferer``/``media``/``echo``
-        from the far pool, and any other role from all channels.
+        from the far pool, and any other role from all channels. A measured
+        channel also reports ``level_gain`` (see ``_measured_level_gain``).
         """
         role = (source_role or "").lower()
         if role == "foreground":
@@ -345,6 +391,10 @@ class PreGeneratedRoomBank:
         }
         if self._rir_algorithm == "v2":
             metadata.update(direct_sample=direct_sample, drr_window_ms=self.drr_window_ms)
+        if scene.get("origin") == "real":
+            metadata["level_gain"] = _measured_level_gain(
+                impulse, sr, chosen.get("onset_sample"), chosen["distance"]
+            )
         return impulse, metadata, sr
 
     @staticmethod

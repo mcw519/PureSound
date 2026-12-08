@@ -53,14 +53,24 @@ def test_ace_scan_skips_positions_missing_from_the_distance_table(tmp_path):
     }
 
 
+def _write_but_capture(root, mic, distance, visibility="visible", late_peak=False):
+    capture = root / "VUT_FIT_L207" / mic / "SpkID03_20170824_S" / "01"
+    _write_rir(capture / "RIR" / "rir.wav")
+    if late_peak:  # 22 ms after the start, a reflection outranks the first arrival.
+        rir, _ = sf.read(capture / "RIR" / "rir.wav", dtype="float32")
+        rir[400] = -2.0
+        sf.write(capture / "RIR" / "rir.wav", rir, SAMPLE_RATE, subtype="FLOAT")
+    (capture / "mic_meta.txt").write_text(
+        f"$EnvVolume\t99.5\n$EnvMic1RelDistance\t{distance}\n"
+        f"$EnvMic1SpeakerVisibility\t{visibility}\n"
+        "$EnvMic1RelRT60\t1.4\n$EnvMic1RelRT20\t0.7\n",
+        encoding="utf-8",
+    )
+
+
 def test_but_scan_carries_the_physical_room_and_volume_into_the_bank(tmp_path):
-    for mic, distance in (("MicID01", 0.6), ("MicID02", 2.5)):
-        capture = tmp_path / "in" / "VUT_FIT_L207" / mic / "SpkID03_20170824_S" / "01"
-        _write_rir(capture / "RIR" / "rir.wav")
-        (capture / "mic_meta.txt").write_text(
-            f"$EnvVolume\t99.5\n$EnvMic1RelDistance\t{distance}\n$EnvMic1RelRT60\t0.7\n",
-            encoding="utf-8",
-        )
+    _write_but_capture(tmp_path / "in", "MicID01", 0.6)
+    _write_but_capture(tmp_path / "in", "MicID02", 2.5)
     manifest = tmp_path / "m.jsonl"
 
     converter.scan_but(str(tmp_path / "in"), str(manifest))
@@ -72,6 +82,25 @@ def test_but_scan_carries_the_physical_room_and_volume_into_the_bank(tmp_path):
     assert [channel["measured_room"] for channel in scene["channel_map"]] == [
         {"room_id": "but_VUT_FIT_L207", "volume_m3": 99.5}
     ] * 2
+    # The decay the record resolves, not the corpus' extrapolation to 60 dB.
+    assert scene["rt60"] == 0.7
+
+
+def test_a_but_near_source_is_seen_by_the_loudspeaker_and_starts_with_its_peak(tmp_path):
+    _write_but_capture(tmp_path / "in", "MicID01", 0.5)
+    _write_but_capture(tmp_path / "in", "MicID02", 0.6, late_peak=True)
+    _write_but_capture(tmp_path / "in", "MicID03", 0.7, visibility="Non-visible")
+    _write_but_capture(tmp_path / "in", "MicID04", 2.5, visibility="Non-visible", late_peak=True)
+    manifest = tmp_path / "m.jsonl"
+
+    converter.scan_but(str(tmp_path / "in"), str(manifest))
+    converter.manifest_to_bank(str(manifest), str(tmp_path / "bank"), 1.0, SAMPLE_RATE, 8)
+
+    distances = set()
+    for sidecar in (tmp_path / "bank").glob("*/*.json"):
+        channel_map = json.loads(sidecar.read_text())["scene"]["channel_map"]
+        distances |= {(c["label"][:-2], c["distance_m"]) for c in channel_map}
+    assert distances == {("near", 0.5), ("far", 2.5)}
 
 
 def test_empty_diffrir_scan_warns_instead_of_failing(tmp_path, capsys):
@@ -124,3 +153,31 @@ def test_bank_assembly_is_deterministic_and_splits_by_distance(tmp_path):
         for channel in channel_map:
             expected = "near" if channel["distance_m"] < 1.0 else "far"
             assert channel["label"].startswith(expected)
+
+
+def test_bank_records_where_each_response_starts_and_v2_serves_it(tmp_path):
+    from puresound.audio.rir.bank.loader import PreGeneratedRoomBank
+
+    entries = []
+    for index, (distance, peak) in enumerate(((0.5, 400), (3.0, 50))):
+        path = tmp_path / "rirs" / f"mic{index}.wav"
+        _write_rir(path)
+        if peak != 50:  # A later reflection of opposite sign outranks the direct sound.
+            rir, _ = sf.read(path, dtype="float32")
+            rir[peak] = -2.0
+            sf.write(path, rir, SAMPLE_RATE, subtype="FLOAT")
+        entries.append({"room_id": "room", "rir_path": str(path), "distance_m": distance})
+    manifest = tmp_path / "m.jsonl"
+    manifest.write_text("\n".join(json.dumps(e) for e in entries), encoding="utf-8")
+
+    converter.manifest_to_bank(str(manifest), str(tmp_path / "bank"), 1.0, SAMPLE_RATE, 1)
+
+    sidecar = json.loads((tmp_path / "bank" / "room_0000" / "room_0000.json").read_text())
+    assert sidecar["measured_alignment"]["channels"] == [
+        {"channel": channel, "status": "aligned", "rejection_reasons": [],
+         "detected_onset_sample": 50, "shift_samples": 0}
+        for channel in (0, 1)
+    ]
+    bank = PreGeneratedRoomBank(str(tmp_path / "bank"), rir_algorithm="v2")
+    _, metadata, _ = bank.select_channel(bank.sample_scene(), "foreground")
+    assert metadata["direct_sample"] == 50

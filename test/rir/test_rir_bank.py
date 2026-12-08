@@ -325,3 +325,87 @@ def test_bank_uses_known_direct_arrival_for_drr_and_target_replay(tmp_path, meas
     resampled = augmentor.apply_rir(excitation, "direct", sr=8000, rir_id=full.detail.rir_id)
     assert resampled.detail.metadata["direct_sample"] == direct // 2
     assert full.detail.metadata["direct_sample"] == direct
+
+
+def test_v2_refuses_a_measured_foreground_channel_without_a_response_start(tmp_path):
+    folder = tmp_path / "room"
+    folder.mkdir()
+    channel_map = [
+        {"channel": 0, "label": "near_0", "distance_m": 0.5},
+        {"channel": 1, "label": "far_0", "distance_m": 3.0},
+    ]
+    metadata = {
+        "scene": {"origin": "real", "channel_map": channel_map},
+        "measured_alignment": {"channels": [
+            {"status": "rejected", "channel": 0, "detected_onset_sample": 20, "shift_samples": 0},
+        ]},
+    }
+    (folder / "metadata.json").write_text(json.dumps(metadata))
+    sf.write(folder / "rir_5ch.wav", np.eye(2, 1200, 100).T, 16000, subtype="FLOAT")
+
+    assert len(PreGeneratedRoomBank(str(tmp_path))) == 1
+    with pytest.raises(ValueError, match="no response start.*near_0"):
+        PreGeneratedRoomBank(str(tmp_path), rir_algorithm="v2")
+
+    # An interferer is unrelated speech, so only the foreground needs the start.
+    metadata["measured_alignment"]["channels"][0]["status"] = "aligned"
+    (folder / "metadata.json").write_text(json.dumps(metadata))
+    bank = PreGeneratedRoomBank(str(tmp_path), rir_algorithm="v2")
+    scene = bank.sample_scene()
+    assert bank.select_channel(scene, "foreground")[1]["direct_sample"] == 20
+    assert bank.select_channel(scene, "interferer")[1]["direct_sample"] is None
+
+
+def test_a_measured_channel_reports_the_gain_that_undoes_its_microphone_gain(tmp_path):
+    # One diffuse tail in the room's own time, heard by two microphones with
+    # unrelated gains; each file is cut 30 samples before its direct sound, the
+    # way measured corpora ship them.
+    sr, lead, mic_gains = 16000, 30, (0.02, 0.7)
+    arrivals = (40, 160)  # samples of flight, 0.86 m and 3.43 m at 343.2 m/s
+    time = np.arange(12000) / sr
+    tail = np.random.default_rng(0).standard_normal(time.size) * 10 ** (-3 * time / 0.4)
+    channels = []
+    for arrival, mic_gain in zip(arrivals, mic_gains):
+        response = 0.05 * tail
+        response[:arrival] = 0.0
+        response[arrival] = 40.0 / arrival
+        channels.append(mic_gain * response[arrival - lead : arrival - lead + 8000])
+    metadata = {
+        "scene": {"origin": "real", "channel_map": [
+            {"channel": i, "label": label, "distance_m": arrival * 343.2 / sr}
+            for i, (label, arrival) in enumerate(zip(("near_0", "far_0"), arrivals))
+        ]},
+        "measured_alignment": {"channels": [
+            {"status": "aligned", "channel": i, "detected_onset_sample": lead, "shift_samples": 0}
+            for i in range(2)
+        ]},
+    }
+    folder = tmp_path / "room"
+    folder.mkdir()
+    sf.write(folder / "rir_5ch.wav", np.stack(channels).T, sr, subtype="FLOAT")
+    (folder / "metadata.json").write_text(json.dumps(metadata))
+
+    def level_gains():
+        bank = PreGeneratedRoomBank(str(tmp_path))
+        scene = bank.sample_scene()
+        return [
+            bank.select_channel(scene, role)[1]["level_gain"]
+            for role in ("foreground", "interferer")
+        ]
+
+    near, far = level_gains()
+    assert near * mic_gains[0] == pytest.approx(far * mic_gains[1], rel=1e-4)
+
+    # Without a response start there is no emission time to count from.
+    metadata["measured_alignment"]["channels"][1]["status"] = "rejected"
+    (folder / "metadata.json").write_text(json.dumps(metadata))
+    assert level_gains() == [pytest.approx(near), None]
+
+    # A window no louder than the end of the file is noise, not the room, and
+    # a file that ends inside the window has nothing to measure.
+    metadata["measured_alignment"]["channels"][1]["status"] = "aligned"
+    (folder / "metadata.json").write_text(json.dumps(metadata))
+    floor = np.random.default_rng(1).standard_normal((8000, 2))
+    for unusable in (np.stack(channels).T + floor, np.stack(channels).T[:3000]):
+        sf.write(folder / "rir_5ch.wav", unusable, sr, subtype="FLOAT")
+        assert level_gains() == [None, None]
