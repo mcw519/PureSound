@@ -32,12 +32,11 @@ the RIR (`argmax`) and follow the historical `_apply_legacy_rir` path.
 **Level design.** Normalising by the peak removes the absolute `1/r` level a
 bank RIR carries on disk (inter-channel ratios are kept, since one scale is
 used for all channels). A reverberant source therefore does not get quieter
-with distance; the recipe sets levels explicitly through SNR/SIR, and near and
-far differ only by DRR, decay shape and spectral tilt. The voice-isolation
-`mix_mode` block builds on this: its `physical` mode sums the post-RIR sources
-without rescaling (so the ratio lands near 0 dB), and its `distance_level` mode
-puts the level cue back explicitly as `SIR = 20·log10(d_itf / d_fg)` plus
-jitter.
+with distance — a far channel, with its weak direct sound and long tail, comes
+out with more energy than a near one — and the recipe sets levels explicitly
+through SNR/SIR. The voice-isolation `mix_mode` block builds on this: its
+`physical` mode multiplies each interferer by the ratio of its peak to the
+foreground's, which puts every source back at its level in the scene.
 
 ## `compute_drr_db(rir, sample_rate, direct_window_ms=2.5, *, direct_index=None) -> float`
 

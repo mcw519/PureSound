@@ -60,7 +60,7 @@ what happens to the target:
 | `target_clipping` | target clipped to | effect |
 |---|---|---|
 | `mixture_level` (default) | the mixture's thresholds `[Q_min_q(noisy), Q_max_q(noisy)]` | a target quieter than the thresholds is unchanged |
-| `own_quantile` | `[Q_min_q(target), Q_max_q(target)]`, the same quantile levels on its own samples | the target is clipped as hard as the mixture whatever its level; what the shipped noise-suppression recipes use |
+| `own_quantile` | `[Q_min_q(target), Q_max_q(target)]`, the same quantile levels on its own samples | the target is clipped as hard as the mixture whatever its level, so in loud noise it is flattened where the mixture's thresholds never reach the speech; what the released dpcrn_mamba checkpoints were trained with |
 
 Either way the mixture is clipped identically and the branch draws the same
 numbers. This is the one nonlinearity the analogue path allows, and on a clipped
@@ -114,8 +114,11 @@ approximation.
   no bitrate knob.
 
 The codec is chosen from `codecs` with weights `prob_each` (uniformly when
-omitted). Encoder delay and framing change the length, so the decoded signal is
-truncated or zero-padded back to the input length.
+omitted). The delay the round trip leaves on the signal is cut off its front, so
+the mixture stays in step with the target, which never sees the codec: 22
+samples for g722 at its 16 kHz, none for libopus, whose Ogg stream records the
+pre-skip and the decoder drops it. The result is then cut or zero-padded back to
+the input length.
 
 ## Packet loss
 

@@ -11,7 +11,7 @@ Code: `puresound/task/ns.py` (the synthesis skeleton,
 `NoiseSuppressionDataset.__getitem__`), `puresound/task/voice_isolation.py`
 (near/far row types), `puresound/task/session_rows.py` (conversational rows),
 `puresound/task/overlap_gating.py`, `puresound/task/noise_stage.py`,
-`puresound/audio/noise.py` (`add_bg_noise`).
+`puresound/audio/noise.py` (`add_bg_noise`, `mix_at_sir`).
 
 ## Algorithm
 
@@ -27,7 +27,7 @@ then branches on the plan's flags:
 | `force_interferer` / `force_speech_interferers` | Interferer block fires without its probability draw |
 | `skip_whole_mix_reverb` | No whole-mixture RIR on this row |
 | `skip_overlap_gating` | The row brought its own turn script |
-| `speed_perturb_companions` | Speed perturbation also applies to `background_speech_reference` |
+| `media_interferers` | Written by the skeleton: which interferers are media playback, which overlap gating leaves playing (§3.1) |
 
 In voice isolation the order of decisions is **session row → real-near row →
 real-far row → synthetic target-absent**; each decision is guarded, so a
@@ -146,8 +146,8 @@ render the same talker twice; session rows supply those cases.
   device-chain draw on the identical finished mixture and collates it under
   `paired_view` (rows of at least `paired_view_min_seconds`).
 
-The plan sets `skip_overlap_gating`, `skip_whole_mix_reverb`,
-`force_speech_interferers` and `speed_perturb_companions`. An enabled session
+The plan sets `skip_overlap_gating`, `skip_whole_mix_reverb` and
+`force_speech_interferers`. An enabled session
 block is refused at config load together with `augmentation_speech.is_target:
 true` (the bystanders would become target) or an enabled
 `augmentation_row_initial_ambient` (the lead would mask speech the script says
@@ -183,7 +183,8 @@ playback) with probability `media_voice.prob`: a band limit from
 interferer's RIR — the device plays first, then the room carries the sound. The
 on-the-fly simulator places `media` sources against a wall
 ([room acoustics](room_acoustics.md) §8); a bank serves `media` from the same far
-pool as other interferers, so there only the colouring differs.
+pool as other interferers, so there only the colouring differs. A media source
+also plays through the overlap gating of §3.
 
 ### 3. Overlap gating
 
@@ -199,7 +200,12 @@ that produce different timing structures. Both run on the frame grid of the
 cheap energy VAD built from the `vad_label` block; without that block gating is
 disabled.
 
-#### 3.2 Per-frame Bernoulli (default)
+An interferer coloured as media (§2.2) goes through neither: a television does
+not wait for a pause or take a turn. It is handed back as it came and draws
+nothing, and on a row that has one all of the target's speech counts as
+overlapped.
+
+#### 3.2 Blocks (default)
 
 Each interferer draws an overlap regime with one roll against two cumulative
 thresholds:
@@ -211,12 +217,23 @@ roll < no_overlap_prob + high_overlap_prob    → p = U(high_overlap_range)
 otherwise                                     → p = U(mid_overlap_range)
 ```
 
-then is gated frame by frame:
+then talks in blocks, fully on or fully off in each:
 
 ```
-target-active frames:  on with probability p
-target-silent frames:  on with probability U(fill_on_silent_range)
+block length:              block_min_seconds + Exp(block_mean_seconds − block_min_seconds)
+block on the target's floor:   on with probability p
+block in a target pause:       on with probability U(fill_on_silent_range)
 ```
+
+The target's floor is its activity with every pause shorter than
+`block_min_seconds` closed up, so the gap between two words is not a slot for
+the interferer; a block never straddles the floor and a pause. One coin per
+block with exponential block lengths is a two-state on/off process: at rate `p`
+the interferer talks for `block_mean_seconds / (1 − p)` and pauses for
+`block_mean_seconds / p` on average. The defaults reproduce the conversational
+speech of ITU-T P.59 (talk-spurts of 1.004 s, pauses of 1.587 s, a talker
+active 38.5 % of the time) at that rate. While a block is on the interferer is
+at its full level (§4.1); the fades of §3.4 are the only partial gain.
 
 Three regimes spread a batch over the whole difficulty range, and interferers on
 one row draw independently, so one row can carry an easy and a hard interferer.
@@ -226,7 +243,8 @@ is a much narrower distribution. The target itself is not gated.
 
 Defaults: `no_overlap_prob` 0.25, `high_overlap_prob` 0.25,
 `mid_overlap_range` [0.1, 0.5], `high_overlap_range` [0.5, 1.0],
-`fill_on_silent_range` [0.3, 0.5].
+`fill_on_silent_range` [0.3, 0.5], `block_min_seconds` 0.2,
+`block_mean_seconds` 0.6.
 
 #### 3.3 Turn-taking
 
@@ -249,9 +267,13 @@ while pos < n_frames:
 * Near and far turn lengths have separate ranges (`turn_near_seconds` default
   [1.5, 3.0] s, `turn_far_seconds` [2.0, 4.5] s).
 * Boundaries pause or overlap with equal probability; with pauses only the model
-  would never see overlap at a turn boundary.
+  would never see overlap at a turn boundary. `turn_gap_seconds` defaults to
+  [0.1, 0.8] s and `turn_overlap_seconds` to [0.1, 1.0] s, around what Heldner &
+  Edlund (2010) measured at the speaker changes of the Spoken Dutch Corpus: 60 %
+  gaps (mean 0.42 s, median 0.32 s) and 40 % overlaps (mean 0.61 s, median
+  0.47 s).
 * `far_first_prob` (default 0.5) rows open on a far turn: a multi-second far
-  monologue with no preceding near anchor, which the Bernoulli fill cannot
+  monologue with no preceding near anchor, which the block fill cannot
   produce (it never gates the target) and which is the hardest opening for a
   streaming model.
 
@@ -275,8 +297,9 @@ regions the gain stays exactly 1; only the edges ramp, over `fade_samples`
 
 The realised value, not the drawn probability: frames where the target is active
 and at least one interferer's gate is open, divided by the target-active frames.
+A media interferer is open throughout, so a row with one reports 1.
 The turn-taking branch divides by the **gated** target activity, because the
-near talker is silent during far turns by construction. The Bernoulli branch
+near talker is silent during far turns by construction. The block branch
 cannot divide by zero (`apply` returns early on a target with no active frame);
 the turn-taking branch guards explicitly, since the near envelope can miss every
 active frame.
@@ -287,14 +310,17 @@ active frame.
 
 ```
 SIR ~ U(augmentation_speech.snr_range)
-noisy = fg + (rms(fg) / 10^(SIR/20)) · itf / rms(itf)
+noisy = fg + sqrt(P(fg₀) / P(itf₀)) · 10^(−SIR/20) · itf
 ```
 
-`add_bg_noise` normalises the summed interferer bus to unit RMS over the whole
-row and scales it against the foreground's whole-row RMS
-([level and dynamics](level_dynamics.md)). The level is set after gating, so a
-sparsely gated interferer is louder while it talks. This is the only mode in
-noise suppression and the fallback in voice isolation.
+`mix_at_sir` takes the level from the talkers before gating: `fg₀` is the
+foreground and `itf₀` the summed interferer bus as rendered, and `P` is the mean
+power of the frames within 40 dB of the loudest one (`vad.active_power`, the
+frame rule of the energy VAD). The SIR is the ratio of the two levels while
+each is talking; how much of the row gating, turn-taking or a short utterance
+leaves a talker does not move it
+([level and dynamics](level_dynamics.md)). This is the only mode in noise
+suppression and the fallback in voice isolation.
 
 #### 4.2 `mix_mode` (voice isolation)
 
@@ -303,20 +329,20 @@ weight (`_sample_mix_mode`; weights need not sum to 1):
 
 | Mode | Level relationship |
 |---|---|
-| `physical: true` | No relative rescale; signals summed as they are |
-| `distance_level: true` | SIR from the inverse-distance law on the row's geometry ([distance cues](distance_cues.md) §5) |
+| `physical: true` | Each interferer at the level its channel gives it relative to the foreground ([distance cues](distance_cues.md) §5) |
 | any other entry | SIR drawn from its own `sir_range` |
 
-**`physical` is not a `1/r` law.** Levels are already flattened upstream — the
-load-time RMS rescale and the per-source RIR peak normalisation
-([room acoustics](room_acoustics.md) §3.2) — so summing "naturally" lands near
-0 dB SIR regardless of distance. The realised SIR is computed and reported:
+**`physical` undoes the per-source RIR peak normalisation**
+([room acoustics](room_acoustics.md) §3.2), which on its own leaves a far
+talker louder than a near one. A row whose channels carry no common level scale
+falls back to the hard SIR. The realised SIR is reported in the terms of §4.1,
+with the interferer bus at its physical gains:
 
 ```
-realized_SIR = 10 · log10( Σ fg² / Σ itf² )
+realized_SIR = 10 · log10( P(fg₀) / P(itf₀) )
 ```
 
-A true distance level law needs `distance_level`. An enabled `mix_mode` in a
+An enabled `mix_mode` in a
 noise-suppression recipe is rejected at config load (and again by the dataset
 constructor).
 
@@ -329,8 +355,9 @@ geometric formula would produce a number that means nothing.
 
 #### 4.4 Session rows
 
-Session rows mix through `SessionRowBuilder.mix`: the same `add_bg_noise` at the
-session's own SIR draw (§1.5), then the forced capture floor on the mixture.
+Session rows mix through `SessionRowBuilder.mix`: the same `mix_at_sir` at the
+session's own SIR draw (§1.5), with the scripted user and bystander tracks as
+the talkers, then the forced capture floor on the mixture.
 
 ### 5. Residual echo
 
@@ -432,9 +459,9 @@ target would ask the model to reproduce it.
 |---|---|---|
 | `augmentation_speech` | `SpeechAugmentation` | `prob`, `add_n_cases`, `snr_range` (hard SIR, dB), `is_target` |
 | `augmentation_speech.media_voice` | `MediaVoiceConfig` | `prob`, `hp_cutoff_range`, `lp_cutoff_range` (Hz), `compress_power_range` |
-| `augmentation_speech.overlap_control` | `OverlapControlConfig` | Regime probabilities and ranges, `fill_on_silent_range`, `fade_samples`, `turn_taking_prob`, turn lengths, gap/overlap ranges, `far_first_prob` |
+| `augmentation_speech.overlap_control` | `OverlapControlConfig` | Regime probabilities and ranges, `fill_on_silent_range`, `fade_samples`, `block_min_seconds`, `block_mean_seconds`, `turn_taking_prob`, turn lengths, gap/overlap ranges, `far_first_prob` |
 | `augmentation_speech.echo_playback` | `EchoPlaybackConfig` | `prob`, `distance_range` (m), `erle_db_range` (dB) |
-| `augmentation_speech.mix_mode` | `MixModeConfig` / `MixModeEntry` | Mode list: `name`, `prob`, `physical`, `distance_level`, `sir_range`, `jitter_db` (voice isolation only) |
+| `augmentation_speech.mix_mode` | `MixModeConfig` / `MixModeEntry` | Mode list: `name`, `prob`, `physical`, `sir_range` (voice isolation only) |
 | `augmentation_target_absent` | `TargetAbsentAugmentation` | `prob`, `force_interferer` |
 | `augmentation_realfar` | `RealFarAugmentation` | `pool_manifest`, `prob`, `lone_far_prob`, `turn_taking_prob`, `stitch_to_length` |
 | `augmentation_realnear` | `RealNearAugmentation` | `pool_manifest`, `prob`, `turn_taking_prob`, `stitch_to_length` |
@@ -468,8 +495,9 @@ The full stage table, with every block's RNG behaviour, is in the
 
 ### RNG details
 
-* **Bernoulli regimes consume a variable number of draws.**
-  `_draw_overlap_rate` rolls once and only the two non-zero regimes draw a value.
+* **Block regimes consume a variable number of draws.**
+  `_draw_overlap_rate` rolls once and only the two non-zero regimes draw a value;
+  each block then draws its length and its coin.
   Swapping `no_overlap_prob` and `high_overlap_prob` therefore does not just
   reweight the distribution: the same seed produces different rows, because the
   downstream stream is shifted.
@@ -491,9 +519,9 @@ The full stage table, with every block's RNG behaviour, is in the
   whole-mixture reverb and the ambient lead (its timing matches the mixture) and
   before the device chain (labels are computed on clean speech; the target never
   carries noise).
-* `background_speech_reference` is a pre-speed snapshot except on session rows
-  (`speed_perturb_companions`); a per-frame label derived from it on a
-  speed-perturbed ordinary row is off by the speed factor.
+* `background_speech_reference` goes through the same speed change as the
+  mixture and the target, so `far_target` and the labels made from it stay in
+  step with the row.
 * The clipping guard divides mixture and target by the same factor when the
   mixture peak exceeds 1, keeping their ratio; `background_speech_reference` is
   not rescaled with them.

@@ -40,8 +40,10 @@ keep their file level.
 
 ## 2. SNR and SIR mixing
 
-Speech-to-noise (SNR) and foreground-to-interferer (SIR) mixing share one
-function, `noise.add_bg_noise(wav, noise, snr_list)`, and one derivation.
+Speech-to-noise (SNR) mixing and the echo residual go through
+`noise.add_bg_noise(wav, noise, snr_list)`. Foreground-to-interferer (SIR)
+mixing uses the same scale factor with the talkers' levels in place of the
+whole-row RMS (§2.3).
 
 ### 2.1 Scale factor
 
@@ -78,10 +80,11 @@ probability `prob / 4` and one clip otherwise
   density. Switching to active-speech RMS would move the effective SNR of every
   recipe, which is a change of distribution
   ([Engineering contract](engineering_contract.md)).
-- **SIR is defined after overlap gating.** Gating silences parts of each
-  interferer before mixing, so the SIR refers to the energy the interferer
-  actually produced; the more it is gated, the louder it is while it talks, for
-  the same nominal SIR.
+- **SIR is the talkers' level ratio.** `noise.mix_at_sir` replaces both RMS
+  values with the mean power of the active frames (`vad.active_power`), taken
+  on the foreground and on the interferer bus before overlap gating. A nominal
+  SIR is then the same level difference however much of the row either talker
+  fills ([Scene construction](scene_construction.md) §4.1).
 - **White-noise SNR is relative to the current mixture.** White noise is added
   after recorded noise, so its reference is the mixture including that noise.
 

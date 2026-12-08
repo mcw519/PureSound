@@ -105,14 +105,15 @@ peak at 1.0. **The level difference due to distance is removed.**
 
 Consequences:
 
-* Mixtures do not inherit the `1/r` level law; the relative loudness of near and
-  far talkers is set by the mixing stage ([scene construction](scene_construction.md) §4).
-* The surviving distance cues are DRR, decay shape and spectral tilt
-  ([distance cues](distance_cues.md)).
-* The `distance_level` mixing mode reinstates the level cue explicitly
-  ([distance cues](distance_cues.md) §5).
-* `mix_mode: physical` and every hard-SIR range in the recipes assume this
-  normalisation; changing it changes what all of them mean.
+* A convolved source does not carry its level in the room; the relative
+  loudness of near and far talkers is set by the mixing stage
+  ([scene construction](scene_construction.md) §4).
+* The distance cues that survive convolution are DRR, decay shape and spectral
+  tilt ([distance cues](distance_cues.md)).
+* `mix_mode: physical` puts the level back from the peak each channel was
+  divided by ([distance cues](distance_cues.md) §5).
+* Every hard-SIR range in the recipes assumes this normalisation; changing it
+  changes what all of them mean.
 
 #### 3.3 Propagation delay removal
 
@@ -312,7 +313,7 @@ to the available span — the closest achievable distance.
 Shell sampling is not spatially uniform (directions toward near walls are
 rejected more often). That is accepted because the realised distance is written
 into metadata and consumed downstream as ground truth (deterministic DRR
-contrast, `distance_level` mixing, the scalar labels); a wrong distance label is
+contrast, the scalar labels); a wrong distance label is
 worse than a placement bias.
 
 **Media wall placement.** `media` models a television or loudspeaker, usually

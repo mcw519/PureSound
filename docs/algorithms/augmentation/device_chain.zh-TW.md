@@ -55,7 +55,7 @@ H(near + far + noise) = H(near) + H(far) + H(noise)
 | `target_clipping` | 目標削在 | 效果 |
 |---|---|---|
 | `mixture_level`（預設） | 混音的門檻 `[Q_min_q(noisy), Q_max_q(noisy)]` | 比門檻安靜的目標不受影響 |
-| `own_quantile` | `[Q_min_q(target), Q_max_q(target)]`，同一組分位數水準、在自己的樣本上算 | 不論位準，目標都被削得和混音一樣重；出貨的降噪 recipe 用的是這個 |
+| `own_quantile` | `[Q_min_q(target), Q_max_q(target)]`，同一組分位數水準、在自己的樣本上算 | 不論位準，目標都被削得和混音一樣重，所以噪音大時，混音的門檻碰不到語音，目標卻被削平；已發布的 dpcrn_mamba checkpoint 是用這個訓練的 |
 
 兩種模式下混音的削法完全相同，分支抽的亂數也相同。這是類比路徑唯一允許的
 非線性；在被削波的列上，目標並不精確等於混音中的近場成分。voice isolation 的
@@ -99,8 +99,10 @@ if peak > 1:  noisy ← noisy / peak;  target ← target / peak
 - **g722** 是 ITU-T G.722 子頻帶 ADPCM，16 kHz、固定 64 kbit/s，沒有 bitrate
   可調。
 
-codec 依權重 `prob_each` 從 `codecs` 中選出（省略時均勻選擇）。encoder 延遲與
-frame 對齊會改變長度，因此解碼結果截短或補零回輸入長度。
+codec 依權重 `prob_each` 從 `codecs` 中選出（省略時均勻選擇）。來回轉換留在訊號上
+的延遲會從開頭切掉，混音才會與沒有經過 codec 的目標逐點對齊：g722 在它的 16 kHz 下是
+22 個取樣點；libopus 是零，因為 Ogg 串流記錄了 pre-skip，解碼器會自行丟掉。之後再
+截短或補零回輸入長度。
 
 ## 封包遺失
 

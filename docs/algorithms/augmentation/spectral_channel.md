@@ -163,8 +163,8 @@ The `sox_*` methods on `AudioEffectAugmentor` are named after the sox effect
 each one reproduces; none of them calls sox.
 
 - **`sox_speed_perturbed(wav, speed, sr)`** reinterprets the clip at
-  `sr · speed` and resamples to `sr` (`torchaudio.functional.resample`, default
-  filter). Duration scales by `1/speed` and pitch by `speed`, together:
+  `sr · speed` and resamples to `sr` with the corpus-load resampler
+  (`wav_resampling`, `sox` backend). Duration scales by `1/speed` and pitch by `speed`, together:
   `speed = 1.1` is 10 % faster and `12·log2(1.1) ≈ 1.65` semitones higher. This is
   the real covariation of speaking rate and pitch, not time stretching.
 - **`sox_pitch_perturbed(wav, shift_ratio, sr)`** shifts pitch by `shift_ratio`

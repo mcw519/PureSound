@@ -82,7 +82,7 @@ its own row types through the hooks named in the table):
 | 4 | foreground channel (source-level RIR: `full` for the mixture, the target window for the target) | `_prepare_foreground` | [Room acoustics](room_acoustics.md) |
 | 5 | interferers: sample, media coloring, per-source RIR | `_sample_interferers` | [Scene construction](scene_construction.md), [Spectral and channel effects](spectral_channel.md) |
 | 5a | inside the RIR draw, before caching: DRR contrast, then direct smear | `AudioEffectAugmentor.apply_rir` | [Distance cues](distance_cues.md) |
-| 6 | overlap gating (Bernoulli or turn taking), unless the plan skips it | `OverlapGating.apply` | [Scene construction](scene_construction.md) |
+| 6 | overlap gating (blocks or turn taking), unless the plan skips it | `OverlapGating.apply` | [Scene construction](scene_construction.md) |
 | 7 | foreground × interferer mix (hard SIR; `mix_mode` in VI) | `_mix_foreground_with_interferers` | [Scene construction](scene_construction.md) |
 | 8 | target-absent subtraction | `__getitem__` | [Scene construction](scene_construction.md) |
 | 9 | playback echo at an ERLE | `__getitem__` | [Scene construction](scene_construction.md) |

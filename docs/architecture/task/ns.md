@@ -155,8 +155,8 @@ subclasses extend it.
 | `force_speech_interferers` | the same, without consuming the probability draw |
 | `skip_whole_mix_reverb` | keep the whole-mix RIR off a row whose channel must stay as the foreground provided it |
 | `skip_overlap_gating` | for a row type that wrote its own turn script |
-| `speed_perturb_companions` | apply the speed change to the background-speech reference as well |
 | `speed_factor` | written by the skeleton: the speed actually applied, for mapping a pre-speed script onto the post-speed label grid |
+| `media_interferers` | written by the skeleton: which interferers are media playback, which overlap gating leaves playing |
 
 ## Class: `NoiseSuppressionCollateFunc`
 

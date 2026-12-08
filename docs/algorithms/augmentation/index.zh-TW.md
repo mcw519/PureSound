@@ -11,7 +11,7 @@ English: [index.md](index.md)
 | 頁面 | 內容 |
 | --- | --- |
 | [房間聲學](room_acoustics.zh-TW.md) | LTI 房間模型、`wav_apply_rir` 對訓練對的處理（截窗、峰值正規化、延遲對齊）、DRR，以及 RIR 來源（bank、模擬器、資料夾） |
-| [距離線索](distance_cues.zh-TW.md) | 哪些距離線索在合成後仍保留，以及操縱它們的 knob：DRR contrast、direct-arrival smear、`distance_level` 混音 |
+| [距離線索](distance_cues.zh-TW.md) | 哪些距離線索在合成後仍保留，以及操縱它們的 knob：DRR contrast、direct-arrival smear、`physical` 混音 |
 | [位準與動態](level_dynamics.zh-TW.md) | 位準度量、SNR/SIR 混音、峰值保護、增益與削波失真、淡入淡出、壓縮器 |
 | [頻譜與通道效果](spectral_channel.zh-TW.md) | Biquad、隨機換能器 IIR、重取樣 backend、speed 與 pitch、media coloring、`apply_linear` |
 | [裝置鏈](device_chain.zh-TW.md) | 收音與傳輸鏈：重取樣、換能器響應、HPF、增益與削波、壓縮、A/D 增益調度、codec、封包遺失 |
@@ -31,7 +31,7 @@ English: [index.md](index.md)
 3. 給前景通道：source-level RIR，混音用 `full`、目標用目標窗。
 4. 抽干擾者、為媒體聲源染色、各自給 RIR（DRR contrast 與 direct smear 在取 RIR
    時作用）。
-5. 控制干擾者與前景的重疊（Bernoulli 或 turn taking）。
+5. 控制干擾者與前景的重疊（區塊或 turn taking）。
 6. 以 SIR 混合前景與干擾者。
 7. target-absent 的 row 減去前景；加入殘餘播放回音。
 8. 套用配對的峰值保護，再做 speed perturbation。

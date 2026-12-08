@@ -92,13 +92,14 @@ RIR 的峰值正規化。自由場中直達聲峰值正比於 `1/d`：磁碟上 
 
 影響：
 
-* 混音不繼承 `1/r` 位準定律；近場與遠場語者的相對音量由混音階段決定
+* 卷積後的聲源不帶有它在房間裡的位準；近場與遠場語者的相對音量由混音階段決定
   （[場景構成](scene_construction.zh-TW.md) §4）。
-* 殘存的距離線索是 DRR、衰減尾形與頻譜傾斜（[距離線索](distance_cues.zh-TW.md)）。
-* `distance_level` 混音模式明確把位準線索加回來
+* 卷積後仍保留的距離線索是 DRR、衰減尾形與頻譜傾斜
+  （[距離線索](distance_cues.zh-TW.md)）。
+* `mix_mode: physical` 用每個通道被除掉的峰值把位準放回來
   （[距離線索](distance_cues.zh-TW.md) §5）。
-* `mix_mode: physical` 與 recipe 中所有 hard-SIR 範圍都以這個正規化為前提；
-  改動它，這些設定的意義全部跟著改變。
+* recipe 中所有 hard-SIR 範圍都以這個正規化為前提；改動它，這些設定的意義全部
+  跟著改變。
 
 #### 3.3 移除傳播延遲
 
@@ -264,7 +265,7 @@ generator 會拋錯。Sabine 假設擴散場，在低吸收時準確；高吸收
 
 球殼取樣在房內不是空間均勻的（朝向近牆的方向較常被拒絕）。這是可接受的，因為
 實現的距離會寫入 metadata，並被下游當作真值使用（deterministic DRR contrast、
-`distance_level` 混音、純量標籤）；距離標籤錯誤比擺位偏差更糟。
+純量標籤）；距離標籤錯誤比擺位偏差更糟。
 
 **media 貼牆放置**。`media` 代表電視或喇叭，通常靠牆擺放。階段一會把聲源貼到
 距 x 或 y 牆 `source_margin + U(0, media_wall_offset_max)` 之內。牆面鏡像因此

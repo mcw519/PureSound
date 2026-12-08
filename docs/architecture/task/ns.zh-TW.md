@@ -142,8 +142,8 @@ Task 在合成開始前做的 per-item 決定（dataclass）；task 子類別可
 | `force_speech_interferers` | 同上，但不消耗那次機率抽樣 |
 | `skip_whole_mix_reverb` | 通道必須維持前景提供的樣子時，不套 whole-mix RIR |
 | `skip_overlap_gating` | 給自己寫好 turn script 的 row type 用 |
-| `speed_perturb_companions` | speed 變化也套到背景語音 reference 上 |
 | `speed_factor` | 由骨架寫入：實際套用的速度，用來把 speed 前的 script 對應到 speed 後的 label 格點 |
+| `media_interferers` | 由骨架寫入：哪些干擾者是媒體播放，overlap gating 不會切它們 |
 
 ## Class: `NoiseSuppressionCollateFunc`
 

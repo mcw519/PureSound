@@ -27,11 +27,10 @@ RIR 參數拼作 `impaulse`）。
 保留既有 `_apply_legacy_rir` 行為。
 
 **位準設計。** 以峰值正規化會移除 bank RIR 在檔案上攜帶的絕對 `1/r` 位準（聲道間
-比例保留，因為所有聲道用同一個縮放）。殘響後的聲源因此不會隨距離變小聲；位準由
-recipe 透過 SNR/SIR 明確設定，近場與遠場只差在 DRR、衰減形狀與頻譜傾斜。
-voice-isolation 的 `mix_mode` 區塊以此為前提：它的 `physical` 模式不重新縮放、
-直接相加 RIR 後的聲源（比值因此接近 0 dB），`distance_level` 模式則以
-`SIR = 20·log10(d_itf / d_fg)` 加上抖動，明確放回位準線索。
+比例保留，因為所有聲道用同一個縮放）。殘響後的聲源因此不會隨距離變小聲——遠處
+通道直達聲弱、尾巴長，能量反而比近處通道大——位準由 recipe 透過 SNR/SIR 明確
+設定。voice-isolation 的 `mix_mode` 區塊以此為前提：它的 `physical` 模式把每個
+干擾者乘上它的峰值與前景峰值之比，讓每個聲源回到它在場景中的位準。
 
 ## `compute_drr_db(rir, sample_rate, direct_window_ms=2.5, *, direct_index=None) -> float`
 

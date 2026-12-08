@@ -48,14 +48,13 @@ Pool manifest 是 JSON Lines，每筆錄音一個物件：`wav_path`（必填）
 ### `mix_mode`
 
 `augmentation_speech.mix_mode.modes` 是一串 `MixModeEntry`（`name`、`prob`、
-`physical`、`distance_level`、`sir_range`、`jitter_db`）。每列依 `prob` 權重抽一個
+`physical`、`sir_range`）。每列依 `prob` 權重抽一個
 mode（權重不必加總為 1；空 list 代表 `physical`）。
 
-- **`physical`**：把套完 RIR 的訊號直接相加、不重新縮放。來源在載入時做了 RMS
-  正規化，每條 RIR 也逐通道做了峰值正規化，所以比例落在 0 dB 附近；留下來的距離
-  線索是 DRR、殘響尾巴形狀與頻譜傾斜，不是位準。
-- **`distance_level`**：把位準線索加回來：SIR = 20·log10(d_itf / d_fg) + jitter，
-  取自場景的實際幾何與最近的干擾者。任一距離未知時，該列退回基底的單一 SIR 抽樣。
+- **`physical`**：把每個干擾者放在它的通道相對於前景應有的位準。每條 RIR 在卷積時
+  逐通道做峰值正規化，單靠這一步會讓遠處語者比近處的大聲；這個 mode 把每個干擾者
+  乘上它通道的 `physical_gain` 與前景的之比。該列任一通道沒有這個值時（資料夾
+  RIR、沒有 source-level reverb、未校準的量測通道），該列退回基底的單一 SIR 抽樣。
 - 其他 mode 從自己的 `sir_range` 抽 SIR。
 
 Real-far 列不走 `mix_mode`、改用基底的 SIR 抽樣，因為模擬近場通道與真實遠場錄音之間
@@ -71,8 +70,12 @@ Real-far 列不走 `mix_mode`、改用基底的 SIR 抽樣，因為模擬近場�
 `strongest_interferer_drr`、`drr_gap`、`rt60`、`n_interferers`、
 `target_absent`、`target_present`、`has_background_speech`、`near_count`、
 `far_count`、`mix_mode`（`MIX_MODE_CODES` 的代碼：none 0、legacy 1、physical 2、
-moderate 3、counter_level 4、distance_level 5、session 6）、
+moderate 3、counter_level 4、session 6）、
 `realized_speech_sir`、`noise_snr`、`overlap_fraction`、`turn_taking`。
+
+`realized_speech_sir` 是前景與干擾者總和各自在說話時的位準比：overlap gating 之前
+兩者有聲 frame 功率的比值。抽 SIR 的 mode 回報的就是抽到的 SIR；`physical` 回報
+通道實際給出的比值。
 
 它們供輔助 head（例如 [`DistHeadRegressionLoss`](../../algorithms/losses/dist.zh-TW.md)）
 與評估分桶使用。啟用 session 區塊時，每一列——不論是否為 session 列——都會帶齊

@@ -6,12 +6,12 @@ Voice isolation keeps the near-field talker and suppresses the rest, so what a
 mixture reveals about source distance decides what the model can learn. This
 page lists the physical distance cues, states which ones the pipeline keeps and
 which it removes, and describes the three techniques that manipulate them: DRR
-contrast, direct-arrival smear and `distance_level` mixing.
+contrast, direct-arrival smear and `physical` mixing.
 
 Code: `AudioEffectAugmentor._apply_drr_contrast` / `_apply_direct_smear`
 (`puresound/audio/augmentation.py`), `smear_direct_arrival`
-(`puresound/audio/impulse_response.py`), `VoiceIsolationDataset._distance_level_sir`
-(`puresound/task/voice_isolation.py`).
+(`puresound/audio/impulse_response.py`), `AudioEffectAugmentor._with_physical_gain`,
+`VoiceIsolationDataset._physical_gains` (`puresound/task/voice_isolation.py`).
 
 ## Algorithm
 
@@ -25,13 +25,14 @@ p(d) ∝ 1/d      →      L(d) = L_ref − 20·log10(d / d_ref)
 
 6 dB per doubling of distance; 0.5 m against 3 m is `20·log10(6) ≈ 15.6 dB`.
 
-**Pipeline: removed.** Corpus utterances are RMS-rescaled at load to
-`dataset.gain_normalized_to` when a recipe sets it, and every source's RIR is
-peak-normalised on its own ([room acoustics](room_acoustics.md) §3.2), so the
-distance gain between sources is gone. Level is also the cue most contaminated
-in real recordings (vocal effort, mouth directivity, microphone gain); removing
-it stops the model from using "quiet means far" and makes it rely on channel
-properties. `distance_level` mixing (§5) puts it back on a share of rows.
+**Pipeline: removed at convolution, restored by `physical` mixing.** Corpus
+utterances are RMS-rescaled at load to `dataset.gain_normalized_to` when a
+recipe sets it, and every source's RIR is peak-normalised on its own
+([room acoustics](room_acoustics.md) §3.2). That does more than drop the
+distance gain: a far channel has a weak direct sound and a long tail, so after
+its peak is set to 1 it carries *more* energy than a near one. `physical`
+mixing (§5) undoes the normalisation on its share of rows; the other mix modes
+draw the SIR, so level never becomes a cue the model can trust alone.
 
 #### 1.2 Arrival time between sources
 
@@ -89,7 +90,7 @@ simulator has frequency-independent walls and no air absorption
 
 | Cue | Physical origin | Pipeline |
 |---|---|---|
-| Level | `p ∝ 1/d` | Removed (load-time RMS, per-source RIR peak normalisation); `distance_level` restores it |
+| Level | Direct `1/d²` plus a uniform reverberant field | Removed at convolution (per-source RIR peak normalisation); `physical` mixing restores it |
 | Arrival time between sources | `Δd / c` | Removed (per-source peak alignment) |
 | DRR | Direct `1/d²` against a uniform reverberant field | Kept; DRR contrast can widen it |
 | Direct-window fine timing | First-reflection path difference | Kept; direct smear can destroy it |
@@ -98,8 +99,10 @@ simulator has frequency-independent walls and no air absorption
 
 ### 2. Two kinds of intervention
 
-* **Amplify a cue** (DRR contrast, `distance_level`): make near and far more
-  separable in the training distribution than they are naturally.
+* **Amplify a cue** (DRR contrast): make near and far more separable in the
+  training distribution than they are naturally.
+* **Restore a cue** (`physical` mixing): give back what the pipeline's own
+  normalisation took away.
 * **Remove a cue** (direct smear): stop the model from relying on one cue, so it
   must use others where that cue is masked.
 
@@ -254,39 +257,48 @@ Applied right after DRR contrast and before the cache, for the same reason: the
 `early` target must be the near part of the smeared `full` mixture. Metadata
 records `direct_smear_ms`.
 
-### 5. `distance_level` mixing
+### 5. `physical` mixing
 
 #### 5.1 Operation
 
-Reinstate the level cue of §1.1 at the mixing stage from the scene geometry:
+Put each interferer back at the level its channel gives it relative to the
+foreground. `wav_apply_rir` divides channel `i` by its own peak `P_i`, so the
+gain taken away is `P_i` itself:
 
 ```
-SIR_dB = 20 · log10(d_itf / max(d_fg, 1e-3)) + U(jitter_db)
+g_i = (P_i · c_i) / (P_fg · c_fg)        mixture = fg + Σ g_i · itf_i
 ```
 
-`d_fg` is the foreground's realised distance and `d_itf` the distance of the
-**nearest** interferer. The foreground and the summed interferers are then
-mixed at that SIR with the same `add_bg_noise` mechanics as every hard-SIR row
-([level and dynamics](level_dynamics.md)).
+`c` is the channel's level calibration (§5.2). The foreground keeps its level,
+so only the ratio is applied. `P` is the peak of the impulse actually convolved,
+after DRR contrast and direct smear; `apply_rir` stores `P · c` in the channel's
+metadata as `physical_gain`.
 
-#### 5.2 Meaning of the terms
+#### 5.2 Where the common level scale comes from
 
-* `20·log10(d_itf / d_fg)` is the free-field amplitude ratio of two point sources
-  at the microphone: 0.5 m against 3 m gives about +15.6 dB.
-* **Nearest interferer**: under `1/r` it is the loudest and sets the effective
-  SIR; a mean distance would let several distant interferers raise the SIR and
-  understate the interference.
-* **`jitter_db`** (default `[-3, 3]` dB) stands in for what level depends on
-  besides distance — mouth directivity, vocal effort, head orientation,
-  microphone pattern. Without it SIR would be a deterministic function of
-  distance, a shortcut that real recordings do not offer.
+* **Rendered banks and the simulator**: `c = 1`. The channels of one scene come
+  out of one render on one amplitude scale (a peak-normalised bank applies one
+  gain to the whole item), so undoing the peak normalisation is all it takes.
+  A v1 scene also carries each talker's own level
+  (`power_db_spl_at_1m`, σ = 1.5 dB around the room's) and mouth directivity.
+* **Measured banks** (`origin: real`): every microphone has an unknown gain, so
+  file amplitude says nothing about one channel next to another. In a diffuse
+  field the energy a fixed time after the source *emits* is the same anywhere in
+  the room, so the loader sets `c = 1/√E`, with `E` the energy 80-200 ms after
+  emission (response start minus `d/c`). A channel has no calibration when its
+  start is not recorded, the window leaves the file, or the window is within
+  10 dB of the file's last window of that length.
+
+In a free field this reproduces the inverse distance law exactly. In a room the
+level falls more slowly than `1/d`, and stops falling beyond the critical
+distance where the reverberant field dominates.
 
 #### 5.3 Fallback
 
-When either distance is missing (folder RIRs, rows without source-level
-reverb), `_distance_level_sir` returns `None` and the row falls back to the
-hard-SIR draw from `augmentation_speech.snr_range`. The row still trains, without
-the level cue.
+When any channel of the row has no `physical_gain` (folder RIRs, rows without
+source-level reverb, an uncalibrated measured channel), the row falls back to
+the hard-SIR draw from `augmentation_speech.snr_range` and reports
+`mix_mode = legacy`.
 
 ## Engineering
 
@@ -296,20 +308,19 @@ the level cue.
 |---|---|---|
 | `augmentation_reverb.drr_contrast` | `DrrContrastConfig` | `AudioEffectAugmentor._apply_drr_contrast`, bank and simulator paths, before the cache |
 | `augmentation_reverb.direct_smear` | `DirectSmearConfig` | `AudioEffectAugmentor._apply_direct_smear`, same place |
-| `augmentation_speech.mix_mode.modes[].distance_level` | `MixModeEntry` | `VoiceIsolationDataset._distance_level_sir` |
+| `augmentation_speech.mix_mode.modes[].physical` | `MixModeEntry` | `VoiceIsolationDataset._physical_gains` |
 
 Both RIR knobs are off unless their block sets `used: true`. `mix_mode` exists
 only in the voice-isolation task; a mode entry combines `name`, `prob` and
-`distance_level: true`:
+either `physical: true` or a `sir_range`:
 
 ```yaml
 augmentation_speech:
   mix_mode:
     used: true
     modes:
-      - {name: physical,       prob: 0.4, physical: true}
-      - {name: distance_level, prob: 0.2, distance_level: true, jitter_db: [-3, 3]}
-      - {name: moderate,       prob: 0.4, sir_range: [-3, 6]}
+      - {name: physical, prob: 0.6, physical: true}
+      - {name: moderate, prob: 0.4, sir_range: [-5, 4]}
 ```
 
 Validation: deterministic DRR contrast requires `extra_db_per_decade`; random
@@ -326,13 +337,13 @@ must start above 0 ms (0 ms is a no-op already covered by `prob < 1`).
   `random`; the smear kernel uses the global `torch` stream (`generator` is
   available for an independent one, but the pipeline does not pass it).
   Deterministic DRR contrast draws nothing.
-* The `distance_level` jitter uses the `torch` stream, drawn after the mode
-  selection.
+* `physical` mixing draws nothing after the mode selection; its fallback draws
+  the hard SIR from the `torch` stream.
 
 ### Pitfalls
 
 * Folder RIRs carry no metadata: deterministic DRR contrast skips them and
-  `distance_level` falls back. Check the RIR source first when a knob seems to
+  `physical` mixing falls back. Check the RIR source first when a knob seems to
   do nothing.
 * Random DRR contrast ignores roles other than `foreground`, `interferer`,
   `media` and `echo`. The whole-mixture reverb uses role `source`, so random
@@ -340,7 +351,7 @@ must start above 0 ms (0 ms is a no-op already covered by `prob < 1`).
   when the channel has a distance.
 * Rows with real-far interferers (real-far rows, and real-near rows, which draw
   their interferers from the real-far pool) skip `mix_mode` entirely,
-  `distance_level` included: the level ratio between two differently recorded
+  `physical` included: the level ratio between two differently recorded
   and normalised signals has no physical meaning, so those rows use the hard
   SIR. Session rows use their own SIR draw
   ([scene construction](scene_construction.md) §4).
