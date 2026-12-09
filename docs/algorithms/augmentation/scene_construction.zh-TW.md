@@ -9,7 +9,7 @@ English version: [scene_construction.md](scene_construction.md)
 程式碼：`puresound/task/ns.py`（合成骨架，`NoiseSuppressionDataset.__getitem__`）、
 `puresound/task/voice_isolation.py`（近/遠場 row 類型）、
 `puresound/task/session_rows.py`（對話列）、`puresound/task/overlap_gating.py`、
-`puresound/task/noise_stage.py`、`puresound/audio/noise.py`（`add_bg_noise`）。
+`puresound/task/noise_stage.py`、`puresound/audio/noise.py`（`add_bg_noise`、`mix_at_sir`）。
 
 ## 演算法面
 
@@ -24,7 +24,7 @@ English version: [scene_construction.md](scene_construction.md)
 | `force_interferer` / `force_speech_interferers` | 干擾者區塊不擲機率直接觸發 |
 | `skip_whole_mix_reverb` | 這一列不卷整段混音 RIR |
 | `skip_overlap_gating` | 這一列自帶輪次腳本 |
-| `speed_perturb_companions` | 變速也套用在 `background_speech_reference` 上 |
+| `media_interferers` | 由骨架寫入：哪些干擾者是媒體播放，overlap gating 不會切它們（§3.1） |
 
 Voice isolation 的決策順序是 **session 列 → real-near 列 → real-far 列 → 合成
 target-absent**；每個決策都有防護，關閉的區塊不抽任何值。
@@ -119,8 +119,8 @@ RIR 等於把錄音放進第二個房間。real-far 池有載入時，干擾者�
   chain 與噪音抽樣；`paired_view_prob` 則對完全相同的已完成混音再跑一次 device
   chain，收在 `paired_view` 下（列長至少 `paired_view_min_seconds`）。
 
-Plan 會設定 `skip_overlap_gating`、`skip_whole_mix_reverb`、
-`force_speech_interferers` 與 `speed_perturb_companions`。啟用的 session 區塊若與
+Plan 會設定 `skip_overlap_gating`、`skip_whole_mix_reverb` 與
+`force_speech_interferers`。啟用的 session 區塊若與
 `augmentation_speech.is_target: true`（旁人會變成目標）或啟用的
 `augmentation_row_initial_ambient`（開頭段會遮掉腳本宣稱存在的語音）同時出現，
 會在載入 config 時被拒絕。
@@ -149,7 +149,7 @@ Real-near 與 real-far 區塊各有選用的 `turn_taking_prob`，只對自己�
 整形，並還原 RMS（[頻譜與通道效應](spectral_channel.zh-TW.md)）。上色在該干擾者的
 RIR 之前——先由裝置播放，再由房間傳遞。On-the-fly 模擬器會把 `media` 聲源貼牆放置
 （[房間聲學](room_acoustics.zh-TW.md) §8）；bank 則從與其他干擾者相同的遠場池提供
-`media` 通道，差別只剩上色。
+`media` 通道，差別只剩上色。媒體聲源也不經過 §3 的 overlap gating，整段播放。
 
 ### 3. Overlap gating
 
@@ -163,7 +163,10 @@ RIR 之前——先由裝置播放，再由房間傳遞。On-the-fly 模擬器�
 的機制。兩者都在由 `vad_label` 區塊建立的廉價 energy VAD 幀網格上運作；沒有該區塊
 時 gating 停用。
 
-#### 3.2 逐幀 Bernoulli（預設）
+被上色成媒體的干擾者（§2.2）兩種機制都不經過：電視不會等人停頓，也不會輪流說話。
+它原樣交回、不抽任何亂數；有媒體干擾者的列，目標的語音全部算作被重疊。
+
+#### 3.2 區塊（預設）
 
 每個干擾者用一次擲骰對兩個累積門檻抽 overlap regime：
 
@@ -174,12 +177,21 @@ roll < no_overlap_prob + high_overlap_prob    → p = U(high_overlap_range)
 否則                                           → p = U(mid_overlap_range)
 ```
 
-再逐幀 gate：
+之後以區塊為單位說話，每個區塊內全開或全關：
 
 ```
-目標活動幀：以機率 p 開啟
-目標靜音幀：以機率 U(fill_on_silent_range) 開啟
+區塊長度：            block_min_seconds + Exp(block_mean_seconds − block_min_seconds)
+目標發言中的區塊：    以機率 p 開啟
+目標停頓中的區塊：    以機率 U(fill_on_silent_range) 開啟
 ```
+
+「目標發言中」指目標的活動，並把短於 `block_min_seconds` 的停頓補起來，所以兩個字
+之間的空隙不是干擾者的插話位置；一個區塊不會同時跨在發言與停頓上。每個區塊擲一次、
+區塊長度為指數分佈，等同於二狀態的開/關過程：比率為 `p` 時，干擾者平均說
+`block_mean_seconds / (1 − p)`、停 `block_mean_seconds / p`。預設值在 ITU-T P.59
+的活動率下重現該建議書的對話語音統計（talk-spurt 1.004 s、pause 1.587 s、說話者
+38.5 % 的時間在說話）。區塊開啟時干擾者是完整位準（§4.1）；只有 §3.4 的淡入淡出是
+部分增益。
 
 三個 regime 讓一個 batch 涵蓋整個難度範圍；同一列的干擾者各自抽樣，因此一列可以
 同時有容易與困難的干擾者。靜音幀另設比例，是因為真實干擾者會在目標停頓時繼續
@@ -187,7 +199,8 @@ roll < no_overlap_prob + high_overlap_prob    → p = U(high_overlap_range)
 
 預設值：`no_overlap_prob` 0.25、`high_overlap_prob` 0.25、
 `mid_overlap_range` [0.1, 0.5]、`high_overlap_range` [0.5, 1.0]、
-`fill_on_silent_range` [0.3, 0.5]。
+`fill_on_silent_range` [0.3, 0.5]、`block_min_seconds` 0.2、
+`block_mean_seconds` 0.6。
 
 #### 3.3 Turn-taking
 
@@ -209,8 +222,11 @@ while pos < n_frames:
 * 近場與遠場輪長各有範圍（`turn_near_seconds` 預設 [1.5, 3.0] s、
   `turn_far_seconds` [2.0, 4.5] s）。
 * 交界以相同機率停頓或重疊；只有停頓的話，模型永遠看不到輪次交界的重疊。
+  `turn_gap_seconds` 預設 [0.1, 0.8] s、`turn_overlap_seconds` 預設 [0.1, 1.0] s，
+  取自 Heldner & Edlund (2010) 在 Spoken Dutch Corpus 換手處的量測：60 % 是間隔
+  （平均 0.42 s、中位數 0.32 s），40 % 是重疊（平均 0.61 s、中位數 0.47 s）。
 * `far_first_prob`（預設 0.5）比例的列以遠場輪開場：數秒的遠場獨白、前面沒有任何
-  近場錨，這是 Bernoulli 填充造不出的形狀（它從不 gate 目標），也是 streaming 模型
+  近場錨，這是區塊填充造不出的形狀（它從不 gate 目標），也是 streaming 模型
   最困難的開局。
 
 Turn-taking 是唯一會 gate 目標的機制。同一條近場包絡同時套在 `target`（標籤來源）
@@ -228,8 +244,8 @@ Turn-taking 是唯一會 gate 目標的機制。同一條近場包絡同時套�
 #### 3.5 回報的 `overlap_fraction`
 
 回報實現值而非抽樣的機率：目標活動且至少一個干擾者的 gate 開啟的幀數，除以目標
-活動幀數。Turn-taking 分支的分母是 **gate 後**的目標活動，因為近場語者在遠場輪中
-依構造是靜音的。Bernoulli 分支不會除以零（目標沒有任何活動幀時 `apply` 已提前
+活動幀數。媒體干擾者全程開啟，所以有它的列回報 1。Turn-taking 分支的分母是 **gate 後**的目標活動，因為近場語者在遠場輪中
+依構造是靜音的。區塊分支不會除以零（目標沒有任何活動幀時 `apply` 已提前
 返回）；turn-taking 分支則明確防護，因為近場包絡可能錯過所有活動幀。
 
 ### 4. 前景與干擾者的混音
@@ -238,13 +254,15 @@ Turn-taking 是唯一會 gate 目標的機制。同一條近場包絡同時套�
 
 ```
 SIR ~ U(augmentation_speech.snr_range)
-noisy = fg + (rms(fg) / 10^(SIR/20)) · itf / rms(itf)
+noisy = fg + sqrt(P(fg₀) / P(itf₀)) · 10^(−SIR/20) · itf
 ```
 
-`add_bg_noise` 把干擾者匯流排在整列上正規化為單位 RMS，再對前景的整列 RMS 縮放
-（[位準與動態](level_dynamics.zh-TW.md)）。位準在 gating 之後才設定，因此 gate 得
-很稀疏的干擾者在說話時會比較大聲。這是 noise suppression 唯一的模式，也是 voice
-isolation 的 fallback。
+`mix_at_sir` 的位準取自 gating 之前的說話者：`fg₀` 是渲染後的前景，`itf₀` 是加總
+後的干擾者匯流排，`P` 是與最大聲 frame 相差 40 dB 以內的 frame 的平均功率
+（`vad.active_power`，與能量 VAD 相同的 frame 規則）。SIR 是兩者各自在說話時的
+位準比；gating、turn-taking 或過短的語音讓說話者占了列的多少，都不會改變它
+（[位準與動態](level_dynamics.zh-TW.md)）。這是 noise suppression 唯一的模式，也是
+voice isolation 的 fallback。
 
 #### 4.2 `mix_mode`（voice isolation）
 
@@ -253,19 +271,19 @@ isolation 的 fallback。
 
 | 模式 | 位準關係 |
 |---|---|
-| `physical: true` | 不做相對縮放，直接相加 |
-| `distance_level: true` | 依該列幾何以反距離定律決定 SIR（[距離線索](distance_cues.zh-TW.md) §5） |
+| `physical: true` | 每個干擾者放在它的通道相對於前景應有的位準（[距離線索](distance_cues.zh-TW.md) §5） |
 | 其他條目 | 從自己的 `sir_range` 抽 SIR |
 
-**`physical` 不是 `1/r` 定律**。位準在上游已被拉平——載入時的 RMS 縮放與逐聲源的
-RIR 峰值正規化（[房間聲學](room_acoustics.zh-TW.md) §3.2）——因此「自然」相加的
-結果 SIR 接近 0 dB，與距離無關。實現的 SIR 會被計算並回報：
+**`physical` 還原逐聲源的 RIR 峰值正規化**
+（[房間聲學](room_acoustics.zh-TW.md) §3.2）；只做正規化會讓遠處語者比近處的
+大聲。通道之間沒有共同位準尺度的列退回 hard SIR。實現的 SIR 以 §4.1 的定義回報，
+干擾者匯流排取套用物理增益後的結果：
 
 ```
-realized_SIR = 10 · log10( Σ fg² / Σ itf² )
+realized_SIR = 10 · log10( P(fg₀) / P(itf₀) )
 ```
 
-真正的距離位準定律需要 `distance_level`。Noise-suppression recipe 中啟用的
+Noise-suppression recipe 中啟用的
 `mix_mode` 會在載入 config 時被拒絕（dataset 建構子也會再檢查一次）。
 
 #### 4.3 跳過 `mix_mode` 的列
@@ -276,8 +294,9 @@ realized_SIR = 10 · log10( Σ fg² / Σ itf² )
 
 #### 4.4 Session 列
 
-Session 列經由 `SessionRowBuilder.mix` 混音：同樣是 `add_bg_noise`，但使用 session
-自己抽的 SIR（§1.5），之後在混音上加上強制的收音底噪。
+Session 列經由 `SessionRowBuilder.mix` 混音：同樣是 `mix_at_sir`，使用 session
+自己抽的 SIR（§1.5），以腳本排好的使用者與旁人音軌作為說話者，之後在混音上加上
+強制的收音底噪。
 
 ### 5. 回聲殘餘
 
@@ -362,9 +381,9 @@ SNR 相對式的來源無法表達這件事。它以 `absolute_floor.prob` 觸�
 |---|---|---|
 | `augmentation_speech` | `SpeechAugmentation` | `prob`、`add_n_cases`、`snr_range`（hard SIR，dB）、`is_target` |
 | `augmentation_speech.media_voice` | `MediaVoiceConfig` | `prob`、`hp_cutoff_range`、`lp_cutoff_range`（Hz）、`compress_power_range` |
-| `augmentation_speech.overlap_control` | `OverlapControlConfig` | regime 機率與範圍、`fill_on_silent_range`、`fade_samples`、`turn_taking_prob`、輪長、gap/overlap 範圍、`far_first_prob` |
+| `augmentation_speech.overlap_control` | `OverlapControlConfig` | regime 機率與範圍、`fill_on_silent_range`、`fade_samples`、`block_min_seconds`、`block_mean_seconds`、`turn_taking_prob`、輪長、gap/overlap 範圍、`far_first_prob` |
 | `augmentation_speech.echo_playback` | `EchoPlaybackConfig` | `prob`、`distance_range`（m）、`erle_db_range`（dB） |
-| `augmentation_speech.mix_mode` | `MixModeConfig` / `MixModeEntry` | 模式清單：`name`、`prob`、`physical`、`distance_level`、`sir_range`、`jitter_db`（僅 voice isolation） |
+| `augmentation_speech.mix_mode` | `MixModeConfig` / `MixModeEntry` | 模式清單：`name`、`prob`、`physical`、`sir_range`（僅 voice isolation） |
 | `augmentation_target_absent` | `TargetAbsentAugmentation` | `prob`、`force_interferer` |
 | `augmentation_realfar` | `RealFarAugmentation` | `pool_manifest`、`prob`、`lone_far_prob`、`turn_taking_prob`、`stitch_to_length` |
 | `augmentation_realnear` | `RealNearAugmentation` | `pool_manifest`、`prob`、`turn_taking_prob`、`stitch_to_length` |
@@ -396,8 +415,8 @@ Real 列與 session 區塊只存在於 voice-isolation 的 recipe schema；confi
 
 ### RNG 細節
 
-* **Bernoulli regime 的抽樣次數依 regime 而異**。`_draw_overlap_rate` 擲一次選
-  regime，只有兩個非零 regime 會再抽一個值。因此交換 `no_overlap_prob` 與
+* **區塊 regime 的抽樣次數依 regime 而異**。`_draw_overlap_rate` 擲一次選
+  regime，只有兩個非零 regime 會再抽一個值；之後每個區塊各抽一次長度與一次硬幣。因此交換 `no_overlap_prob` 與
   `high_overlap_prob` 不只是重新加權分佈：同一個 seed 會產生不同的列，因為下游的
   流已經錯位。
 * **沒有 gate 任何東西的列不抽任何值**：gating 關閉、沒有 VAD 區塊、沒有干擾者、
@@ -413,8 +432,8 @@ Real 列與 session 區塊只存在於 voice-isolation 的 recipe schema；confi
   都是目標）。它與 voice isolation 的每個近/遠機制相矛盾，不要併用。
 * VAD 參照是在變速、整段混音 reverb 與開頭環境段之後（時間與混音一致）、device
   chain 之前（標籤在乾淨語音上計算；目標從不帶噪音）對目標做的快照。
-* 除了 session 列（`speed_perturb_companions`）之外，`background_speech_reference`
-  是變速前的快照；在有變速的一般列上，由它推得的逐幀標籤會差一個變速倍率。
+* `background_speech_reference` 與混音、目標經過同一次變速，所以 `far_target` 與
+  由它推得的標籤和這一列逐點對齊。
 * 混音峰值超過 1 時，防削波以同一係數同時除混音與目標，保持兩者比例；
   `background_speech_reference` 不會跟著縮放。
 * `far_target`（縮放後的干擾者匯流排）沒有任何 loss 使用；它是遠場語音洩漏的評估

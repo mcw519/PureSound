@@ -14,7 +14,7 @@ English version: [`index.md`](index.md)
 | [task.sampler](sampler.zh-TW.md) | active | speaker batch sampler：seeded validation、length schedule、epoch keys、來源權重 |
 | task.device_chain | active | 套在完成混音上的收音與傳輸鏈（SRC、IIR、HPF、volume、compressor、A/D、codec、packet loss）；見 [Device chain](../../algorithms/augmentation/device_chain.zh-TW.md) |
 | task.noise_stage | active | 非語音來源：依 SNR 的錄製噪音、白噪音、絕對位準的收音底噪；見 [Scene construction](../../algorithms/augmentation/scene_construction.zh-TW.md) |
-| task.overlap_gating | active | 誰在何時說話：逐 frame Bernoulli 重疊或對話式 turn-taking；見 [Scene construction](../../algorithms/augmentation/scene_construction.zh-TW.md) |
+| task.overlap_gating | active | 誰在何時說話：以成段的說話與停頓控制重疊，或對話式 turn-taking；見 [Scene construction](../../algorithms/augmentation/scene_construction.zh-TW.md) |
 | task.paired_views | active | 對同一個混音再抽一次裝置鏈，以及保留來源對應的 collation |
 | task.session_rows | active | 以 script 排出的多輪 session 列，帶逐 frame 與逐 turn 的身分 labels |
 | task.trace | active | 為 web 管線檢視器逐階段被動記錄合成的一列；見 [task.ns](ns.zh-TW.md#追蹤一列) |

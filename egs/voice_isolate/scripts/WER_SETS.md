@@ -10,7 +10,7 @@ a single set hides the split.
 | `indomain_wer_set/` | synthetic, training bank | in-domain | sanity: does the model help where it was trained |
 | `wer_set_moderate_test/` | synthetic, held-out rooms | RT60 0.20–0.65, p50 0.44 | **the primary WER gate** |
 | `but_wer_set_office/` | **measured** (BUT ReverbDB) | RT30 0.56–0.69 | measured-RIR monitor |
-| `but_wer_set/` | **measured** | RT60 1.15–1.84, p50 1.48 | extreme-reverb monitor, well past training |
+| `but_wer_set/` | **measured** | corpus `RelRT60` 1.15–1.84, p50 1.48; T20 of the same rooms 0.45–2.13 | extreme-reverb monitor, well past training |
 
 ## Read the interval, not the point estimate
 
@@ -26,7 +26,10 @@ a monitor.
 together, so we cannot yet say whether BUT-OFFICE collapses because RT is higher or because
 its impulse responses are measured. The missing cell is a measured-RIR set at RT60 0.2–0.45
 (or a synthetic one at 0.56–0.69); build it before concluding anything about measured
-acoustics from these numbers.
+acoustics from these numbers. `but_wer_set` does not settle it either: its label is the
+corpus `RelRT60`, which reads the noise floor of the four small rooms as decay (their T20 is
+0.45–0.68 s), and a fifth of the near channels in its bank peak more than
+2.5 ms after their first arrival, so the foreground is not always a line-of-sight talker.
 
 Foreground is LibriTTS test-clean, so the reference transcript is ground truth rather than
 another model's guess. Interferers are other LibriTTS speakers on the same room's far

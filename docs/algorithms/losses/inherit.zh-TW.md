@@ -108,6 +108,6 @@ loss_func:
 - **`B` 需要能量。** 只有噪音或靜音的前綴會讓 hinge 輕易滿足，因此有
   `pre_energy_window_db` 的納入規則。
 - **用哪個參考。** `consistency_noise` 由變速擾動之後的最終波形建立，而起音前的幀中
-  使用者依構造是靜音的，所以它就是干擾者加噪音。變速前的 `background_vad_target` 只用
-  在 row 層級的 1 s 計數，幾個百分比的時間誤差翻不動它。
+  使用者依構造是靜音的，所以它就是干擾者加噪音。`background_vad_target` 只用在 row
+  層級的 1 s 計數。
 - **沒有參數。** 這個 loss 既不改變 checkpoint 佈局，也不影響 streaming export。

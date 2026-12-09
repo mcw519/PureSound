@@ -9,12 +9,12 @@ anywhere in the row.
 
 Two ways to break that up, and they are not variants of each other:
 
-* **Per-frame Bernoulli.** Each interferer draws its own overlap regime (none /
-  mid / high) and is gated frame by frame, so one row can carry an easy
-  interferer and a hard one at once. This is the default and it produces the
-  spread.
+* **Blocks.** Each interferer draws its own overlap regime (none / mid /
+  high) and talks in stretches of a few hundred milliseconds to a few seconds,
+  fully on or fully off, so one row can carry an easy interferer and a hard
+  one at once. This is the default and it produces the spread.
 * **Turn-taking.** Near and far alternate in long conversational blocks, and
-  half the rows open on a *far* turn. That is the one shape the Bernoulli fill
+  half the rows open on a *far* turn. That is the one shape the block fill
   can never produce -- a multi-second far monologue with no preceding near
   anchor -- and it is the regime where a model most readily lets real far
   speech through untouched.
@@ -33,11 +33,15 @@ seeing exactly what it saw before.
 **In turn-taking the target's label and the target's contribution to the mixture
 are gated by the same envelope.** Gate one without the other and the row claims
 the near speaker was talking during frames where the mixture has silence.
+
+**Playback is not a talker.** A television or a loudspeaker does not wait for a
+pause or take a turn, so an interferer the row marks as playing through is
+handed back as it came, in both regimes, and draws nothing.
 """
 
 from __future__ import annotations
 
-from typing import NamedTuple, Optional
+from typing import NamedTuple, Optional, Sequence
 
 import torch
 
@@ -57,6 +61,12 @@ class GatingResult(NamedTuple):
     interferers: list
     overlap_fraction: float
     turn_taking: float
+
+
+def _runs(mask: torch.Tensor) -> list:
+    """(value, length) of each constant stretch of a boolean frame mask."""
+    values, counts = torch.unique_consecutive(mask, return_counts=True)
+    return list(zip(values.tolist(), counts.tolist()))
 
 
 class _Envelope:
@@ -124,6 +134,7 @@ class OverlapGating:
         target_mix: Optional[torch.Tensor] = None,
         allow_turn_taking: bool = True,
         turn_taking_prob: Optional[float] = None,
+        plays_through: Sequence[bool] = (),
     ) -> GatingResult:
         """Gate interferer activity, and in turn-taking mode the target too.
 
@@ -136,10 +147,14 @@ class OverlapGating:
         types that want more far-solo stretches ask for them here rather than in
         the config, which keeps every row type that does not override it
         bit-identical.
+
+        ``plays_through`` marks, interferer by interferer, the playback sources
+        no gate touches; left empty, every interferer is a talker.
         """
         untouched = GatingResult(target, target_mix, interferers, float("nan"), 0.0)
         if not self.enabled or not interferers:
             return untouched
+        plays_through = tuple(plays_through) or (False,) * len(interferers)
 
         target_wav = target.squeeze(0) if target.dim() == 2 else target
         target_active = self.vad_labeler(target_wav, sample_rate=sr).bool()
@@ -155,16 +170,16 @@ class OverlapGating:
         )
         if allow_turn_taking and prob > 0.0 and torch.rand(1).item() < prob:
             return self._turn_taking(
-                target, target_mix, interferers, target_active, sr, envelope
+                target, target_mix, interferers, plays_through, target_active, sr, envelope
             )
-        return self._bernoulli(
-            target, target_mix, interferers, target_active, envelope
+        return self._blocks(
+            target, target_mix, interferers, plays_through, target_active, sr, envelope
         )
 
     # ------------------------------------------------------------------ #
 
     def _turn_taking(
-        self, target, target_mix, interferers, target_active, sr, envelope
+        self, target, target_mix, interferers, plays_through, target_active, sr, envelope
     ) -> GatingResult:
         """Long alternating blocks: near speaks, then far, then near."""
         n_frames = target_active.shape[0]
@@ -172,15 +187,19 @@ class OverlapGating:
         target = envelope.gate(target, near_mask)
         if target_mix is not None:
             target_mix = envelope.gate(target_mix, near_mask)
-        gated = [envelope.gate(interferer, far_mask) for interferer in interferers]
+        gated = [
+            interferer if through else envelope.gate(interferer, far_mask)
+            for interferer, through in zip(interferers, plays_through)
+        ]
 
         # Against the target's *gated* activity, not its original: the near
         # speaker is silent through the far turns by construction, and counting
         # those frames as target-active would report overlap that is not there.
         active_gated = target_active & near_mask
         active = int(active_gated.sum().item())
+        covered = torch.ones_like(far_mask) if any(plays_through) else far_mask
         overlap = (
-            float(int((far_mask & active_gated).sum().item()) / active)
+            float(int((covered & active_gated).sum().item()) / active)
             if active > 0
             else 0.0
         )
@@ -227,18 +246,23 @@ class OverlapGating:
 
     # ------------------------------------------------------------------ #
 
-    def _bernoulli(
-        self, target, target_mix, interferers, target_active, envelope
+    def _blocks(
+        self, target, target_mix, interferers, plays_through, target_active, sr, envelope
     ) -> GatingResult:
-        """Per-frame coin flips, at a different rate per interferer.
+        """Each interferer talks in stretches, at its own rate.
 
         The target is not gated here -- only who talks *over* it changes.
         """
         cfg = self.config
-        n_frames = target_active.shape[0]
+        fps = float(sr) / float(envelope.hop)
+        floor = self._target_floor(target_active, fps)
         gated = []
-        union_wanted = torch.zeros(n_frames, dtype=torch.bool)
-        for interferer in interferers:
+        union_wanted = torch.zeros_like(target_active)
+        for interferer, through in zip(interferers, plays_through):
+            if through:
+                union_wanted |= True
+                gated.append(interferer)
+                continue
             overlap_p = self._draw_overlap_rate()
             # A separate, usually higher rate for the target's silences: an
             # interferer that only ever speaks *during* the target is a much
@@ -249,12 +273,9 @@ class OverlapGating:
                     float(cfg.fill_on_silent_range[1]),
                 )
             )
-            wanted = torch.zeros(n_frames)
-            draws = torch.rand(n_frames)
-            wanted[target_active] = (draws[target_active] < overlap_p).float()
-            wanted[~target_active] = (draws[~target_active] < fill_p).float()
-            union_wanted |= wanted.bool()
-            gated.append(envelope.gate(interferer, wanted.bool()))
+            wanted = self._draw_blocks(floor, overlap_p, fill_p, fps)
+            union_wanted |= wanted
+            gated.append(envelope.gate(interferer, wanted))
 
         # `apply` already returned on a silent target, so this cannot divide by
         # zero -- unlike the turn-taking branch, where the near envelope can
@@ -262,6 +283,50 @@ class OverlapGating:
         active = int(target_active.sum().item())
         overlap = float(int((union_wanted & target_active).sum().item()) / active)
         return GatingResult(target, target_mix, gated, overlap, 0.0)
+
+    def _target_floor(self, target_active: torch.Tensor, fps: float) -> torch.Tensor:
+        """The frames in which the target holds the floor: its activity, with
+        every pause too short for a block closed up. Nobody takes the floor in
+        the gap between two words."""
+        shortest = self._shortest_block(fps)
+        floor = target_active.clone()
+        pos = 0
+        for holds, count in _runs(target_active):
+            if not holds and count < shortest:
+                floor[pos : pos + count] = True
+            pos += count
+        return floor
+
+    def _draw_blocks(
+        self, floor: torch.Tensor, overlap_p: float, fill_p: float, fps: float
+    ) -> torch.Tensor:
+        """One coin per block: the interferer is fully on or fully off in it.
+
+        A block lies inside one stretch of the target's floor or one of its
+        pauses, so the coin's rate is the stretch's. Its length is
+        ``block_min_seconds`` plus an exponential, the on/off pattern of
+        conversational speech (ITU-T P.59): at rate ``p`` the interferer talks
+        for ``block_mean_seconds / (1 - p)`` and pauses for
+        ``block_mean_seconds / p`` on average.
+        """
+        cfg = self.config
+        shortest = self._shortest_block(fps)
+        extra = (float(cfg.block_mean_seconds) - float(cfg.block_min_seconds)) * fps
+        wanted = torch.zeros_like(floor)
+        pos = 0
+        for holds, count in _runs(floor):
+            rate = overlap_p if holds else fill_p
+            end = pos + count
+            while pos < end:
+                stop = pos + shortest + int(torch.empty(1).exponential_().item() * extra)
+                if end - stop < shortest:  # no room left for another block
+                    stop = end
+                wanted[pos:stop] = torch.rand(1).item() < rate
+                pos = stop
+        return wanted
+
+    def _shortest_block(self, fps: float) -> int:
+        return max(1, int(round(float(self.config.block_min_seconds) * fps)))
 
     def _draw_overlap_rate(self) -> float:
         """One of three regimes, so a batch spans the whole spread.

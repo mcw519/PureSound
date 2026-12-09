@@ -142,7 +142,7 @@ b = [1, r2, r3]      零點
 呼叫 sox。
 
 - **`sox_speed_perturbed(wav, speed, sr)`** 把片段視為 `sr · speed` 取樣，再重
-  取樣回 `sr`（`torchaudio.functional.resample`，預設濾波器）。時長縮放
+  取樣回 `sr`，用語料載入的重採樣器（`wav_resampling`，`sox` backend）。時長縮放
   `1/speed`、音高縮放 `speed`，兩者同時改變：`speed = 1.1` 快 10 %、高
   `12·log2(1.1) ≈ 1.65` 個半音。這是語速與音高的真實共變，不是時間伸縮。
 - **`sox_pitch_perturbed(wav, shift_ratio, sr)`** 在時長不變下把音高移動

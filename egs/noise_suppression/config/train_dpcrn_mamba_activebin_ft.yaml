@@ -134,7 +134,7 @@ augmentation_volume:
     min: [0., 0.1]
     max: [0.9, 1.0]
   # v1/v2 were trained with this; `mixture_level` is the library default.
-  target_clipping: own_quantile
+  target_clipping: mixture_level
 
 augmentation_codec:
   used: True

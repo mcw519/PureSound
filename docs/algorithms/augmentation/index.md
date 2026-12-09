@@ -12,7 +12,7 @@ arithmetic) are documented under [Audio](../audio/index.md).
 | Page | Covers |
 | --- | --- |
 | [Room acoustics](room_acoustics.md) | The LTI room model, what `wav_apply_rir` does to a training pair (window, peak normalisation, delay alignment), DRR, and where RIRs come from (bank, simulator, folder) |
-| [Distance cues](distance_cues.md) | Which distance cues survive synthesis, and the knobs that change them: DRR contrast, direct-arrival smear, `distance_level` mixing |
+| [Distance cues](distance_cues.md) | Which distance cues survive synthesis, and the knobs that change them: DRR contrast, direct-arrival smear, `physical` mixing |
 | [Level and dynamics](level_dynamics.md) | Level measures, SNR/SIR mixing, peak guards, gain and clipping distortion, fades, the compressor |
 | [Spectral and channel effects](spectral_channel.md) | Biquads, the random transducer IIR, resampling backends, speed and pitch, media coloring, `apply_linear` |
 | [Device chain](device_chain.md) | The capture and transmission chain: resampling, transducer response, HPF, gain and clipping, compressor, A/D gain staging, codec, packet loss |
@@ -34,7 +34,7 @@ step table, with the ordering constraints, is in
    and the target window for the target.
 4. Sample interferers, color media sources, give each its RIR (DRR contrast and
    direct smear act inside the RIR draw).
-5. Gate the interferers' overlap with the foreground (Bernoulli or turn taking).
+5. Gate the interferers' overlap with the foreground (blocks or turn taking).
 6. Mix foreground and interferers at an SIR.
 7. Subtract the foreground on target-absent rows; add residual playback echo.
 8. Apply the paired peak guard, then speed perturbation.

@@ -210,6 +210,27 @@ def test_the_converter_runs_before_the_codec():
     assert seen and seen[0] <= 1.0 + 1e-6, f"codec was handed peak {seen}"
 
 
+@pytest.mark.parametrize("codec", AudioEffectAugmentor.supported_codecs())
+def test_a_codec_hands_the_mixture_back_in_step_with_its_target(codec):
+    """The target never goes through the codec, so a delay the codec leaves on
+    the mixture sits between the pair. The 22 samples of g722 are enough to
+    leave speech uncorrelated with its own target, and a waveform loss with
+    nothing to match.
+    """
+    torch.manual_seed(0)
+    noise = 0.1 * torch.randn(1, 2 * SR)
+    chain = DeviceChain(
+        AudioEffectAugmentor(), codec=CodecAugmentation(**ALWAYS, codecs=[codec])
+    )
+    result = chain.apply(noise.clone(), noise.clone(), sample_rate=SR)
+    reference = result.target[0, 64:SR]
+    match = {
+        lag: float(result.noisy[0, 64 + lag : SR + lag] @ reference)
+        for lag in range(-64, 65)
+    }
+    assert max(match, key=match.get) == 0
+
+
 # --------------------------------------------------------------------------- #
 # What the chain records about itself
 # --------------------------------------------------------------------------- #

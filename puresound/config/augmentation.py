@@ -52,28 +52,34 @@ class OverlapControlConfig(StrictConfig):
     high_overlap_range: FloatRange = (0.5, 1.0)
     fill_on_silent_range: FloatRange = (0.3, 0.5)
     fade_samples: Annotated[int, Field(ge=0)] = 400
+    # An interferer's stretch of talk or pause: this long at least, this long
+    # on average.
+    block_min_seconds: Annotated[float, Field(gt=0.0)] = 0.2
+    block_mean_seconds: Annotated[float, Field(gt=0.0)] = 0.6
     turn_taking_prob: Probability = 0.0
     turn_near_seconds: FloatRange = (1.5, 3.0)
     turn_far_seconds: FloatRange = (2.0, 4.5)
-    turn_gap_seconds: FloatRange = (0.0, 0.4)
-    turn_overlap_seconds: FloatRange = (0.0, 0.3)
+    turn_gap_seconds: FloatRange = (0.1, 0.8)
+    turn_overlap_seconds: FloatRange = (0.1, 1.0)
     far_first_prob: Probability = 0.5
+
+    @model_validator(mode="after")
+    def a_block_averages_at_least_its_minimum(self):
+        if self.block_mean_seconds < self.block_min_seconds:
+            raise ValueError("block_mean_seconds must not be below block_min_seconds")
+        return self
 
 
 class MixModeEntry(StrictConfig):
     name: str = "physical"
     prob: NonNegativeFloat = 0.0
     physical: StrictBool = False
-    distance_level: StrictBool = False
     sir_range: FloatRange | None = None
-    jitter_db: FloatRange = (-3.0, 3.0)
 
     @model_validator(mode="after")
     def explicit_level_modes_need_a_range(self):
-        if not self.physical and not self.distance_level and self.sir_range is None:
-            raise ValueError(
-                "sir_range is required unless physical or distance_level is enabled"
-            )
+        if not self.physical and self.sir_range is None:
+            raise ValueError("sir_range is required unless physical is enabled")
         return self
 
 

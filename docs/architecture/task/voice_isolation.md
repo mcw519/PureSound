@@ -53,18 +53,17 @@ metadata; the interferer count comes from `augmentation_speech.add_n_cases`.
 ### `mix_mode`
 
 `augmentation_speech.mix_mode.modes` is a list of `MixModeEntry`
-(`name`, `prob`, `physical`, `distance_level`, `sir_range`, `jitter_db`). One mode
+(`name`, `prob`, `physical`, `sir_range`). One mode
 is drawn per row by `prob` weight (weights need not sum to 1; an empty list
 means `physical`).
 
-- **`physical`** sums the post-RIR signals without rescaling. Sources are
-  RMS-normalised at load and every RIR is peak-normalised per channel, so the
-  ratio lands near 0 dB; the distance cues that survive are DRR, tail shape and
-  spectral tilt, not level.
-- **`distance_level`** reinstates the level cue: SIR =
-  20·log10(d_itf / d_fg) + jitter, from the scene's actual geometry and the
-  nearest interferer. When either distance is unknown the row falls back to the
-  base single-SIR draw.
+- **`physical`** puts each interferer at the level its channel gives it
+  relative to the foreground. Every RIR is peak-normalised per channel at
+  convolution, which on its own leaves a far talker louder than a near one;
+  the mode multiplies each interferer by its channel's `physical_gain` over the
+  foreground's. When a channel of the row has none (folder RIR, no source-level
+  reverb, uncalibrated measured channel) the row falls back to the base
+  single-SIR draw.
 - Any other mode draws its SIR from its own `sir_range`.
 
 Real-far rows skip `mix_mode` and use the base SIR draw, because the level
@@ -82,8 +81,13 @@ supervision and evaluation labels, never inference inputs:
 `strongest_interferer_drr`, `drr_gap`, `rt60`, `n_interferers`,
 `target_absent`, `target_present`, `has_background_speech`, `near_count`,
 `far_count`, `mix_mode` (a code from `MIX_MODE_CODES`: none 0, legacy 1,
-physical 2, moderate 3, counter_level 4, distance_level 5, session 6),
+physical 2, moderate 3, counter_level 4, session 6),
 `realized_speech_sir`, `noise_snr`, `overlap_fraction`, `turn_taking`.
+
+`realized_speech_sir` is the foreground's level over the summed interferers'
+while each is talking: the ratio of their active-frame powers before overlap
+gating. For a drawn mode it is the drawn SIR; for `physical` it is what the
+channels gave.
 
 They feed auxiliary heads (for example
 [`DistHeadRegressionLoss`](../../algorithms/losses/dist.md)) and evaluation

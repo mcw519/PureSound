@@ -123,7 +123,7 @@ deterministic 模式讓池子的距離→DRR 斜率變陡，且保持單一、�
 | 方法 | 運算 |
 | --- | --- |
 | `sox_volume_perturbed(wav, vol_ratio, sr)` | `wav · vol_ratio`，線性增益，不會截斷 |
-| `sox_speed_perturbed(wav, speed, sr)` | `torchaudio.functional.resample(orig=int(sr·speed), new=sr)`：長度乘 `1/speed`、音高乘 `speed`（sox `speed` 的語意） |
+| `sox_speed_perturbed(wav, speed, sr)` | `wav_resampling(origin_sr=round(sr·speed), target_sr=sr)`：長度乘 `1/speed`、音高乘 `speed`（sox `speed` 的語意） |
 | `sox_pitch_perturbed(wav, shift_ratio, sr)` | `torchaudio.functional.pitch_shift`，`bins_per_octave=1200`，因此 `shift_ratio` 單位是 cent；phase vocoder，長度不變；0 不做事 |
 
 名稱沿用 sox 的用語；實際上都不呼叫 sox。
@@ -159,7 +159,10 @@ deterministic 模式讓池子的距離→DRR 斜率變陡，且保持單一、�
 `apply_codec` 支援 `supported_codecs() == ["libopus", "g722"]`。TorchCodec 的編碼器
 以容器選 codec，所以來回轉換會寫一個暫存的 `.opus` 或 `.g722` 檔；以
 `sample_rate=sr` 解碼可抵銷 codec 內部的取樣率（Opus 以 48 kHz、G.722 以 16 kHz
-編碼），輸出再裁切或補零到輸入長度。G.722 忽略 `bit_rate`。
+編碼）。來回轉換留下的延遲會從開頭切掉（G.722：16 kHz 下 22 個取樣點；Ogg Opus：
+沒有，解碼器會丟掉 pre-skip），輸出再裁切或補零到輸入長度，所以輸出與輸入逐點對齊。
+這只在 codec 自己的取樣率下成立：以其他取樣率呼叫 G.722 還會經過重取樣，那段延遲
+沒有移除。G.722 忽略 `bit_rate`。
 
 ## 範例
 

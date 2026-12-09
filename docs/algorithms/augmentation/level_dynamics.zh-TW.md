@@ -35,8 +35,9 @@ peak(x) = max(|x|)            峰值
 
 ## 2. SNR 與 SIR 混音
 
-語音對噪音（SNR）與前景對干擾者（SIR）的混音共用同一個函式
-`noise.add_bg_noise(wav, noise, snr_list)` 與同一套推導。
+語音對噪音（SNR）的混音與回聲殘餘使用
+`noise.add_bg_noise(wav, noise, snr_list)`。前景對干擾者（SIR）的混音使用同一個
+縮放係數，但以說話者的位準取代整列 RMS（§2.3）。
 
 ### 2.1 縮放係數
 
@@ -66,9 +67,10 @@ recorded noise 觸發時，`NoiseStage` 以機率 `prob / 4` 傳入兩段噪音�
   的位準低約 `10·log10(3) ≈ 4.8 dB`，說話期間的 SNR 因此比名目值高約 4.8 dB。
   名目 SNR 與難度的關係因而取決於語音密度。改用只算語音段的 RMS 會移動每個
   recipe 的有效 SNR，屬於分佈改變（[工程契約](engineering_contract.zh-TW.md)）。
-- **SIR 定義在 overlap gating 之後。** gating 在混音前把每個干擾者的部分區段
-  靜音，因此 SIR 指的是干擾者實際產生的能量；同一個名目 SIR 下，被 gating 得
-  越多，它說話時就越大聲。
+- **SIR 是說話者的位準比。** `noise.mix_at_sir` 把兩個 RMS 都換成有聲 frame 的
+  平均功率（`vad.active_power`），量測對象是 overlap gating 之前的前景與干擾者
+  匯流排。同一個名目 SIR 因此代表同一個位準差，與說話者占了列的多少無關
+  （[場景建構](scene_construction.zh-TW.md) §4.1）。
 - **白噪音的 SNR 相對於當下的混音。** 白噪音在 recorded noise 之後加入，因此它的
   參考是已含該噪音的混音。
 

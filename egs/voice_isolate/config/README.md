@@ -47,11 +47,12 @@ optimizer/scheduler/epoch). The released inference setting includes `dry_blend 0
   the graph (`../scripts/streaming_onnx.py`).
 - **Early target** (`target_rir_type: early`): the target is the de-reverberated near speech, so
   passthrough cannot match it and separation stays a real objective.
-- **Hard SIR** `[-10, 10]` plus `mix_mode`: the foreground may be up to 10 dB *quieter* than the
+- **Hard SIR** `[-11, 9]` plus `mix_mode`, as the talkers' levels while each is talking: the
+  foreground may be up to 11 dB *quieter* than the
   interferer, so loudness alone cannot solve the task.
 - **Measured-capture realism ON** (default recipe only): noise convolved with the speech's own
-  room, an absolute dBFS microphone floor, and `mix_mode distance_level` drawing SIR from the
-  scene geometry. Synthesis without these is implausibly clean next to real recordings, which
+  room, an absolute dBFS microphone floor, and `mix_mode physical` keeping each talker at the
+  level its channel gives it. Synthesis without these is implausibly clean next to real recordings, which
   teaches "clean means suppressible" instead of "far means suppressible".
 - **Synthetic `target_absent`: OFF.** Forced-silent rows teach "emit silence when unsure", which
   mis-fires outside the training domain. Absolute-suppress supervision comes from real-recording
@@ -69,7 +70,7 @@ swapped, so any checkpoint can be benchmarked. Never used for training.
 
 | config | purpose |
 |---|---|
-| `eval_but_real.yaml` | measured-RIR benchmark, RT60 1.15–1.84 (far beyond the training domain); the WER stages build their model from its `model:` block |
+| `eval_but_real.yaml` | measured-RIR benchmark (BUT ReverbDB rooms, T20 0.45–1.94 s); the WER stages build their model from its `model:` block |
 | `eval_targetabsent_probe.yaml` | far-only / noise-only leakage probe (`augmentation_target_absent` forced ON) |
 | `eval_indomain_phase1.yaml` | in-domain SI-SDRi + solo-leakage + turn-taking buckets |
 | `eval_targetabsent_probe_high.yaml` | far-only probe on unseen high-reverb rooms |

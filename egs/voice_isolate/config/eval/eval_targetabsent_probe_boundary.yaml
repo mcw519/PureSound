@@ -33,9 +33,10 @@ augmentation_speech:
   add_n_cases:        # number of interferers (far speakers) per item
     - 1
     - 2
-  snr_range:          # HARD SIR: foreground may be up to 10 dB QUIETER than the
-    - -10             # interferer, so loudness alone cannot solve it and the
-    - 10              # in-domain SI-SDRi metric stays sensitive (no passthrough rows).
+  snr_range:          # HARD SIR, each talker's level while talking: the foreground
+    - -12             # may be up to 12 dB QUIETER than the interferer, so loudness
+    - 8               # alone cannot solve it and the in-domain SI-SDRi metric stays
+                      # sensitive (no passthrough rows).
   media_voice:        # TV/loudspeaker-style band-limited interferer (OFF)
     used: False
     prob: 0.30
@@ -61,15 +62,19 @@ augmentation_speech:
       - 0.50
       - 0.80
     fade_samples: 400
+    block_min_seconds: 0.2    # a stretch of talk or pause: 0.2 s at least, 0.6 s on
+    block_mean_seconds: 0.6   # average (the talk-spurts and pauses of ITU-T P.59)
   mix_mode:           # foreground/interferer level relationship (N+F rows only):
     used: True        # keep the natural physical cue most of the time, stress the rest.
     modes:
-      # physical: sum at natural post-RIR levels -> real DRR/proximity cue survives.
+      # physical: every interferer at the level its channel gives it.
       - {name: physical,      prob: 0.5, physical: True}
-      # moderate: mild rescale, keeps difficulty without routinely inverting levels.
-      - {name: moderate,      prob: 0.3, sir_range: [-3, 6]}
+      # A sir_range is the foreground's level over the interferers' while each is
+      # talking, whatever share of the row either one fills.
+      # moderate: around equal levels.
+      - {name: moderate,      prob: 0.3, sir_range: [-5, 4]}
       # counter_level: near deliberately quieter -> forces a non-energy cue (hardest).
-      - {name: counter_level, prob: 0.2, sir_range: [-10, 0]}
+      - {name: counter_level, prob: 0.2, sir_range: [-12, -2]}
 
 # EVAL-ONLY PROBE (NOT for training): this copy forces prob=1.0 so EVERY eval row has no
 # near speaker (foreground removed, force_interferer keeps a FAR speaker in the mix) --

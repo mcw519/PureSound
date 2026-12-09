@@ -173,7 +173,10 @@ assigned only to the released artifact.
 
 The recipes are snapshots of the configurations used for this run. Point corpus
 and RIR paths at your copies; the short stages use the pool with silent files
-removed. `target_clipping: own_quantile` is preserved to match training.
+removed. One line differs from the run: it clipped the target with
+`target_clipping: own_quantile`, and the recipes now set `mixture_level`, which
+clips the target at the mixture's thresholds. Put `own_quantile` back to
+regenerate the run's rows.
 The released checkpoint contains inference weights and source provenance,
 excluding the critic, losses, optimizer and sampler state. Its inference weights
 are unchanged from `ns_dpcrn-mamba_v3dm_mg` ep3.

@@ -265,9 +265,9 @@ class AudioEffectAugmentor:
 
         Scales the reverberant tail (everything past the direct window) so a
         foreground channel gains DRR and a far-source channel loses it, which
-        widens the near/far separation the model trains on. Levels are
-        peak-normalized downstream, so the DRR ratio is the part of this that
-        survives to the model input.
+        widens the near/far separation the model trains on. The direct sound is
+        left alone, so under ``physical`` mixing a source keeps its direct level
+        and its reverberant level moves.
         """
         options = dict(config)
         options.pop("used", None)
@@ -352,6 +352,23 @@ class AudioEffectAugmentor:
                 impulse, target_sr, metadata.get("drr_window_ms", 2.5), direct_index=direct
             )
         return impulse, metadata
+
+    @staticmethod
+    def _with_physical_gain(impaulse: torch.Tensor, rir_metadata: dict) -> dict:
+        """Record the gain that returns this source to its level in the scene.
+
+        ``wav_apply_rir`` divides every channel by its own peak. The channels
+        of a rendered or simulated scene share one amplitude scale, so that
+        peak is the gain taken away; a measured channel also needs the
+        ``level_gain`` its bank reports, and has no physical gain without it.
+        """
+        level_gain = rir_metadata.get("level_gain", 1.0)
+        return {
+            **rir_metadata,
+            "physical_gain": (
+                None if level_gain is None else float(impaulse.abs().max()) * level_gain
+            ),
+        }
 
     def _apply_direct_smear(self, impaulse, sample_rate, rir_metadata):
         """Scramble the direct arrival's timing on a fraction of impulses.
@@ -495,10 +512,10 @@ class AudioEffectAugmentor:
         # 0.94999999), and a truncated 15199 Hz shares no factor with 16000, so
         # the polyphase kernel grows to 16000 phases -- seconds and gigabytes
         # per clip. Rounded, 15200 Hz gives 20 phases.
-        wav = torchaudio.functional.resample(
-            wav,
-            orig_freq=max(1, round(sr * speed)),
-            new_freq=sr,
+        # The corpus-load resampler, not torchaudio's default: that one is
+        # 3 dB down at 7 kHz and leaves images 8-30 dB below a tone above 6.4 kHz.
+        wav, _ = wav_resampling(
+            wav, origin_sr=max(1, round(sr * speed)), target_sr=sr, backend="sox"
         )
 
         return wav, (speed)
@@ -694,6 +711,7 @@ class AudioEffectAugmentor:
             impaulse, rir_metadata = self._apply_direct_smear(
                 impaulse, sr, rir_metadata
             )
+            rir_metadata = self._with_physical_gain(impaulse, rir_metadata)
             rir_id = f"bank-{next(self.simulated_rir_counter)}"
             self._cache_simulated_rir(rir_id, {
                 "impulse": impaulse,
@@ -713,6 +731,7 @@ class AudioEffectAugmentor:
             impaulse, rir_metadata = self._apply_direct_smear(
                 impaulse, sr, rir_metadata
             )
+            rir_metadata = self._with_physical_gain(impaulse, rir_metadata)
             rir_id = f"simulated-{next(self.simulated_rir_counter)}"
             self._cache_simulated_rir(rir_id, {
                 "impulse": impaulse,
@@ -868,6 +887,14 @@ class AudioEffectAugmentor:
         "g722": "g722",
     }
 
+    # Seconds by which the round trip hands the signal back late.  An Ogg
+    # stream records Opus's pre-skip and the decoder drops it; raw g722 has no
+    # header to record the 22 samples (at its 16 kHz) its two filter banks cost.
+    _CODEC_DELAY = {
+        "libopus": 0.0,
+        "g722": 22 / 16000,
+    }
+
     def apply_codec(
         self,
         wav: torch.Tensor,
@@ -881,7 +908,9 @@ class AudioEffectAugmentor:
             wav: [C, T] waveform (C=1 for mono).
             sr: input sample rate. The codec may internally resample
                 (e.g. g722 forces 16 kHz); the output is returned at ``sr``
-                with the original length preserved.
+                with the original length preserved, and in step with the
+                input when ``sr`` is the codec's own rate (the resampling
+                at any other rate adds a delay that is not removed).
             codec_name: one of ``apply_codec.supported_codecs()``.
             bit_rate: optional override (bits-per-second). Ignored when the
                 codec has no bitrate knob (g722).
@@ -899,6 +928,11 @@ class AudioEffectAugmentor:
         samples = wav.float()
         if samples.ndim == 1:
             samples = samples.unsqueeze(0)
+        # The codec's delay is cut off the front below, so the signal comes
+        # back in step with the one that went in; the zeros appended here are
+        # what lets its last samples through.
+        delay = int(round(self._CODEC_DELAY[codec_name] * sr))
+        samples = torch.nn.functional.pad(samples, (0, delay))
         handle, path = tempfile.mkstemp(suffix=f".{self._CODEC_FORMAT[codec_name]}")
         os.close(handle)
         try:
@@ -910,6 +944,7 @@ class AudioEffectAugmentor:
             out = AudioDecoder(path, sample_rate=sr).get_all_samples().data
         finally:
             os.unlink(path)
+        out = out[..., delay:]
         if out.shape[-1] >= original_length:
             out = out[..., :original_length]
         else:

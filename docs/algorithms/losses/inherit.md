@@ -123,8 +123,7 @@ loss_func:
   trivially satisfiable, hence the `pre_energy_window_db` admission rule.
 - **Which reference.** `consistency_noise` is built from the final,
   post-speed-perturbation waveforms, and during the pre-onset frames the user is
-  silent by construction, so it is the interferer plus noise. The pre-speed
-  `background_vad_target` is used only for the row-level 1 s count, which a few
-  percent of timing error cannot flip.
+  silent by construction, so it is the interferer plus noise.
+  `background_vad_target` is used only for the row-level 1 s count.
 - **No parameters.** The loss changes neither the checkpoint layout nor the
   streaming export.

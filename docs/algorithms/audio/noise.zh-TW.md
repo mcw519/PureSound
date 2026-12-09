@@ -2,9 +2,9 @@
 
 English version: [noise.md](noise.md)
 
-兩個加性混合的基本元件。`add_bg_noise` 調整噪音床的大小，讓混音達到指定的
-SNR；同一個運算子也用來以 SIR 混入干擾說話者。`add_bg_white_noise` 以指定 SNR
-加上高斯噪音。兩者都接受比值的**串列**並回傳**串列**，每個比值一個結果。
+加性混合的基本元件。`add_bg_noise` 調整噪音床的大小，讓混音達到指定的 SNR。
+`add_bg_white_noise` 以指定 SNR 加上高斯噪音。兩者都接受比值的**串列**並回傳
+**串列**，每個比值一個結果。`mix_at_sir` 以一個說話位準之間的 SIR 混入干擾說話者。
 
 [`AudioEffectAugmentor`](augmentation.zh-TW.md) 在外面包了噪音池與重新取樣；
 task dataset（`puresound/task/ns.py`、`voice_isolation.py`）與
@@ -18,7 +18,7 @@ task dataset（`puresound/task/ns.py`、`voice_isolation.py`）與
 1. 每個噪音 tensor 取第一個聲道、做 RMS 正規化，整串沿時間接成一條噪音床，
    再做一次 RMS 正規化。傳兩段 clip 就得到由兩段首尾相接的一條床。
 2. 把床對齊到 `L`：較長時隨機裁切（起點來自 `torch.randint`），較短或等長時
-   重複鋪滿再裁切。
+   重複鋪滿再裁切，相鄰兩次重複以 400 個樣本的等功率交叉淡化相接。
 3. 對每個 `snr_db`：
 
    ```
@@ -31,7 +31,20 @@ task dataset（`puresound/task/ns.py`、`voice_isolation.py`）與
 
 這個比值是整段 clip 的能量比：`rms(wav)` 包含 `wav` 中的停頓，床在全長上是單位
 RMS。它不是主動語音位準（ITU-T P.56）；靜音很長的 clip，其語音有效 SNR 會低於
-名目值。當 `wav` 是前景說話者、`noise` 是干擾說話者時，`snr_db` 就是 SIR。
+名目值。
+
+## `mix_at_sir(wav, interferers, talkers, sir_db) -> (noisy, added)`
+
+以單一增益把加總後的 `interferers` 加到 `wav`：
+
+```
+gain = sqrt(P(talkers[0]) / P(Σ talkers[1])) · 10^(−sir_db/20)
+```
+
+`P` 是 `puresound.audio.vad.active_power`：與最大聲 frame 相差 40 dB 以內的 frame 的
+平均功率。`talkers = (前景, [干擾者, ...])` 是 gating 之前的同一批訊號，因此
+`sir_db` 是前景與干擾者各自在說話時的位準比，與 `wav`、`interferers` 還剩多少
+聽得見無關。回傳混音與縮放後的干擾者總和；任一方無聲時不加入任何東西。
 
 ## `add_bg_white_noise(wav, snr_list) -> (noisy_list, noise_list)`
 
@@ -42,9 +55,9 @@ RMS。它不是主動語音位準（ITU-T P.56）；靜音很長的 clip，其�
 ## 範例
 
 ```python
-from puresound.audio.noise import add_bg_noise, add_bg_white_noise
+from puresound.audio.noise import add_bg_noise, add_bg_white_noise, mix_at_sir
 
 (noisy_0db, noisy_10db), _ = add_bg_noise(wav=speech, noise=[noise_wav], snr_list=[0.0, 10.0])
-(mix,), (itf_scaled,) = add_bg_noise(wav=near, noise=[far_talker], snr_list=[5.0])   # SIR 5 dB
+mix, itf_scaled = mix_at_sir(near_gated, [far_gated], (near, [far]), sir_db=5.0)
 (noisy_5db,), _ = add_bg_white_noise(wav=speech, snr_list=[5.0])
 ```

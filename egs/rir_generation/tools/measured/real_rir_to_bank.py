@@ -50,7 +50,8 @@ Manifest line schema (one JSON object per line):
       # distance is taken from "distance_m" if present, else ||src-mic||:
       "distance_m": 1.2,                # optional
       "src_xyz":   [x, y, z],           # optional (loudspeaker, by reciprocity)
-      "mic_xyz":   [x, y, z]            # optional (microphone)
+      "mic_xyz":   [x, y, z],           # optional (microphone)
+      "line_of_sight": false            # optional; such a channel is never a near source
     }
 
 Reciprocity: a measured RIR is identical whether read as source->mic or
@@ -92,6 +93,12 @@ import soundfile as sf
 import torch
 import torchaudio
 
+from puresound.audio.rir.bank.measured_ingest import (
+    ASSUMED_MEASURED_ENVIRONMENT,
+    MeasuredAlignmentPolicy,
+    align_measured_channel,
+)
+
 
 # ----------------------------------------------------------------------------
 # Stage B -- manifest -> bank  (checked by self_test)
@@ -110,6 +117,10 @@ def _entry_distance(entry: dict) -> float:
             f"manifest entry needs 'distance_m' or both 'src_xyz' and 'mic_xyz': {entry}"
         )
     return math.sqrt(sum((float(a) - float(b)) ** 2 for a, b in zip(src, mic)))
+
+
+def _is_near(entry: dict, d0: float) -> bool:
+    return _entry_distance(entry) < d0 and entry.get("line_of_sight", True)
 
 
 def _load_rir_mono(rir_path: str, channel: int, target_sr: int) -> torch.Tensor:
@@ -139,14 +150,12 @@ def assemble_room_items(
     far_0.. . Rooms without enough near/far entries (per require_*) yield
     nothing -- unless ``near_pool`` is given: rooms with far entries but NO
     near entries then borrow near channels from the pool (real <d0 RIRs from
-    other rooms/corpora). Physically the borrowed near channel belongs to a
-    different room, but a <1 m channel is direct-path dominated so the
-    room-mismatch contribution is small -- this is what lets far-only measured
-    rooms (six of the seven ACE rooms, DIFFRIR classroom/complex) contribute
-    their real far field.
+    other rooms/corpora). The borrowed near channel belongs to a different
+    room -- this is what lets far-only measured rooms (six of the seven ACE
+    rooms, DIFFRIR classroom/complex) contribute their real far field.
     """
     rng = rng or torch.Generator().manual_seed(0)
-    near = sorted((e for e in room_entries if _entry_distance(e) < d0),
+    near = sorted((e for e in room_entries if _is_near(e, d0)),
                   key=_entry_distance)
     far = sorted((e for e in room_entries if _entry_distance(e) >= d0),
                  key=_entry_distance)
@@ -199,10 +208,34 @@ def write_bank_item(
     if rt60 is not None:
         scene["rt60"] = float(rt60)
 
+    # Where each channel's response starts in the file as written. The audio is
+    # not moved, so the shift is zero and its bound does not apply; a channel
+    # whose start cannot be located is recorded as rejected and gets no arrival
+    # under rir_algorithm "v2".
+    records = []
+    for entry in channel_map:
+        _, record = align_measured_channel(
+            wav[entry["channel"]].numpy(), target_sr,
+            distance_m=entry["distance_m"],
+            sound_speed_m_s=ASSUMED_MEASURED_ENVIRONMENT.sound_speed_m_s,
+        )
+        reasons = [r for r in record.rejection_reasons if r != "implausible_shift"]
+        records.append({
+            "channel": entry["channel"],
+            "status": "rejected" if reasons else "aligned",
+            "rejection_reasons": reasons,
+            "detected_onset_sample": record.detected_onset_sample, "shift_samples": 0,
+        })
+        if reasons and entry["label"] in NEAR_LABELS:
+            _warn(f"{item_id} {entry['label']}: no response start "
+                  f"({', '.join(reasons)}); "
+                  "this bank will not load with rir_algorithm 'v2'")
+
     sf.write(str(item_dir / f"{item_id}.wav"), wav.numpy().T, target_sr,
              subtype="FLOAT")
     (item_dir / f"{item_id}.json").write_text(
-        json.dumps({"scene": scene}, indent=2, ensure_ascii=False), encoding="utf-8"
+        json.dumps({"scene": scene, "measured_alignment": {"channels": records}},
+                   indent=2, ensure_ascii=False), encoding="utf-8"
     )
 
 
@@ -232,7 +265,7 @@ def manifest_to_bank(
     near_pool: list[dict] | None = None
     if near_pool_manifest is not None:
         near_pool = [e for e in _read_manifest(near_pool_manifest)
-                     if _entry_distance(e) < d0]
+                     if _is_near(e, d0)]
         if not near_pool:
             raise ValueError(f"near-pool manifest has no entries < d0={d0}")
 
@@ -267,14 +300,17 @@ def manifest_to_bank(
 # ----------------------------------------------------------------------------
 
 def _parse_but_meta(meta_path: Path):
-    """Parse a BUT ``mic_meta.txt`` (``$Key<TAB>Value``) -> (distance_m, rt60, volume_m3).
+    """Parse a BUT ``mic_meta.txt`` (``$Key<TAB>Value``) -> (distance_m, rt60, volume_m3, visible).
 
     Source-receiver distance is ``$EnvMic{N}RelDistance`` (loudspeaker-to-this-
-    microphone-channel distance, equal to ||spk_xyz - mic_xyz||); RT60 is
-    ``$EnvMic{N}RelRT60``; the room volume is ``$EnvVolume``, which the corpus
-    approximates for rooms that are not a single block. Assumes one such mic
-    block per mic_meta.txt, as in rel_19_06. Returns None if no RelDistance is
-    present/parseable.
+    microphone-channel distance, equal to ||spk_xyz - mic_xyz||). The
+    reverberation time is ``$EnvMic{N}RelRT20``, the decay from -5 to -25 dB:
+    ``RelRT60`` reads the noise floor of the quieter rooms as decay (1.2-1.5 s
+    where T20 is 0.5-0.7 s). The room volume is ``$EnvVolume``, which the corpus
+    approximates for rooms that are not a single block. ``visible`` is whether
+    ``$EnvMic{N}SpeakerVisibility`` says the loudspeaker sees the microphone.
+    Assumes one such mic block per mic_meta.txt, as in rel_19_06. Returns None
+    if no RelDistance is present/parseable.
     """
     d: dict[str, str] = {}
     for line in meta_path.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -290,7 +326,7 @@ def _parse_but_meta(meta_path: Path):
     except ValueError:
         return None
     rt60 = None
-    rt_keys = [k for k in d if re.fullmatch(r"EnvMic\d+RelRT60", k)]
+    rt_keys = [k for k in d if re.fullmatch(r"EnvMic\d+RelRT20", k)]
     if rt_keys:
         try:
             rt60 = float(d[rt_keys[0]])
@@ -300,7 +336,30 @@ def _parse_but_meta(meta_path: Path):
         volume = float(d["EnvVolume"])
     except (KeyError, ValueError):
         volume = None
-    return dist, rt60, volume
+    visible = any(
+        re.fullmatch(r"EnvMic\d+SpeakerVisibility", k) and v == "visible"
+        for k, v in d.items()
+    )
+    return dist, rt60, volume, visible
+
+
+def _direct_arrives_first(rir_path: Path, distance_m: float) -> bool:
+    """Whether the response starts with its strongest arrival.
+
+    A reflection that arrives t after a direct path of length d has travelled
+    c*t further and is at most d / (d + c*t) as strong: under 0.54 for d < 1 m
+    beyond the 2.5 ms direct window. A later peak therefore means the direct
+    path is blocked or the published distance is not the acoustic one.
+    """
+    x, sr = sf.read(str(rir_path), dtype="float32", always_2d=True)
+    _, record = align_measured_channel(
+        x[:, 0], sr, distance_m=distance_m,
+        sound_speed_m_s=ASSUMED_MEASURED_ENVIRONMENT.sound_speed_m_s,
+    )
+    if set(record.rejection_reasons) - {"implausible_shift"}:
+        return False
+    window = MeasuredAlignmentPolicy().direct_window_ms * sr / 1000.0
+    return record.anchor_sample - record.detected_onset_sample <= window
 
 
 def scan_but(but_root: str, manifest_out: str) -> int:
@@ -311,6 +370,8 @@ def scan_but(but_root: str, manifest_out: str) -> int:
     BUT loudspeaker is the bank's receiver, so RIRs are grouped per (room, SpkID)
     -- every microphone channel recorded with the SAME speaker becomes a source
     at some distance to that common receiver. distance = ``$EnvMic*RelDistance``.
+    A channel is a line-of-sight source when the corpus marks it visible and
+    its response starts with its strongest arrival.
     """
     root = Path(but_root)
     if not root.exists():
@@ -323,7 +384,7 @@ def scan_but(but_root: str, manifest_out: str) -> int:
         parsed = _parse_but_meta(meta_path)
         if parsed is None:
             continue
-        dist, rt60, volume = parsed
+        dist, rt60, volume, visible = parsed
         room = meta_path.relative_to(root).parts[0]
         m = re.search(r"(SpkID\d+)", str(meta_path))
         spk = m.group(1) if m else "SpkID"
@@ -333,6 +394,7 @@ def scan_but(but_root: str, manifest_out: str) -> int:
             "channel": 0,
             "rt60": rt60,
             "distance_m": dist,
+            "line_of_sight": visible and _direct_arrives_first(rirs[0], dist),
             "measured_room": {"room_id": f"but_{room}", "volume_m3": volume},
         })
     Path(manifest_out).write_text(

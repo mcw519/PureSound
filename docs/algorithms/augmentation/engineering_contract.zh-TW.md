@@ -73,7 +73,7 @@ seeded 抽樣都已看到該 epoch 的值；為新 epoch 重新組合各級
 | 4 | 前景通道（source-level RIR：混音用 `full`，目標用目標視窗） | `_prepare_foreground` | [房間聲學](room_acoustics.zh-TW.md) |
 | 5 | 干擾者：抽樣、media coloring、逐源 RIR | `_sample_interferers` | [場景建構](scene_construction.zh-TW.md)、[頻譜與通道效果](spectral_channel.zh-TW.md) |
 | 5a | RIR 抽取內、快取之前：DRR contrast，然後 direct smear | `AudioEffectAugmentor.apply_rir` | [距離線索](distance_cues.zh-TW.md) |
-| 6 | overlap gating（Bernoulli 或 turn taking），除非列規劃跳過 | `OverlapGating.apply` | [場景建構](scene_construction.zh-TW.md) |
+| 6 | overlap gating（區塊或 turn taking），除非列規劃跳過 | `OverlapGating.apply` | [場景建構](scene_construction.zh-TW.md) |
 | 7 | 前景 × 干擾者混音（hard SIR；VI 為 `mix_mode`） | `_mix_foreground_with_interferers` | [場景建構](scene_construction.zh-TW.md) |
 | 8 | target-absent 扣除 | `__getitem__` | [場景建構](scene_construction.zh-TW.md) |
 | 9 | 以 ERLE 加入播放回音 | `__getitem__` | [場景建構](scene_construction.zh-TW.md) |

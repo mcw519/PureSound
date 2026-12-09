@@ -6,7 +6,7 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
-from puresound.audio.noise import add_bg_noise
+from puresound.audio.noise import add_bg_noise, mix_at_sir
 from puresound.config.augmentation import (
     CodecAugmentation,
     PacketLossAugmentation,
@@ -54,13 +54,12 @@ class RowPlan:
       must stay exactly as the foreground provided it.
     * ``skip_overlap_gating`` is for a row type that wrote its own turn script:
       re-gating it would overwrite that script (see ``task/session_rows.py``).
-    * ``speed_perturb_companions`` carries the speed change onto
-      ``background_speech_reference`` as well. Off by default, which is why that
-      snapshot is a PRE-speed one everywhere else -- a ~5% timing error a
-      row-level test tolerates and a per-frame label does not.
     * ``speed_factor`` is written by the synthesis skeleton, not by the planner:
       it is what a row type needs to map a pre-speed script onto the post-speed
       label grid.
+    * ``media_interferers`` is written by the skeleton too: which of the row's
+      interferers are playback (a television, a loudspeaker). The overlap
+      gating leaves those playing -- a television does not wait for a pause.
     """
 
     target_absent: bool = False
@@ -68,8 +67,8 @@ class RowPlan:
     force_speech_interferers: bool = False
     skip_whole_mix_reverb: bool = False
     skip_overlap_gating: bool = False
-    speed_perturb_companions: bool = False
     speed_factor: float = 1.0
+    media_interferers: tuple = ()
 
 
 class NoiseSuppressionDataset(DynamicBaseDataset):
@@ -132,10 +131,11 @@ class NoiseSuppressionDataset(DynamicBaseDataset):
         target_speech: torch.Tensor,
         room_scene: Optional[dict],
         source_level_reverb: bool,
+        plan: RowPlan,
     ) -> Tuple[torch.Tensor, List[torch.Tensor], List[dict]]:
         """Synthetic interferer path: sample clean speakers, optionally color
-        some as media, then reverberate with the room's far-field RIR channels
-        (source-level) or align (non-source-level).
+        some as media (noted on the plan), then reverberate with the room's
+        far-field RIR channels (source-level) or align (non-source-level).
         Returns the (possibly re-aligned) target, the interferer list, and the RIR
         metadata. This is the clean-speech-convolved-with-RIR far channel the
         real-far branch replaces with genuine end-to-end recordings."""
@@ -199,6 +199,7 @@ class NoiseSuppressionDataset(DynamicBaseDataset):
             )
             for _ in interfered_speech
         ]
+        plan.media_interferers = tuple(media_flags)
         if any(media_flags):
             hp_lo, hp_hi = media_cfg.hp_cutoff_range
             lp_lo, lp_hi = media_cfg.lp_cutoff_range
@@ -300,6 +301,7 @@ class NoiseSuppressionDataset(DynamicBaseDataset):
             target_speech=target_speech,
             room_scene=room_scene,
             source_level_reverb=source_level_reverb,
+            plan=plan,
         )
 
     def _turn_taking_override(self, plan: RowPlan) -> Optional[float]:
@@ -309,13 +311,15 @@ class NoiseSuppressionDataset(DynamicBaseDataset):
     def _mix_foreground_with_interferers(
         self,
         fg_wav: torch.Tensor,
-        interfered_speech: torch.Tensor,
+        interferers: List[torch.Tensor],
+        talkers: Tuple[torch.Tensor, List[torch.Tensor]],
         plan: RowPlan,
         fg_metadata: Optional[dict] = None,
         interferer_metadata: Optional[List[dict]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, str, float]:
-        """Combine foreground and summed interferers; returns
-        (noisy_speech, background_speech_reference, mix_mode_name, realized_sir)."""
+        """Combine the foreground with the interferers; returns
+        (noisy_speech, background_speech_reference, mix_mode_name, realized_sir).
+        ``talkers`` is the same foreground and interferers before gating."""
         sir = (
             torch.FloatTensor(1)
             .uniform_(
@@ -325,13 +329,8 @@ class NoiseSuppressionDataset(DynamicBaseDataset):
             .item()
         )
 
-        # Mixing with SIR
-        noisy_speech, interfered_speech = add_bg_noise(
-            wav=fg_wav,
-            noise=[interfered_speech],
-            snr_list=[sir],
-        )
-        return noisy_speech[0], interfered_speech[0], "legacy", sir
+        noisy_speech, interfered_speech = mix_at_sir(fg_wav, interferers, talkers, sir)
+        return noisy_speech, interfered_speech, "legacy", sir
 
     def _interferer_is_target(self, sir: Optional[float]) -> bool:
         """Whether the interferers just mixed in belong to the target.
@@ -431,6 +430,13 @@ class NoiseSuppressionDataset(DynamicBaseDataset):
                 signals={"interferers": interfered_speech}, count=len(interfered_speech),
             )
 
+            # The talkers before gating: the mix sets their level ratio, and a
+            # talker's level is not what the gating then leaves of it.
+            talkers = (
+                noisy_speech if source_level_reverb else target_speech,
+                interfered_speech,
+            )
+
             # A row type that arrived with its own turn script keeps it: this
             # gating decides who talks when, and running it over a scripted row
             # would silently replace that script (task/session_rows.py). The
@@ -444,6 +450,7 @@ class NoiseSuppressionDataset(DynamicBaseDataset):
                     target_mix=noisy_speech,
                     allow_turn_taking=not target_absent,
                     turn_taking_prob=self._turn_taking_override(plan),
+                    plays_through=plan.media_interferers,
                 )
                 target_speech = gating.target
                 noisy_speech = gating.target_mix
@@ -460,9 +467,6 @@ class NoiseSuppressionDataset(DynamicBaseDataset):
                     )
 
             far_count = len(interfered_speech)
-            interfered_speech = (
-                torch.cat(interfered_speech, dim=0).sum(dim=0).reshape(1, -1)
-            )
 
             # Foreground-vs-interferer mixing (task subclasses may add richer
             # level relationships; the base draw is one hard SIR from
@@ -472,6 +476,7 @@ class NoiseSuppressionDataset(DynamicBaseDataset):
                 self._mix_foreground_with_interferers(
                     fg_wav,
                     interfered_speech,
+                    talkers,
                     plan,
                     fg_metadata=fg_rir_metadata,
                     interferer_metadata=interferer_rir_metadata,
@@ -587,7 +592,7 @@ class NoiseSuppressionDataset(DynamicBaseDataset):
             # map its pre-speed frame grid onto the post-speed one, and after the
             # crop below the length ratio no longer recovers this factor.
             plan.speed_factor = float(speed)
-            if plan.speed_perturb_companions and background_speech_reference is not None:
+            if background_speech_reference is not None:
                 background_speech_reference, _ = self.augmentor.sox_speed_perturbed(
                     wav=background_speech_reference,
                     speed=speed,
@@ -646,10 +651,8 @@ class NoiseSuppressionDataset(DynamicBaseDataset):
                 ramp = torch.linspace(0.0, 1.0, n_fade, dtype=mask.dtype)
                 mask[n_lead : n_lead + n_fade] = 0.5 - 0.5 * torch.cos(ramp * torch.pi)
                 noisy_speech = noisy_speech * mask
-                # speed perturbation upstream changes noisy/target length but NOT
-                # background_speech_reference (a pre-speed snapshot), so every
-                # companion signal is masked over the overlap and truncated to it
-                # -- anything past noisy's length is cropped downstream anyway.
+                # Each companion is masked over the samples it has; anything
+                # past noisy's length is cropped downstream anyway.
                 nt = min(target_speech.shape[-1], mask.shape[-1])
                 target_speech = target_speech[..., :nt] * mask[:nt]
                 if background_speech_reference is not None:

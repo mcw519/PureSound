@@ -141,7 +141,7 @@ Each takes one resolved value; the recipe layer draws it from its range.
 | method | operation |
 | --- | --- |
 | `sox_volume_perturbed(wav, vol_ratio, sr)` | `wav · vol_ratio`, a linear gain that cannot clip |
-| `sox_speed_perturbed(wav, speed, sr)` | `torchaudio.functional.resample(orig=int(sr·speed), new=sr)`: length scales by `1/speed`, pitch by `speed` (sox `speed` semantics) |
+| `sox_speed_perturbed(wav, speed, sr)` | `wav_resampling(origin_sr=round(sr·speed), target_sr=sr)`: length scales by `1/speed`, pitch by `speed` (sox `speed` semantics) |
 | `sox_pitch_perturbed(wav, shift_ratio, sr)` | `torchaudio.functional.pitch_shift` with `bins_per_octave=1200`, so `shift_ratio` is in cents; a phase vocoder, duration unchanged; 0 is a no-op |
 
 The names keep sox's vocabulary; none of them calls sox.
@@ -179,8 +179,12 @@ recording-chain compression, which is a gain curve (see
 `apply_codec` supports `supported_codecs() == ["libopus", "g722"]`. TorchCodec's
 encoder selects the codec by container, so the round trip writes a temporary
 `.opus` or `.g722` file; decoding at `sample_rate=sr` undoes the codec's
-internal rate (Opus encodes at 48 kHz, G.722 at 16 kHz), and the output is cut
-or zero-padded to the input length. `bit_rate` is ignored by G.722.
+internal rate (Opus encodes at 48 kHz, G.722 at 16 kHz). The delay of the round
+trip is cut off the front (G.722: 22 samples at 16 kHz; Ogg Opus: none, the
+decoder drops the pre-skip), and the output is cut or zero-padded to the input
+length, so it comes back in step with the input. That holds at the codec's own
+rate: G.722 called at any other rate also goes through a resampler, whose delay
+is not removed. `bit_rate` is ignored by G.722.
 
 ## Example
 

@@ -5,12 +5,12 @@ English version: [distance_cues.md](distance_cues.md)
 Voice isolation 保留近場說話者、壓制其餘聲源，因此混音透露了多少聲源距離資訊，
 決定了模型能學到什麼。本頁列出物理上的距離線索，說明 pipeline 保留與移除了
 哪些，並描述三個操縱它們的手法：DRR contrast、direct-arrival smear 與
-`distance_level` 混音。
+`physical` 混音。
 
 程式碼：`AudioEffectAugmentor._apply_drr_contrast` / `_apply_direct_smear`
 （`puresound/audio/augmentation.py`）、`smear_direct_arrival`
-（`puresound/audio/impulse_response.py`）、`VoiceIsolationDataset._distance_level_sir`
-（`puresound/task/voice_isolation.py`）。
+（`puresound/audio/impulse_response.py`）、`AudioEffectAugmentor._with_physical_gain`、
+`VoiceIsolationDataset._physical_gains`（`puresound/task/voice_isolation.py`）。
 
 ## 演算法面
 
@@ -24,12 +24,12 @@ p(d) ∝ 1/d      →      L(d) = L_ref − 20·log10(d / d_ref)
 
 每倍距離下降 6 dB；0.5 m 對 3 m 為 `20·log10(6) ≈ 15.6 dB`。
 
-**Pipeline：已移除。** recipe 設定 `dataset.gain_normalized_to` 時，語料語句在
-載入時以 RMS 縮放到該位準；每個聲源的 RIR 又各自做峰值正規化
-（[房間聲學](room_acoustics.zh-TW.md) §3.2），聲源之間的距離增益因此消失。
-位準也是真實錄音中最容易被污染的線索（說話音量、口部指向、麥克風增益）；移除
-它讓模型不能靠「小聲就是遠」，只能依賴通道性質。`distance_level` 混音（§5）在
-一部分列上把它加回來。
+**Pipeline：卷積時移除，由 `physical` 混音還原。** recipe 設定
+`dataset.gain_normalized_to` 時，語料語句在載入時以 RMS 縮放到該位準；每個聲源的
+RIR 又各自做峰值正規化（[房間聲學](room_acoustics.zh-TW.md) §3.2）。這不只是
+拿掉距離增益：遠處通道直達聲弱、尾巴長，峰值設成 1 之後能量反而比近處通道
+**大**。`physical` 混音（§5）在它那一份列上把正規化還原；其他混音模式直接抽
+SIR，所以位準不會變成模型可以單獨信任的線索。
 
 #### 1.2 聲源之間的到達時差
 
@@ -79,7 +79,7 @@ DRR 在不同 RT60 的房間對應不同距離。
 
 | 線索 | 物理來源 | Pipeline |
 |---|---|---|
-| 位準 | `p ∝ 1/d` | 移除（載入時 RMS、逐聲源 RIR 峰值正規化）；`distance_level` 可加回 |
+| 位準 | 直達 `1/d²` 加上均勻殘響場 | 卷積時移除（逐聲源 RIR 峰值正規化）；`physical` 混音還原 |
 | 聲源間到達時差 | `Δd / c` | 移除（逐聲源峰值對齊） |
 | DRR | 直達 `1/d²` 對均勻殘響場 | 保留；DRR contrast 可放大 |
 | 直達窗精細時間結構 | 一次反射的路徑差 | 保留；direct smear 可破壞 |
@@ -88,8 +88,8 @@ DRR 在不同 RT60 的房間對應不同距離。
 
 ### 2. 兩種操作方向
 
-* **放大線索**（DRR contrast、`distance_level`）：讓近與遠在訓練分佈中比自然
-  情況更容易區分。
+* **放大線索**（DRR contrast）：讓近與遠在訓練分佈中比自然情況更容易區分。
+* **還原線索**（`physical` 混音）：把 pipeline 自己的正規化拿走的部分放回來。
 * **移除線索**（direct smear）：讓模型不能只依賴單一線索，在該線索被遮蔽時必須
   使用其他線索。
 
@@ -228,35 +228,41 @@ h[peak : peak + n] ← window
 緊接在 DRR contrast 之後、進 cache 之前套用，理由相同：`early` 目標必須是被塗抹過
 的 `full` 混音的近場成分。metadata 記錄 `direct_smear_ms`。
 
-### 5. `distance_level` 混音
+### 5. `physical` 混音
 
 #### 5.1 操作
 
-在混音階段依場景幾何把 §1.1 的位準線索加回來：
+把每個干擾者放回它的通道相對於前景應有的位準。`wav_apply_rir` 把通道 `i` 除以
+它自己的峰值 `P_i`，被拿走的增益就是 `P_i`：
 
 ```
-SIR_dB = 20 · log10(d_itf / max(d_fg, 1e-3)) + U(jitter_db)
+g_i = (P_i · c_i) / (P_fg · c_fg)        mixture = fg + Σ g_i · itf_i
 ```
 
-`d_fg` 是前景的實現距離，`d_itf` 是**最近**干擾者的距離。前景與干擾者總和再以
-這個 SIR 混合，機制與每個 hard-SIR 列相同，都是 `add_bg_noise`
-（[位準與動態](level_dynamics.zh-TW.md)）。
+`c` 是通道的位準校準（§5.2）。前景位準不變，所以只套用比值。`P` 是實際拿去卷積
+的脈衝響應的峰值，也就是 DRR contrast 與 direct smear 之後的；`apply_rir` 把
+`P · c` 以 `physical_gain` 存進通道的 metadata。
 
-#### 5.2 各項的意義
+#### 5.2 共同位準尺度的來源
 
-* `20·log10(d_itf / d_fg)` 是兩個點聲源在麥克風處的自由場振幅比：0.5 m 對 3 m
-  約 +15.6 dB。
-* **最近的干擾者**：在 `1/r` 下它最響，決定有效 SIR；取平均距離會讓多個遠距
-  干擾者把 SIR 拉高，低估干擾強度。
-* **`jitter_db`**（預設 `[-3, 3]` dB）代表位準除了距離之外還取決於的因素——口部
-  指向、說話音量、頭部朝向、麥克風指向圖。沒有它，SIR 就是距離的確定函數，這是
-  真實錄音不會提供的捷徑。
+* **渲染的 bank 與模擬器**：`c = 1`。同一個場景的通道出自同一次渲染、同一個振幅
+  尺度（峰值正規化的 bank 是整個 item 乘同一個增益），所以還原峰值正規化就夠了。
+  v1 場景還帶有每位說話者自己的音量（`power_db_spl_at_1m`，以房間位準為中心
+  σ = 1.5 dB）與口部指向。
+* **量測的 bank**（`origin: real`）：每支麥克風的增益未知，檔案振幅無法比較兩個
+  通道。擴散場中，聲源**發聲**後固定時間的能量在房間各處相同，所以載入器取
+  `c = 1/√E`，`E` 是發聲後 80-200 ms 的能量（響應起點減去 `d/c`）。起點沒有
+  記錄、視窗超出檔案，或視窗比檔案最後同長度的一段高不到 10 dB 時，該通道沒有
+  校準。
+
+在自由場中這個做法完全重現反距離定律。在房間裡位準隨距離下降得比 `1/d` 慢，
+超過臨界距離、由殘響場主導之後就不再下降。
 
 #### 5.3 Fallback
 
-任一距離缺失時（資料夾 RIR、沒有 source-level reverb 的列），`_distance_level_sir`
-回傳 `None`，該列退回以 `augmentation_speech.snr_range` 抽的 hard SIR。這一列
-仍然參與訓練，只是不帶位準線索。
+該列任一通道沒有 `physical_gain` 時（資料夾 RIR、沒有 source-level reverb 的列、
+未校準的量測通道），該列退回以 `augmentation_speech.snr_range` 抽的 hard SIR，
+並回報 `mix_mode = legacy`。
 
 ## 工程面
 
@@ -266,19 +272,19 @@ SIR_dB = 20 · log10(d_itf / max(d_fg, 1e-3)) + U(jitter_db)
 |---|---|---|
 | `augmentation_reverb.drr_contrast` | `DrrContrastConfig` | `AudioEffectAugmentor._apply_drr_contrast`，bank 與模擬器路徑，cache 之前 |
 | `augmentation_reverb.direct_smear` | `DirectSmearConfig` | `AudioEffectAugmentor._apply_direct_smear`，同一位置 |
-| `augmentation_speech.mix_mode.modes[].distance_level` | `MixModeEntry` | `VoiceIsolationDataset._distance_level_sir` |
+| `augmentation_speech.mix_mode.modes[].physical` | `MixModeEntry` | `VoiceIsolationDataset._physical_gains` |
 
 兩個 RIR knob 只有在其區塊設 `used: true` 時才啟用。`mix_mode` 只存在於
-voice-isolation 任務；一個模式條目結合 `name`、`prob` 與 `distance_level: true`：
+voice-isolation 任務；一個模式條目結合 `name`、`prob`，以及 `physical: true` 或
+`sir_range` 其中之一：
 
 ```yaml
 augmentation_speech:
   mix_mode:
     used: true
     modes:
-      - {name: physical,       prob: 0.4, physical: true}
-      - {name: distance_level, prob: 0.2, distance_level: true, jitter_db: [-3, 3]}
-      - {name: moderate,       prob: 0.4, sir_range: [-3, 6]}
+      - {name: physical, prob: 0.6, physical: true}
+      - {name: moderate, prob: 0.4, sir_range: [-5, 4]}
 ```
 
 驗證規則：deterministic DRR contrast 必填 `extra_db_per_decade`；random 模式的
@@ -293,16 +299,17 @@ no-op，已由 `prob < 1` 涵蓋）。
 * random DRR contrast 與 smear 的抽樣（`prob`、`smear_ms`）使用 Python `random`；
   smear 的核使用全域 `torch` 流（可傳 `generator` 取得獨立的流，但 pipeline 沒有
   傳）。deterministic DRR contrast 不抽任何值。
-* `distance_level` 的 jitter 使用 `torch` 流，在模式選擇之後抽取。
+* `physical` 混音在模式選擇之後不再抽任何值；它的 fallback 從 `torch` 流抽
+  hard SIR。
 
 ### 陷阱
 
-* 資料夾 RIR 沒有 metadata：deterministic DRR contrast 會跳過，`distance_level`
+* 資料夾 RIR 沒有 metadata：deterministic DRR contrast 會跳過，`physical` 混音
   會退回。knob 看起來沒作用時先確認 RIR 來源。
 * random DRR contrast 忽略 `foreground`、`interferer`、`media`、`echo` 以外的
   角色。整段混音 reverb 的角色是 `source`，random 模式不會動它；deterministic
   模式與角色無關，只要通道有距離仍會位移它。
 * 帶有真實遠場干擾者的列（real-far 列，以及從 real-far 池取干擾者的 real-near 列）
-  完全跳過 `mix_mode`，包含 `distance_level`：兩個以不同方式錄製與正規化的訊號之間
+  完全跳過 `mix_mode`，包含 `physical`：兩個以不同方式錄製與正規化的訊號之間
   的位準比沒有物理意義，這些列使用 hard SIR。session 列使用自己的 SIR 抽樣
   （[場景構成](scene_construction.zh-TW.md) §4）。

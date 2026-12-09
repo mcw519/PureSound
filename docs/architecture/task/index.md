@@ -14,7 +14,7 @@ compose. `puresound/task/__init__.py` is empty; import from each submodule.
 | [task.sampler](sampler.md) | active | speaker batch sampler: seeded validation, length schedule, epoch keys, source weights |
 | task.device_chain | active | capture and transmission chain (SRC, IIR, HPF, volume, compressor, A/D, codec, packet loss) applied to a finished mixture; see [Device chain](../../algorithms/augmentation/device_chain.md) |
 | task.noise_stage | active | non-speech sources: recorded noise at an SNR, white noise, absolute capture floor; see [Scene construction](../../algorithms/augmentation/scene_construction.md) |
-| task.overlap_gating | active | who talks when: per-frame Bernoulli overlap or conversational turn-taking; see [Scene construction](../../algorithms/augmentation/scene_construction.md) |
+| task.overlap_gating | active | who talks when: overlap in blocks of talk and pause, or conversational turn-taking; see [Scene construction](../../algorithms/augmentation/scene_construction.md) |
 | task.paired_views | active | second device-chain draw of the same mixture, and its source-preserving collation |
 | task.session_rows | active | scripted multi-turn session rows with per-frame and per-turn identity labels |
 | task.trace | active | passive per-stage recorder of one synthesised row for the web pipeline inspector; see [task.ns](ns.md#tracing-a-row) |
