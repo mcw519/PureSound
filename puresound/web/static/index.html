@@ -409,8 +409,8 @@
                 <section class="panel world-stage">
                   <div class="world-panel-head">
                     <p class="eyebrow" id="world-stage-title" data-i18n>Room · seen from above</p>
-                    <div class="segmented" id="world-view" role="group" aria-label="Room view" data-i18n-attr="aria-label"><button type="button" data-world-view="plan" aria-pressed="true" data-i18n>Floor plan</button><button type="button" data-world-view="3d" aria-pressed="false">3-D</button></div>
-                    <p class="panel-help" id="world-stage-help" data-i18n>Drag a numbered keyframe or the microphone. Double-click the floor to put the selected source there at the timeline's time.</p>
+                    <div class="world-result-actions"><button class="button button-secondary button-small" id="world-add-obstacle" type="button" title="A screen between the microphone and the selected source" data-i18n-attr="title" data-i18n>+ Obstacle</button><div class="segmented" id="world-view" role="group" aria-label="Room view" data-i18n-attr="aria-label"><button type="button" data-world-view="plan" aria-pressed="true" data-i18n>Floor plan</button><button type="button" data-world-view="3d" aria-pressed="false">3-D</button></div></div>
+                    <p class="panel-help" id="world-stage-help" data-i18n>Drag a numbered keyframe, the round handle that sets where it faces, an obstacle or the microphone. Double-click the floor to put the selected source there at the timeline's time.</p>
                   </div>
                   <div class="world-view">
                     <svg id="world-plan" role="group" aria-label="Floor plan with source paths" data-i18n-attr="aria-label" viewBox="0 0 640 440"></svg>
@@ -434,15 +434,13 @@
                     </div>
                   </div>
                   <div class="world-cell-banner" id="world-cell-banner" hidden></div>
-                  <div id="world-deck"></div>
-                  <div class="world-comparison" id="world-comparison" hidden></div>
-                  <details class="world-evaluation">
-                  <summary data-i18n>Scores and reference policy</summary>
                   <div class="world-policy-row"><span class="world-policy-label" data-i18n>Score against</span><div class="segmented" data-world-policy role="radiogroup" aria-label="Score against" data-i18n-attr="aria-label"></div></div>
                   <p class="panel-help" id="world-policy-help"></p>
                   <div class="world-stats" id="world-stats"></div>
+                  <div class="world-levels" id="world-levels" hidden></div>
                   <p class="form-note" id="world-result-note"></p>
-                  </details>
+                  <div id="world-deck"></div>
+                  <div class="world-comparison" id="world-comparison" hidden></div>
                   <div id="world-transcribe"></div>
                 </section>
               </div>
@@ -451,9 +449,11 @@
                   <div class="world-panel-head">
                     <div><p class="eyebrow" data-i18n>Limit map</p><h2 class="world-result-title" id="world-map-title"></h2></div>
                     <div class="world-policy-row"><span class="world-policy-label" data-i18n>Score against</span><div class="segmented" data-world-policy role="radiogroup" aria-label="Score against" data-i18n-attr="aria-label"></div></div>
-                    <p class="panel-help" data-i18n>Each cell renders the scene once with the model and shows the output's SI-SDR against the chosen target. Shading only compares cells within this map. Open a cell to listen to it.</p>
+                    <p class="panel-help" data-i18n>Each cell renders the scene once with the model and scores the output against the chosen target: its SI-SDR, or how far that is from the microphone's. Shading only compares cells within this map. Open a cell to listen to it.</p>
                   </div>
-                  <button class="empty-state" id="world-map-empty" type="button" data-open-inspector="world"><strong data-i18n>No map yet</strong><span data-i18n>Pick two parameters and their values in Settings, then run the sweep.</span></button>
+                  <fieldset class="world-map-setup" id="world-map-setup"></fieldset>
+                  <button class="empty-state" id="world-map-empty" type="button"><strong data-i18n>No map yet</strong><span data-i18n>Pick two parameters and their values above, then run the sweep.</span></button>
+                  <div class="segmented world-map-value" id="world-map-value" role="group" aria-label="Cell value" data-i18n-attr="aria-label" hidden><button type="button" data-map-value="output" aria-pressed="true" data-i18n>Output SI-SDR</button><button type="button" data-map-value="change" aria-pressed="false" data-i18n>Change from the microphone</button></div>
                   <label class="field" id="world-map-provider-row" hidden><span data-i18n>Map comparison</span><select class="control" id="world-map-provider"><option value="puresound">PureSound</option><option value="aicoustics">ai-coustics</option><option value="difference" data-i18n>ai-coustics − PureSound</option></select></label>
                   <div class="world-map" id="world-map" hidden></div>
                   <div class="world-map-legend" id="world-map-legend" hidden></div>
@@ -686,7 +686,7 @@
       <div class="dialog-head"><h2 id="help-world-title" data-i18n>About Acoustic world</h2><button class="button button-ghost button-icon button-small" data-dialog-close type="button" aria-label="Close" data-i18n-attr="aria-label">×</button></div>
       <div class="dialog-body">
         <h3 data-i18n>Build a scene</h3>
-        <p data-i18n>Start from a preset, then add talkers and noise sources under Settings › Sources — up to eight — and give each a role: target talker, other talker or noise. A source either stays still or follows its keyframes: a time, a position and the direction it faces. Drag the numbered points on the floor plan or type the values; double-click the floor to put the selected source there at the timeline's time — as a new keyframe, or by moving the one already at that time.</p>
+        <p data-i18n>Start from a preset, then add talkers and noise sources under Settings › Sources — up to eight — and give each a role: target talker, other talker or noise. A source either stays still or follows its keyframes: a time, a position and the direction it faces. Drag the numbered points on the floor plan, and the round handle on the selected one to turn it, or type the values; double-click the floor to put the selected source there at the timeline's time — as a new keyframe, or by moving the one already at that time.</p>
         <p data-i18n>Problems show up while you edit — a keyframe outside the room, too close to the microphone or inside an obstacle, or a path faster than walking pace — and Render stays off until they are fixed.</p>
         <h3 data-i18n>What is rendered</h3>
         <p data-i18n>Every path from a source to the microphone — the direct sound and reflections up to second order — follows the motion continuously, with Doppler shift, a talker's measured directivity, wall absorption and sound bending around obstacles. The reverberant tail is matched to the room's materials. The renderer and its limits are described in docs/algorithms/audio/dynamic_scene.md.</p>

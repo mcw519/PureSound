@@ -211,6 +211,30 @@ def test_materials_are_redrawn_for_a_room_type_and_seed():
     assert office["seed"] == 3 and office["sources"] == broken["sources"]
 
 
+def test_levels_report_each_source_and_the_ratios_between_roles():
+    from types import SimpleNamespace
+
+    from puresound.evaluation.world import world_levels
+
+    tone = np.sin(np.arange(1600) * 0.3)
+    hiss = np.cos(np.arange(1600) * 1.1)
+    rendered = SimpleNamespace(
+        mixture=tone + 0.1 * hiss,
+        stems={"a": tone, "b": 0.5 * tone, "n": 0.1 * hiss},
+        timeline={"sources": {"a": {"role": "target"}, "b": {"role": "interferer"}, "n": {"role": "noise"}}},
+    )
+    levels = world_levels(rendered)
+    assert levels["sources_dbfs"]["a"] - levels["sources_dbfs"]["b"] == pytest.approx(20 * np.log10(2))
+    assert levels["target_to_interferer_db"] == pytest.approx(20 * np.log10(2))
+    # The two talkers add in amplitude: 1.5 times the tone, over the noise.
+    assert levels["speech_to_noise_db"] == pytest.approx(
+        20 * np.log10(1.5) + levels["sources_dbfs"]["a"] - levels["sources_dbfs"]["n"]
+    )
+    rendered.timeline["sources"]["b"]["role"] = "target"
+    quiet = world_levels(rendered)
+    assert quiet["target_to_interferer_db"] is None and quiet["speech_to_noise_db"] is not None
+
+
 def test_running_sweeps_poll_cell_scores_without_audio():
     from puresound.web.world import sweep_progress
 
@@ -218,12 +242,13 @@ def test_running_sweeps_poll_cell_scores_without_audio():
     result = {
         "axes": [{"parameter": "noise_db", "values": [0]}, {"parameter": "interferer_db", "values": [0, 6]}],
         "cells": [
-            {"index": 0, "x": 0, "y": 0, "status": "succeeded", "result": {"output_urls": {"input": "/x"}, "metrics": {"fixed": {"output": {"si_sdr_db": 4.5}}, "near": {"output": None}}}},
+            {"index": 0, "x": 0, "y": 0, "status": "succeeded", "result": {"output_urls": {"input": "/x"}, "metrics": {"fixed": {"input": {"si_sdr_db": 1.5}, "output": {"si_sdr_db": 4.5}}, "near": {"output": None}}}},
             {"index": 1, "x": 0, "y": 6, "status": "queued"},
         ],
     }
     progress = sweep_progress(result)
     assert progress["cells"][0]["si_sdr_db"] == {"fixed": 4.5, "near": None}
+    assert progress["cells"][0]["input_si_sdr_db"] == {"fixed": 1.5, "near": None}
     assert progress["cells"][1]["status"] == "queued" and "result" not in progress["cells"][1]
 
 

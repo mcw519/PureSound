@@ -382,7 +382,8 @@
     }
 
     /* Per-frame side information (e.g. VAD heads): [{ label, values, hopSeconds,
-     * offsetSeconds, color, range: [low, high] }], drawn as line lanes. */
+     * offsetSeconds, color, range: [low, high], gaps }], drawn as line lanes.
+     * With `gaps`, frames that have no value are shaded. */
     setCurves(curves) {
       this.curves = (curves || []).filter((curve) => curve?.values?.length);
       this.curvesPanel.hidden = !this.curves.length;
@@ -1203,6 +1204,12 @@
         const [low, high] = curve.range || [0, 1];
         const hop = curve.hopSeconds || 0.01;
         const offset = curve.offsetSeconds || 0;
+        if (curve.gaps) {
+          context.fillStyle = "rgba(255,255,255,.1)";
+          curve.values.forEach((value, frame) => {
+            if (!Number.isFinite(value)) context.fillRect((offset + (frame - 0.5) * hop - start) / (end - start) * width, 0, hop / (end - start) * width, height);
+          });
+        }
         context.strokeStyle = "rgba(255,255,255,.12)";
         context.beginPath(); context.moveTo(0, height / 2); context.lineTo(width, height / 2); context.stroke();
         context.strokeStyle = curve.color || "#7ee0a1";

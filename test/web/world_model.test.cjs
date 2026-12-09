@@ -54,6 +54,9 @@ test("roles separate the target, the other talker and noise", () => {
 
 test("keyframe issues point at the keyframe that breaks a rule", () => {
   const s = scene();
+  // The fixture's talker walks through its screen, which the server refuses.
+  assert.deepEqual(M.keyframeIssues(s, LIMITS), [{ source: 0, key: 1, kind: "crosses" }]);
+  s.room.objects[0].z_max = 1.2; // now it passes over the screen
   assert.deepEqual(M.keyframeIssues(s, LIMITS), []);
   s.sources[0].keyframes[1].time_s = 1; // 2.8 m in 1 s
   s.sources[0].keyframes.push({ time_s: 0.5, position_m: [1.1, 2.5, 1.4], yaw_deg: 0, pitch_deg: 0 });
@@ -249,4 +252,86 @@ test('a short syllable between fronts is visible and then fades', () => {
   const trace = {levels, frameSeconds: 0.02};
   assert(M.volumeRipples(trace, 0.3).length > 0);
   assert.deepEqual(M.volumeRipples(trace, 1.4), []);
+});
+
+const screen = { object_id: "screen", footprint: [[2.6, 2.1], [3, 2.1], [3, 2.9], [2.6, 2.9]], z_min: 0, z_max: 1.6 };
+
+test("a segment touches an obstacle only inside its footprint and height", () => {
+  assert.equal(M.segmentHitsObject([1, 2.5, 1.4], [4.5, 2.5, 1.5], screen), true);
+  assert.equal(M.segmentHitsObject([1, 3.5, 1.4], [4.5, 3.5, 1.5], screen), false);
+  // Over the top: the segment is above 1.6 m where it passes the footprint.
+  assert.equal(M.segmentHitsObject([1, 2.5, 1.7], [4.5, 2.5, 1.8], screen), false);
+  // Rising through the top edge inside the footprint.
+  assert.equal(M.segmentHitsObject([2.8, 2.5, 1], [2.8, 2.5, 2], screen), true);
+  // Touching a corner counts, as on the server.
+  assert.equal(M.segmentHitsObject([2, 1.5, 1], [3.2, 2.7, 1], screen), true);
+  // A screen thinner than any sampling step is still found.
+  const thin = { ...screen, footprint: [[2.8, 2.1], [2.801, 2.1], [2.801, 2.9], [2.8, 2.9]] };
+  assert.equal(M.segmentHitsObject([1, 2.5, 1.4], [4.5, 2.5, 1.5], thin), true);
+});
+
+test("an obstacle between a source and the microphone blocks the line of sight", () => {
+  const s = scene();
+  s.room.objects = [screen];
+  assert.equal(M.sightBlocked(s, [4.5, 2.5, 1.5]), true);
+  assert.equal(M.sightBlocked(s, [4.5, 4.5, 1.5]), false);
+});
+
+test("obstacles move and resize inside the room and keep their shape", () => {
+  const s = scene();
+  s.room.objects = [structuredClone(screen)];
+  assert.deepEqual(M.objectBounds(screen).map((v) => Math.round(v * 1000) / 1000), [2.6, 2.1, 0.4, 0.8]);
+  const moved = M.withObjectBounds(s, 0, [5.9, -1, 0.4, 0.8]);
+  assert.deepEqual(moved.room.objects[0].footprint, [[5.6, 0], [6, 0], [6, 0.8], [5.6, 0.8]]);
+  const small = M.withObjectBounds(s, 0, [1, 1, 0, 9]);
+  assert.deepEqual(M.objectBounds(small.room.objects[0]).map((v) => Math.round(v * 1000) / 1000), [1, 0, 0.05, 5]);
+  assert.deepEqual(s.room.objects[0].footprint, screen.footprint);
+});
+
+test("a new obstacle stands between the microphone and the source, broadside to it", () => {
+  const s = scene();
+  s.room.objects = [];
+  s.room.materials = { wall: {} };
+  const bounds = (object) => M.objectBounds(object).map((v) => Math.round(v * 100) / 100);
+  // Nothing walks between the microphone and talker b, so the screen stands halfway.
+  const halfway = M.addObstacle(s, [4.8, 3.8, 1.5], 8);
+  assert.deepEqual(bounds(halfway.scene.room.objects[0]), [2.85, 2.75, 0.1, 0.8]);
+  // Talker a walks the line to the microphone as far as x = 1.7: the screen
+  // takes the nearest spot the path leaves free.
+  const added = M.addObstacle(s, [4.5, 2.5, 1.5], 8);
+  const object = added.scene.room.objects[added.index];
+  assert.deepEqual(bounds(object), [1.3, 2.1, 0.1, 0.8]);
+  assert.deepEqual(M.keyframeIssues(added.scene, LIMITS), []);
+  // That spot taken, the next one stands beside the line rather than on the path.
+  const again = M.addObstacle(added.scene, [4.5, 2.5, 1.5], 8);
+  assert.deepEqual(bounds(again.scene.room.objects[1]), [2.7, 2.7, 0.1, 0.8]);
+  assert.deepEqual(M.keyframeIssues(again.scene, LIMITS), []);
+  assert.equal(object.object_id, "obstacle-1");
+  assert.equal(M.sightBlocked(added.scene, [4.5, 2.5, 1.5]), true);
+  const beside = M.addObstacle(added.scene, [1, 4.5, 1.5], 8).scene.room.objects[1];
+  assert.deepEqual(M.objectBounds(beside).map((v) => Math.round(v * 100) / 100), [0.6, 3.45, 0.8, 0.1]);
+  assert.equal(beside.object_id, "obstacle-2");
+  assert.equal(M.addObstacle(added.scene, [4.5, 2.5, 1.5], 1), null);
+});
+
+test("a change is shaded against the largest change either side of zero", () => {
+  assert.equal(M.signedShade(-3, [-3, 1.5, null]), -1);
+  assert.equal(M.signedShade(1.5, [-3, 1.5, null]), 0.5);
+  assert.equal(M.signedShade(0, [0, 0]), 0);
+  assert.equal(M.signedShade(null, [1]), null);
+});
+
+test("a label takes the first corner that is free and inside the plan, and keeps its side", () => {
+  const frame = [0, 0, 200, 200];
+  assert.deepEqual(M.placeLabel([], frame, 100, 100, 50, 12), { corner: 0, left: 110, top: 78 });
+  // Another label already sits up and to the right.
+  const taken = [[110, 78, 160, 90]];
+  assert.equal(M.placeLabel(taken, frame, 100, 100, 50, 12).corner, 1);
+  assert.equal(taken.length, 2);
+  // Against the right edge it reads leftward; a label that was below stays below.
+  assert.equal(M.placeLabel([], frame, 190, 100, 50, 12).corner, 1);
+  assert.deepEqual(M.placeLabel([], frame, 100, 100, 50, 12, 2), { corner: 2, left: 110, top: 110 });
+  // Nowhere free: the corner that overlaps least.
+  const crowded = [[0, 0, 200, 99], [0, 101, 95, 200]];
+  assert.equal(M.placeLabel(crowded, frame, 100, 100, 50, 12).corner, 2);
 });

@@ -117,11 +117,137 @@
     return point[2] >= object.z_min && point[2] <= object.z_max && insidePolygon(point, object.footprint);
   }
 
+  function turn(a, b, c) {
+    return Math.sign((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]));
+  }
+
+  function within(a, b, c) {
+    return Math.min(a[0], b[0]) <= c[0] && c[0] <= Math.max(a[0], b[0]) && Math.min(a[1], b[1]) <= c[1] && c[1] <= Math.max(a[1], b[1]);
+  }
+
+  /* Whether floor segments ab and cd share a point. */
+  function segmentsMeet(a, b, c, d) {
+    const [abc, abd, cda, cdb] = [turn(a, b, c), turn(a, b, d), turn(c, d, a), turn(c, d, b)];
+    if (abc !== abd && cda !== cdb) return true;
+    return (abc === 0 && within(a, b, c)) || (abd === 0 && within(a, b, d)) || (cda === 0 && within(c, d, a)) || (cdb === 0 && within(c, d, b));
+  }
+
+  /* Whether the segment from a to b touches an obstacle (a vertical prism):
+   * the server's rule for a path that crosses one, and for a blocked line of
+   * sight. */
+  function segmentHitsObject(a, b, object) {
+    let from = 0;
+    let to = 1;
+    const rise = b[2] - a[2];
+    if (Math.abs(rise) < 1e-10) {
+      if (a[2] < object.z_min || a[2] > object.z_max) return false;
+    } else {
+      const first = (object.z_min - a[2]) / rise;
+      const second = (object.z_max - a[2]) / rise;
+      from = Math.max(0, Math.min(first, second));
+      to = Math.min(1, Math.max(first, second));
+      if (from > to) return false;
+    }
+    const at = (u) => [a[0] + u * (b[0] - a[0]), a[1] + u * (b[1] - a[1])];
+    const [p, q] = [at(from), at(to)];
+    const polygon = object.footprint;
+    return insidePolygon(p, polygon) || insidePolygon(q, polygon) || polygon.some((corner, i) => segmentsMeet(p, q, corner, polygon[(i + 1) % polygon.length]));
+  }
+
+  /* Whether an obstacle stands between a point and the microphone. */
+  function sightBlocked(scene, point) {
+    const mic = micPosition(scene);
+    return scene.room.objects.some((object) => segmentHitsObject(point, mic, object));
+  }
+
+  /* An obstacle's floor rectangle as [x, y, width, depth]. */
+  function objectBounds(object) {
+    const xs = object.footprint.map((point) => point[0]);
+    const ys = object.footprint.map((point) => point[1]);
+    const x = Math.min(...xs);
+    const y = Math.min(...ys);
+    return [x, y, Math.max(...xs) - x, Math.max(...ys) - y];
+  }
+
+  /* Move or resize obstacle `index` to `bounds`, kept inside the room and at
+   * least 5 cm on a side; the footprint keeps its shape. */
+  function withObjectBounds(scene, index, bounds) {
+    const next = structuredClone(scene);
+    const object = next.room.objects[index];
+    const dims = next.room.dimensions_m;
+    const old = objectBounds(object);
+    const width = clamp(bounds[2], 0.05, dims[0]);
+    const depth = clamp(bounds[3], 0.05, dims[1]);
+    const x = clamp(bounds[0], 0, dims[0] - width);
+    const y = clamp(bounds[1], 0, dims[1] - depth);
+    const place = (value) => Math.round(value * 1000) / 1000;
+    object.footprint = object.footprint.map(([px, py]) => [place(x + ((px - old[0]) * width) / old[2]), place(y + ((py - old[1]) * depth) / old[3])]);
+    return next;
+  }
+
+  /* Add a 1.8 m high screen halfway between the microphone and `point`,
+   * broadside to the line between them, so it blocks the direct sound.
+   * Returns { scene, index }, or null at the obstacle limit. */
+  function addObstacle(scene, point, limit) {
+    if (scene.room.objects.length >= limit) return null;
+    const next = structuredClone(scene);
+    const { objects, materials, dimensions_m: dims } = next.room;
+    const mic = micPosition(next);
+    let n = 1;
+    while (objects.some((object) => object.object_id === `obstacle-${n}`)) n += 1;
+    const along = Math.abs(point[0] - mic[0]) >= Math.abs(point[1] - mic[1]);
+    const [width, depth] = along ? [0.1, 0.8] : [0.8, 0.1];
+    const place = (value) => Math.round(value * 100) / 100;
+    const screen = { object_id: `obstacle-${n}`, family: "partition", z_min: 0, z_max: Math.min(1.8, dims[2]),
+      material_id: Object.keys(materials)[0], absorption: 0.3, scattering: 0.1, transmission: 0 };
+    const at = (share, aside = 0) => {
+      const x = clamp(mic[0] + share * (point[0] - mic[0]) + (along ? 0 : aside) - width / 2, 0, dims[0] - width);
+      const y = clamp(mic[1] + share * (point[1] - mic[1]) + (along ? aside : 0) - depth / 2, 0, dims[1] - depth);
+      const [x0, y0, x1, y1] = [place(x), place(y), place(x + width), place(y + depth)];
+      return { ...screen, footprint: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] };
+    };
+    // Halfway if nothing is in the way there, else the nearest spot along the
+    // line that no source stands in or walks through and no obstacle occupies,
+    // else beside the line, where it is at least free to be dragged from.
+    const apart = (a, b) => {
+      const [ax, ay, aw, ad] = objectBounds(a);
+      const [bx, by, bw, bd] = objectBounds(b);
+      return ax >= bx + bw || bx >= ax + aw || ay >= by + bd || by >= ay + ad;
+    };
+    const clear = (object) => !insideObject(mic, object) && objects.every((other) => apart(object, other)) && next.sources.every((source) => source.keyframes.every((key, k) =>
+      !insideObject(key.position_m, object) && (k === 0 || !segmentHitsObject(source.keyframes[k - 1].position_m, key.position_m, object))));
+    const spots = [...[0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8, 0.1, 0.9].map((share) => at(share)), ...[1, -1, 2, -2, 3, -3].map((step) => at(0.5, step * 0.6))];
+    objects.push(spots.find(clear) || spots[0]);
+    return { scene: next, index: objects.length - 1 };
+  }
+
+  /* Where a label of width × height goes beside the point (x, y) on the plan:
+   * the corner, counted from `prefer` so a label keeps its side while it can,
+   * that stays inside `bounds` and overlaps the `taken` boxes least.  Boxes
+   * are [left, top, right, bottom]; the chosen one joins `taken`. */
+  function placeLabel(taken, bounds, x, y, width, height, prefer = 0, gap = 10) {
+    let best = null;
+    for (let i = 0; i < 4; i += 1) {
+      const corner = (prefer + i) % 4;
+      const left = corner % 2 ? x - gap - width : x + gap;
+      const top = corner < 2 ? y - gap - height : y + gap;
+      const box = [left, top, left + width, top + height];
+      const outside = Math.max(0, bounds[0] - box[0]) + Math.max(0, box[2] - bounds[2]) + Math.max(0, bounds[1] - box[1]) + Math.max(0, box[3] - bounds[3]);
+      const overlap = taken.reduce((sum, other) => sum
+        + Math.max(0, Math.min(box[2], other[2]) - Math.max(box[0], other[0])) * Math.max(0, Math.min(box[3], other[3]) - Math.max(box[1], other[1])), 0);
+      const cost = overlap + outside * height;
+      if (!best || cost < best.cost - 1e-9) best = { corner, box, cost };
+      if (cost === 0) break;
+    }
+    taken.push(best.box);
+    return { corner: best.corner, left: best.box[0], top: best.box[1] };
+  }
+
   /* Problems the editor can see without the server, as { source, key, kind }
    * so the table and plan can mark the exact keyframe (a "speed" issue marks
    * the segment that ends there).  The server's validation stays
    * authoritative; these only point at where to look.  Kinds: outside, mic,
-   * obstacle, start, order, range, speed. */
+   * obstacle, start, order, range, speed, crosses. */
   function keyframeIssues(scene, limits) {
     const issues = [];
     const dims = scene.room.dimensions_m;
@@ -142,6 +268,7 @@
         const moved = distance(p, previous.position_m);
         if (dt <= 0) add("order");
         else if (moved / dt > limits.speed_m_s + 1e-9) add("speed", { speed: moved / dt });
+        if (moved > 1e-10 && scene.room.objects.some((object) => segmentHitsObject(previous.position_m, p, object))) add("crosses");
       });
     });
     return issues;
@@ -372,6 +499,14 @@
     return high > low ? (value - low) / (high - low) : 0.5;
   }
 
+  /* -1..1 position of `value` against the largest magnitude in a map, for
+   * shading a change either side of zero. */
+  function signedShade(value, values) {
+    const reach = Math.max(0, ...values.filter(Number.isFinite).map(Math.abs));
+    if (!Number.isFinite(value)) return null;
+    return reach > 0 ? value / reach : 0;
+  }
+
   /* Merge a re-run of some cells into the map they came from. */
   function mergeCells(previous, update) {
     if (!previous || !update.request?.cell_indices) return update;
@@ -386,27 +521,34 @@
     angleDelta,
     cellPosition,
     distance,
+    addObstacle,
     addSource,
     defaultPolicy,
     insideObject,
     isStill,
     isTalker,
     keyframeIssues,
+    placeLabel,
     mergeCells,
     micPosition,
     nearWeight,
+    objectBounds,
     parseValues,
     planTransform,
     pose,
     removeSource,
     roleShade,
+    segmentHitsObject,
     segmentSpeed,
     shade,
     shadeColor,
+    sightBlocked,
+    signedShade,
     sourceRole,
     sourceState,
     withDuration,
     withKeyframe,
+    withObjectBounds,
     withRole,
     withRoomSize,
     withStill,
