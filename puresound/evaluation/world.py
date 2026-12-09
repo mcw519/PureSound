@@ -31,6 +31,32 @@ PURPOSES = {
 }
 
 
+def _dbfs(samples):
+    power = float(np.mean(np.asarray(samples, dtype=np.float64) ** 2))
+    return float(10 * np.log10(max(power, 1e-12)))
+
+
+def world_levels(rendered):
+    """RMS level over the whole render of the mixture and of each source at
+    the microphone, with the level of all talkers over all noise and of the
+    target talkers over the other talkers (``None`` without both sides)."""
+    roles = {name: source["role"] for name, source in rendered.timeline["sources"].items()}
+
+    def together(*wanted):
+        stems = [rendered.stems[name] for name, role in roles.items() if role in wanted]
+        return _dbfs(np.sum(stems, axis=0)) if stems else None
+
+    def ratio(over, under):
+        return None if over is None or under is None else over - under
+
+    return {
+        "mixture_dbfs": _dbfs(rendered.mixture),
+        "sources_dbfs": {name: _dbfs(stem) for name, stem in rendered.stems.items()},
+        "speech_to_noise_db": ratio(together("target", "interferer"), together("noise")),
+        "target_to_interferer_db": ratio(together("target"), together("interferer")),
+    }
+
+
 def world_metrics(rendered, enhanced):
     """Scores of ``enhanced`` against each reference, whole-file and per 1 s
     window (0.5 s hop).  A silent reference reports the output's level."""

@@ -78,6 +78,7 @@
     order: (v) => t("Keyframe {n} of {source} must come later than keyframe {previous}.", v),
     range: (v) => t("Keyframe {n} of {source} lies outside the scene's {duration} s.", v),
     speed: (v) => t("{source} moves at {speed} m/s into keyframe {n}; the limit is {limit} m/s.", v),
+    crosses: (v) => t("The path of {source} into keyframe {n} crosses an obstacle.", v),
     clip: (v) => t("{source} needs {seconds} s for its complete clip. Increase the scene length to at least {end} s, start earlier, or choose a shorter recording.", v),
   };
   // Keyframe columns: field, header, step, shown only with "Height and pitch".
@@ -90,7 +91,9 @@
     ["pitch", () => t("Pitch · °"), 5, true],
   ];
   // The plan's drawing size follows its box, so text keeps its size on phones.
-  const PLAN = { minWidth: 340, maxWidth: 820, aspect: 0.69, pad: 34 };
+  // Beside a result it is drawn low, so the player fits under it.
+  const PLAN = { minWidth: 340, maxWidth: 820, aspect: 0.69, compact: 330, pad: 34 };
+  const OBSTACLES = 8;
 
   const state = {
     overview: null,
@@ -125,6 +128,10 @@
     surfaceChoice: "0",
     materialProperty: "absorption",
     obstacleIndex: 0,
+    pick: null,
+    mapValue: "output",
+    labelCorners: [],
+    planBoxes: { taken: [], frame: [0, 0, 0, 0] },
     device: null,
     room: null,
     roomShown: false,
@@ -195,6 +202,17 @@
       if (button) setPolicy(button.dataset.policy);
     }));
     $("#world-map").addEventListener("click", onMapClick);
+    $("#world-map-empty").addEventListener("click", run);
+    $("#world-add-obstacle").addEventListener("click", addObstacle);
+    $("#world-map-value").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-map-value]");
+      if (!button) return;
+      state.mapValue = button.dataset.mapValue;
+      renderMap();
+    });
+    const setup = $("#world-map-setup");
+    setup.addEventListener("change", onSettingChange);
+    setup.addEventListener("input", onSettingInput);
     $("#world-map-provider").addEventListener("change", (event) => { state.mapProvider = event.target.value; renderMap(); });
     $("#world-cell-banner").addEventListener("click", (event) => { if (event.target.closest("[data-action=back-to-map]")) setTab("map"); });
     const settings = $("#world-settings");
@@ -226,7 +244,6 @@
     });
     $("#world-scene").hidden = tab !== "scene";
     $("#world-map-view").hidden = tab !== "map";
-    $$(".world-sweep-only").forEach((node) => { node.hidden = tab !== "map"; });
     updateRunButton();
     if (tab === "scene") drawStage();
   }
@@ -238,7 +255,7 @@
     $("#world-plan").toggleAttribute("hidden", view !== "plan");
     $("#world-3d").hidden = view !== "3d";
     $("#world-stage-title").textContent = t(view === "plan" ? "Room · seen from above" : "Room · 3-D");
-    $("#world-stage-help").textContent = t(view === "plan" ? "Drag a numbered keyframe or the microphone. Double-click the floor to put the selected source there at the timeline's time." : "Drag to turn, scroll to zoom, right-drag to pan. Paths are edited on the floor plan.");
+    $("#world-stage-help").textContent = t(view === "plan" ? "Drag a numbered keyframe, the round handle that sets where it faces, an obstacle or the microphone. Double-click the floor to put the selected source there at the timeline's time." : "Drag to turn, scroll to zoom, right-drag to pan. Paths are edited on the floor plan.");
     if (view === "3d") showRoom3d();
   }
 
@@ -281,6 +298,7 @@
     state.deviceTrack = null;
     state.deviceNote = null;
     $("#world-results").hidden = true;
+    $(".world-stage").classList.remove("has-result");
     $("#world-empty").hidden = false;
     $("#world-play").disabled = true;
   }
@@ -323,6 +341,7 @@
         <div class="field"><label for="world-material">${esc(t("Room type"))}</label>
           <select class="control" id="world-material" data-scene="material">${state.overview.materials.map((name) => `<option value="${esc(name)}"${name === room.room_type ? " selected" : ""}>${esc(MATERIALS[name]?.() || name)}</option>`).join("")}</select>
           <small>${esc(t("Wall, floor and ceiling materials typical of this room."))}</small></div>
+        <div class="world-rt60" id="world-rt60">${rt60Table()}</div>
         <p class="world-subhead">${esc(t("Size · m"))}</p>
         <div class="world-grid-3">${[t("Width"), t("Depth"), t("Height")].map((name, axis) => numberField(`world-dim-${axis}`, name, dims[axis], { min: 1.5, max: 30, step: 0.1, attrs: `data-scene="dim" data-axis="${axis}"` })).join("")}</div>
         <p class="world-subhead">${esc(t("Microphone · m"))}</p>
@@ -332,7 +351,8 @@
       <section class="inspector-section">
         <p class="eyebrow">${esc(t("Acoustic simulation"))}</p>
         ${selectField("world-renderer", t("Room renderer"), scene.rir_algorithm || "legacy", [["legacy", t("Legacy")], ["v2", "V2"]], 'data-scene="renderer"')}
-        ${scene.rir_algorithm === "v2" ? v2Settings(open) : ""}
+        ${scene.rir_algorithm === "v2" ? `<small class="field-hint">${esc(t("V2 uses material-aware moving paths and a multiband reverberant tail."))}</small>
+          <details class="world-v2-group" data-v2-group="advanced"${open.has("advanced") ? " open" : ""}><summary>${esc(t("Advanced renderer settings"))}</summary><div>${v2Settings(open)}</div></details>` : ""}
       </section>
       <section class="inspector-section">
         <p class="eyebrow">${esc(t("Model"))}</p>
@@ -344,13 +364,13 @@
       <section class="inspector-section">
         <div class="world-section-head"><p class="eyebrow">${esc(t("Sources"))}</p>
           <label class="world-inline-toggle"><input type="checkbox" data-action="toggle-heights"${state.heights ? " checked" : ""} /> ${esc(t("Height and pitch"))}</label></div>
-        ${scene.sources.map((source, s) => sourceFieldset(source, s)).join("")}
+        ${scene.sources.map((source, s) => (s === state.selected.source ? sourceFieldset(source, s) : sourceSummary(source, s))).join("")}
         ${addSourceRow()}
       </section>
-      <section class="inspector-section world-sweep-only"${state.tab === "map" ? "" : " hidden"}>
-        <p class="eyebrow">${esc(t("Limit map"))}</p>
-        ${state.axes.map((axis, a) => axisFields(axis, a)).join("")}
-        <p class="field-hint" id="world-sweep-summary"></p>
+      <section class="inspector-section">
+        <p class="eyebrow">${esc(t("Obstacles"))}</p>
+        ${obstacleSettings(room)}
+        <small class="field-hint">${esc(t("On the floor plan, drag an obstacle to move it and its corners to resize it."))}</small>
       </section>
       <section class="inspector-section">
         <p class="eyebrow">${esc(t("Scene file"))}</p>
@@ -363,8 +383,26 @@
     </fieldset>`;
     host.scrollTop = scrollTop;
     $("#world-settings-form").disabled = Boolean(state.job);
-    renderSweepSummary();
+    renderSweepSetup();
     markIssues();
+  }
+
+  /* The limit map's two axes, in the map's own panel. */
+  function renderSweepSetup() {
+    const host = $("#world-map-setup");
+    host.innerHTML = `${state.axes.map((axis, a) => axisFields(axis, a)).join("")}<p class="field-hint" id="world-sweep-summary"></p>`;
+    host.disabled = Boolean(state.job);
+    renderSweepSummary();
+  }
+
+  /* Sabine decay time per octave band, as the server last predicted it. */
+  function rt60Table() {
+    const bands = Object.entries(state.scene.room.predicted_octave_rt60_s || {}).filter(([hz]) => Number(hz) <= 4000);
+    if (!bands.length) return "";
+    return `<table><caption>${esc(t("Predicted RT60 · s"))}</caption>
+      <thead><tr>${bands.map(([hz]) => `<th scope="col">${Number(hz) >= 1000 ? `${Number(hz) / 1000}k` : esc(hz)}</th>`).join("")}<th scope="col">Hz</th></tr></thead>
+      <tbody><tr>${bands.map(([, seconds]) => `<td>${fixed(seconds)}</td>`).join("")}<td></td></tr></tbody></table>
+      <small class="field-hint">${esc(t("Sabine estimate from the wall, floor and ceiling materials; obstacles and air absorption are not counted."))}</small>`;
   }
 
   function numberField(id, label, value, { min, max, step, attrs = "", hint = "" }) {
@@ -401,8 +439,7 @@
     const toggle = (label, attrs, checked) => `<label class="toggle-row"><input type="checkbox" ${attrs}${checked ? " checked" : ""} /><span class="toggle-ui"></span><span>${esc(label)}</span></label>`;
     const envNumber = (name, key, min, max, step) => numberField(`world-env-${key}`, name, env[key], { min, max, step, attrs: `data-world-env="${key}"` });
     const micField = (name, key, value, min, max) => numberField(`world-mic-${key}`, name, value, { min, max, step: 1, attrs: `data-world-mic="${key}"` });
-    return `<small class="field-hint">${esc(t("V2 uses material-aware moving paths and a multiband reverberant tail."))}</small>
-      ${group("environment", t("Air and microphone"), `
+    return `${group("environment", t("Air and microphone"), `
         <div class="world-grid-2">
           ${envNumber(t("Temperature · °C"), "temperature_c", -50, 60, 0.5)}
           ${envNumber(t("Relative humidity · %"), "relative_humidity_percent", 0, 100, 1)}
@@ -416,7 +453,6 @@
           ${micField(t("Microphone pitch · °"), "pitch", mic.pose.orientation_ypr_deg[1], -90, 90)}
         </div>`)}
       ${group("surfaces", t("Surface materials"), surfaceSettings(room))}
-      ${group("objects", t("Obstacles"), obstacleSettings(room))}
       ${group("propagation", t("Propagation and reflections"), `
         <div class="world-grid-2">
           ${numberField("world-reflection-order", t("Reflection order"), scene.max_order, { min: 0, max: state.limits.reflection_order, step: 1, attrs: 'data-scene="reflection-order"' })}
@@ -463,10 +499,10 @@
   function obstacleSettings(room) {
     state.obstacleIndex = Math.max(0, Math.min(state.obstacleIndex, room.objects.length - 1));
     const item = room.objects[state.obstacleIndex];
-    const actions = `<div class="world-file-actions"><button class="button button-secondary button-small" type="button" data-action="add-obstacle"${room.objects.length >= 8 ? " disabled" : ""}>${esc(t("Add obstacle"))}</button>
+    const actions = `<div class="world-file-actions"><button class="button button-secondary button-small" type="button" data-action="add-obstacle"${room.objects.length >= OBSTACLES ? " disabled" : ""}>${esc(t("+ Obstacle"))}</button>
       ${item ? `<button class="button button-secondary button-small" type="button" data-action="remove-obstacle">${esc(t("Remove obstacle"))}</button>` : ""}</div>`;
     if (!item) return actions;
-    const [x, y, width, depth] = obstacleBounds(item);
+    const [x, y, width, depth] = M.objectBounds(item);
     const fields = [["x", "X · m", x, room.dimensions_m[0]], ["y", "Y · m", y, room.dimensions_m[1]],
       ["width", t("Width"), width, room.dimensions_m[0]], ["depth", t("Depth"), depth, room.dimensions_m[1]],
       ["z_min", t("Bottom · m"), item.z_min, room.dimensions_m[2]], ["z_max", t("Top · m"), item.z_max, room.dimensions_m[2]],
@@ -474,13 +510,6 @@
     return `${selectField("world-obstacle", t("Obstacle"), state.obstacleIndex, room.objects.map((entry, index) => [index, entry.object_id]), 'data-world-obstacle="selection"')}
       <div class="world-grid-2">${fields.map(([key, label, value, max]) => numberField(`world-obstacle-${key}`, label, value,
         { min: key === "width" || key === "depth" ? 0.05 : 0, max, step: "any", attrs: `data-world-obstacle="${key}"` })).join("")}</div>${actions}`;
-  }
-
-  function obstacleBounds(item) {
-    const xs = item.footprint.map((point) => point[0]);
-    const ys = item.footprint.map((point) => point[1]);
-    const x = Math.min(...xs), y = Math.min(...ys);
-    return [x, y, Math.max(...xs) - x, Math.max(...ys) - y];
   }
 
   function aicousticsSettings() {
@@ -538,6 +567,13 @@
     </fieldset>`;
   }
 
+  /* A source that is not selected: one line that selects it. */
+  function sourceSummary(source, s) {
+    const facts = [ROLE_NAMES[source.role](), `${source.gain_db > 0 ? "+" : ""}${round(source.gain_db, 1)} dB`,
+      M.isStill(source) ? t("still") : t("{count} keyframes", { count: source.keyframes.length })];
+    return `<button class="world-source-summary" type="button" data-action="select-source" data-source="${s}" style="--role:${roleColor(state.scene, s)}"><i></i><strong>${esc(source.source_id)}</strong><span>${esc(facts.join(" · "))}</span></button>`;
+  }
+
   function sourceV2Settings(scene, source, index) {
     const transducer = scene.room.sources.find((item) => item.transducer_id === source.source_id);
     return `<div class="world-grid-2">
@@ -576,7 +612,7 @@
     const parsed = M.parseValues(axis.text, state.limits.sweep_cells);
     const other = state.axes[1 - a].parameter;
     return `<div class="world-axis">
-      <div class="field"><label for="world-axis-${a}">${esc(t(a ? "Rows" : "Columns"))}</label>
+      <div class="field"><label for="world-axis-${a}">${esc(t(a ? "Rows ↓" : "Columns →"))}</label>
         <select class="control" id="world-axis-${a}" data-axis-index="${a}" data-field="parameter">${state.overview.sweep_parameters.map((name) => `<option value="${esc(name)}"${name === axis.parameter ? " selected" : ""}${name === other ? " disabled" : ""}>${esc(parameterName(name))}</option>`).join("")}</select>
         <small>${esc(PARAMETERS[axis.parameter]?.()[1] || "")}</small></div>
       <div class="field"><label for="world-values-${a}">${esc(t("Values"))}</label>
@@ -748,13 +784,15 @@
     } else if (worldObstacle) {
       if (worldObstacle === "selection") {
         state.obstacleIndex = value;
+        state.pick = value;
+        drawPlan();
         renderV2Selection(target);
         return true;
       }
       const item = room.objects[state.obstacleIndex];
       const fields = ["x", "y", "width", "depth"];
       if (fields.includes(worldObstacle)) {
-        const original = obstacleBounds(item);
+        const original = M.objectBounds(item);
         const bounds = [...original];
         bounds[fields.indexOf(worldObstacle)] = value;
         if (bounds[0] + bounds[2] > room.dimensions_m[0] || bounds[1] + bounds[3] > room.dimensions_m[1]) {
@@ -764,8 +802,7 @@
           }
           return true;
         }
-        item.footprint = item.footprint.map(([x, y]) => [bounds[0] + (x - original[0]) * bounds[2] / original[2],
-          bounds[1] + (y - original[1]) * bounds[3] / original[3]]);
+        state.scene = M.withObjectBounds(scene, state.obstacleIndex, bounds);
       } else item[worldObstacle] = value;
     } else {
       if (worldSurface === "selection" || worldSurface === "property") {
@@ -860,18 +897,12 @@
       addSource(button.dataset.kind);
     } else if (action === "remove-source") {
       removeSource(Number(button.dataset.source));
-    } else if (action === "add-obstacle" || action === "remove-obstacle") {
-      const { objects, materials } = state.scene.room;
-      if (action === "remove-obstacle") objects.splice(state.obstacleIndex, 1);
-      else {
-        if (objects.length >= 8) return;
-        const id = Array.from({ length: 8 }, (_, i) => `obstacle-${i + 1}`).find((id) => !objects.some((item) => item.object_id === id));
-        const offset = 0.12 + objects.length * 0.12;
-        objects.push({ object_id: id, family: "partition", footprint: [[offset, 0.15], [offset + 0.35, 0.15], [offset + 0.35, 0.55], [offset, 0.55]],
-          z_min: 0, z_max: 1, material_id: Object.keys(materials)[0], absorption: 0.2, scattering: 0.3, transmission: 0.05 });
-        state.obstacleIndex = objects.length - 1;
-      }
-      changed({ settings: true, room: true });
+    } else if (action === "add-obstacle") {
+      addObstacle();
+    } else if (action === "remove-obstacle") {
+      removeObstacle(state.obstacleIndex);
+    } else if (action === "select-source") {
+      select(Number(button.dataset.source), 0);
     } else if (action === "set-role") {
       state.scene = M.withRole(state.scene, Number(button.dataset.source), button.dataset.role);
       changed({ settings: true, room: true });
@@ -888,6 +919,26 @@
     state.selected = { source: added.index, key: 0 };
     changed({ settings: true, room: true });
     $(`#world-asset-${added.index}`)?.closest("fieldset")?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  /* A screen between the microphone and the selected source, where it is now. */
+  function addObstacle() {
+    if (state.job) return;
+    const source = state.scene.sources[state.selected.source];
+    const added = M.addObstacle(state.scene, M.pose(source, state.time).position_m, OBSTACLES);
+    if (!added) return shell().toast(t("A scene holds at most {count} obstacles.", { count: OBSTACLES }), true);
+    state.scene = added.scene;
+    state.obstacleIndex = added.index;
+    state.pick = added.index;
+    changed({ settings: true, room: true });
+    // Ready for the arrow keys and Delete.
+    if (state.view === "plan") $(`#world-plan [data-object="${added.index}"]`)?.focus({ preventScroll: true });
+  }
+
+  function removeObstacle(index) {
+    state.scene.room.objects.splice(index, 1);
+    state.pick = null;
+    changed({ settings: true, room: true });
   }
 
   function removeSource(s) {
@@ -940,7 +991,13 @@
 
   /* Selection and time ------------------------------------------------------ */
   function select(s, k, { seek: jump = false } = {}) {
+    const other = state.selected.source !== s;
     state.selected = { source: s, key: k };
+    state.pick = null;
+    if (other) {
+      renderSettings();
+      $(".world-source")?.scrollIntoView({ block: "nearest" });
+    }
     $$(".world-keys tr.is-selected").forEach((row) => row.classList.remove("is-selected"));
     $(`.world-keys tr[data-row="${s}:${k}"]`)?.classList.add("is-selected");
     drawPlan();
@@ -998,14 +1055,23 @@
     markIssues();
     clearTimeout(state.validateTimer);
     const ticket = ++state.validation;
+    // Dimmed until the server has predicted the decay of the scene as edited.
+    $("#world-rt60")?.classList.add("is-pending");
     state.validateTimer = setTimeout(async () => {
       let error = null;
+      let checked = null;
       try {
-        await api("/api/world/validate", { method: "POST", body: JSON.stringify({ scene: requestScene(), assets: state.assets }) });
+        checked = await api("/api/world/validate", { method: "POST", body: JSON.stringify({ scene: requestScene(), assets: state.assets }) });
       } catch (failure) {
         error = failure.message;
       }
       if (ticket !== state.validation) return;
+      if (checked) {
+        state.scene.room.predicted_octave_rt60_s = checked.scene.room.predicted_octave_rt60_s;
+        const table = $("#world-rt60");
+        table.innerHTML = rt60Table();
+        table.classList.remove("is-pending");
+      }
       state.serverError = error;
       markIssues();
       updateRunButton();
@@ -1034,6 +1100,7 @@
     list.hidden = !messages.length;
     list.innerHTML = messages.map((message) => `<li>${esc(message)}</li>`).join("");
     $$(".world-keys tr.is-invalid").forEach((row) => row.classList.remove("is-invalid"));
+    $$(".world-source-summary").forEach((row) => row.classList.toggle("is-invalid", state.issues.some((issue) => issue.source === Number(row.dataset.source))));
     for (const issue of state.issues) $(`.world-keys tr[data-row="${issue.source}:${issue.key}"]`)?.classList.add("is-invalid");
   }
 
@@ -1075,7 +1142,7 @@
     const dims = scene.room.dimensions_m;
     const svg = $("#world-plan");
     const width = Math.round(Math.min(PLAN.maxWidth, Math.max(PLAN.minWidth, svg.clientWidth || 640)));
-    const height = Math.round(width * PLAN.aspect);
+    const height = Math.round(Math.min(width * PLAN.aspect, state.report ? PLAN.compact : Infinity));
     svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
     const T = M.planTransform(dims, width, height, PLAN.pad);
     state.transform = T;
@@ -1084,11 +1151,13 @@
     const grid = [];
     for (let x = 0; x <= dims[0] + 1e-9; x += step) grid.push(`<line class="world-grid-line" x1="${T.x(x)}" y1="${T.y(0)}" x2="${T.x(x)}" y2="${T.y(dims[1])}"/><text class="world-axis-label" x="${T.x(x)}" y="${T.y(0) + 15}" text-anchor="middle">${x}</text>`);
     for (let y = 0; y <= dims[1] + 1e-9; y += step) grid.push(`<line class="world-grid-line" x1="${T.x(0)}" y1="${T.y(y)}" x2="${T.x(dims[0])}" y2="${T.y(y)}"/><text class="world-axis-label" x="${T.x(0) - 7}" y="${T.y(y) + 4}" text-anchor="end">${y}</text>`);
-    const obstacles = scene.room.objects.map((object) => {
+    const obstacles = scene.room.objects.map((object, o) => {
       const points = object.footprint.map(([x, y]) => `${T.x(x)},${T.y(y)}`).join(" ");
-      const cx = object.footprint.reduce((sum, p) => sum + p[0], 0) / object.footprint.length;
-      const cy = object.footprint.reduce((sum, p) => sum + p[1], 0) / object.footprint.length;
-      return `<polygon class="world-obstacle" points="${points}"><title>${esc(t("{object}, {height} m high", { object: object.object_id, height: object.z_max }))}</title></polygon><text class="world-obstacle-label" x="${T.x(cx)}" y="${T.y(cy) + 4}" text-anchor="middle">${esc(object.object_id)}</text>`;
+      const [left, bottom, wide, deep] = M.objectBounds(object);
+      const name = t("{object}, {height} m high", { object: object.object_id, height: object.z_max });
+      const corners = state.pick !== o ? "" : [[left, bottom], [left + wide, bottom], [left + wide, bottom + deep], [left, bottom + deep]]
+        .map(([x, y], c) => `<rect class="world-corner" data-corner="${o}:${c}" x="${T.x(x) - 5}" y="${T.y(y) - 5}" width="10" height="10"/>`).join("");
+      return `<polygon class="world-obstacle${state.pick === o ? " is-selected" : ""}" data-object="${o}" tabindex="0" role="button" aria-label="${esc(name)}" points="${points}"><title>${esc(name)}</title></polygon>${corners}`;
     });
     const fast = new Set(state.issues.filter((issue) => issue.kind === "speed").map((issue) => `${issue.source}:${issue.key}`));
     const paths = scene.sources.map((source, s) => {
@@ -1116,20 +1185,71 @@
       }).join("");
       return { segments, handles };
     });
+    // Where the selected keyframe faces: a handle to turn it, for a source
+    // that radiates more one way than another.
+    const chosen = scene.sources[state.selected.source];
+    const facing = chosen?.keyframes[state.selected.key];
+    let yawHandle = "";
+    if (facing && state.pick === null && scene.room.sources.find((item) => item.transducer_id === chosen.source_id)?.directivity_id !== "omnidirectional") {
+      const angle = (facing.yaw_deg * Math.PI) / 180;
+      const [x, y] = [T.x(facing.position_m[0]), T.y(facing.position_m[1])];
+      const [hx, hy] = [x + 46 * Math.cos(angle), y - 46 * Math.sin(angle)];
+      const color = roleColor(scene, state.selected.source);
+      yawHandle = `<g class="world-yaw"><line x1="${x}" y1="${y}" x2="${hx}" y2="${hy}" stroke="${color}"/><circle data-yaw="${state.selected.source}:${state.selected.key}" tabindex="0" role="slider" aria-valuemin="-180" aria-valuemax="180" aria-valuenow="${Math.round(facing.yaw_deg)}" aria-label="${esc(t("Facing of {source}, keyframe {n}", { source: chosen.source_id, n: state.selected.key + 1 }))}" cx="${hx}" cy="${hy}" r="8" fill="${color}"/><text x="${hx + 20 * Math.cos(angle)}" y="${hy - 20 * Math.sin(angle) + 4}" text-anchor="middle">${Math.round(facing.yaw_deg)}°</text></g>`;
+    }
     const radius = scene.near_radius_m * T.scale;
+    // What the labels must stay clear of: every handle, then each label as it
+    // is placed.  The labels that move with time are placed in drawNow.
+    const [mx, my] = [T.x(mic[0]), T.y(mic[1])];
+    const taken = [[mx - 9, my - 9, mx + 9, my + 9]];
+    scene.sources.forEach((source) => source.keyframes.forEach((key) => {
+      const [x, y] = [T.x(key.position_m[0]), T.y(key.position_m[1])];
+      taken.push([x - 12, y - 10, x + 12, y + 10]);
+    }));
+    scene.room.objects.forEach((object) => {
+      const [left, bottom, wide, deep] = M.objectBounds(object);
+      taken.push([T.x(left), T.y(bottom + deep), T.x(left + wide), T.y(bottom)]);
+    });
+    if (yawHandle) {
+      const angle = (facing.yaw_deg * Math.PI) / 180;
+      const [x, y] = [T.x(facing.position_m[0]) + 46 * Math.cos(angle), T.y(facing.position_m[1]) - 46 * Math.sin(angle)];
+      taken.push([x - 9, y - 9, x + 9, y + 9], [x + 20 * Math.cos(angle) - 15, y - 20 * Math.sin(angle) - 7, x + 20 * Math.cos(angle) + 15, y - 20 * Math.sin(angle) + 7]);
+    }
+    const frame = [0, 0, width, height];
+    const nearText = t("near region · {radius} m", { radius: scene.near_radius_m });
+    const nearWidth = textWidth(nearText, 10);
+    const nearY = my - radius - 5 < T.box.top + 12 ? my + radius + 13 : my - radius - 5;
+    taken.push([mx - nearWidth / 2, nearY - 10, mx + nearWidth / 2, nearY + 3]);
+    const micText = t("Mic");
+    const micLabel = M.placeLabel(taken, frame, mx, my, textWidth(micText, 11), 13, 0, 8);
+    // An obstacle's name goes inside it when it fits, else beside it.
+    const obstacleLabels = scene.room.objects.map((object) => {
+      const [left, bottom, wide, deep] = M.objectBounds(object);
+      const [x, y] = [T.x(left + wide / 2), T.y(bottom + deep / 2)];
+      const span = textWidth(object.object_id, 10);
+      if (wide * T.scale >= span + 8 && deep * T.scale >= 16) return `<text class="world-obstacle-label" x="${x}" y="${y + 4}" text-anchor="middle">${esc(object.object_id)}</text>`;
+      const label = M.placeLabel(taken, frame, x, y, span, 12, 0, 8);
+      return `<text class="world-obstacle-label" x="${label.left}" y="${label.top + 9}">${esc(object.object_id)}</text>`;
+    });
+    state.planBoxes = { taken, frame };
+    // Redrawing replaces every handle; the one with the keyboard focus keeps it.
+    const focused = svg.contains(document.activeElement) ? document.activeElement.dataset : {};
+    const held = ["key", "yaw", "object", "mic"].find((name) => focused[name] !== undefined);
     $("#world-plan").innerHTML = `
       <rect class="world-room" x="${T.box.left}" y="${T.box.top}" width="${T.box.width}" height="${T.box.height}"/>
       <g>${grid.join("")}</g>
       <circle class="world-near" cx="${T.x(mic[0])}" cy="${T.y(mic[1])}" r="${radius}"/>
-      <text class="world-near-label" x="${T.x(mic[0])}" y="${T.y(mic[1]) - radius - 5}" text-anchor="middle">${esc(t("near region · {radius} m", { radius: scene.near_radius_m }))}</text>
-      <g>${obstacles.join("")}</g>
+      <text class="world-near-label" x="${mx}" y="${nearY}" text-anchor="middle">${esc(nearText)}</text>
+      <g>${obstacles.join("")}${obstacleLabels.join("")}</g>
       <g>${paths.map((path) => path.segments).join("")}</g>
       <g id="world-plan-now"></g>
+      ${yawHandle}
       <g>${paths.map((path) => path.handles).join("")}</g>
-      <g class="world-mic" data-mic tabindex="0" role="button" aria-label="${esc(t("Microphone at {x}, {y} m", { x: fixed(mic[0], 1), y: fixed(mic[1], 1) }))}" transform="translate(${T.x(mic[0])} ${T.y(mic[1])})"><circle r="7"/><circle class="world-mic-core" r="2.5"/><text x="11" y="4">${esc(t("Mic"))}</text></g>
+      <g class="world-mic" data-mic tabindex="0" role="button" aria-label="${esc(t("Microphone at {x}, {y} m", { x: fixed(mic[0], 1), y: fixed(mic[1], 1) }))}" transform="translate(${T.x(mic[0])} ${T.y(mic[1])})"><circle r="7"/><circle class="world-mic-core" r="2.5"/><text x="${micLabel.left - mx}" y="${micLabel.top - my + 10}">${esc(micText)}</text></g>
       <text class="world-axis-title" x="${T.box.left}" y="${T.box.top + T.box.height + 30}">X · m</text>
       <text class="world-axis-title" transform="translate(${T.box.left - 24} ${T.box.top + T.box.height / 2}) rotate(-90)" text-anchor="middle">Y · m</text>
       <g class="world-scale" transform="translate(${T.box.left + T.box.width - T.scale} ${T.box.top + T.box.height + 26})"><line x1="0" x2="${T.scale}" y1="0" y2="0"/><line x1="0" x2="0" y1="-4" y2="4"/><line x1="${T.scale}" x2="${T.scale}" y1="-4" y2="4"/><text x="${T.scale / 2}" y="-6" text-anchor="middle">1 m</text></g>`;
+    if (held) svg.querySelector(`[data-${held}="${focused[held]}"]`)?.focus({ preventScroll: true });
   }
 
   function drawTicks() {
@@ -1141,6 +1261,12 @@
     }))).join("");
   }
 
+  /* Width of a label in the plan's monospace face, close enough to keep
+   * labels off each other: CJK glyphs are square, the rest 0.6 em. */
+  function textWidth(text, size) {
+    return [...text].reduce((sum, char) => sum + (char.codePointAt(0) > 0x2e7f ? size : size * 0.6), 0);
+  }
+
   /* What moves with time: positions on the plan, the clock and the readout. */
   function drawNow() {
     const scene = state.scene;
@@ -1150,15 +1276,24 @@
     $("#world-clock").textContent = `${fixed(state.time)} / ${fixed(scene.duration_s)} s`;
     const states = scene.sources.map((source) => M.sourceState(scene, source, state.time));
     const mic = M.micPosition(scene);
+    const occluding = (scene.render_settings?.occlusion ?? state.limits.renderer.defaults.occlusion) !== "none";
+    const blocked = states.map((now) => occluding && M.sightBlocked(scene, now.position_m));
+    const taken = [...state.planBoxes.taken, ...states.map((now) => {
+      const [x, y] = [T.x(now.position_m[0]), T.y(now.position_m[1])];
+      return [x - 8, y - 8, x + 8, y + 8];
+    })];
+    state.labelCorners.length = scene.sources.length;
     $("#world-plan-now").innerHTML = scene.sources.map((source, s) => {
       const now = states[s];
       const yaw = (now.yaw_deg * Math.PI) / 180;
       const color = roleColor(scene, s);
       const x = T.x(now.position_m[0]);
       const y = T.y(now.position_m[1]);
-      // Labels near the right wall read leftward so they stay inside the plan.
-      const leftward = x > T.box.left + T.box.width - 130;
-      return `<g class="world-now"><line x1="${x}" y1="${y}" x2="${x + 24 * Math.cos(yaw)}" y2="${y - 24 * Math.sin(yaw)}" stroke="${color}"/><circle cx="${x}" cy="${y}" r="6" fill="${color}"/><text x="${leftward ? x - 12 : x + 12}" y="${y - 12}" text-anchor="${leftward ? "end" : "start"}">${esc(source.source_id)} · ${fixed(now.distance_m)} m</text></g>`;
+      const text = `${source.source_id} · ${fixed(now.distance_m)} m`;
+      const label = M.placeLabel(taken, state.planBoxes.frame, x, y, textWidth(text, 11), 13, state.labelCorners[s] || 0);
+      state.labelCorners[s] = label.corner;
+      const sight = blocked[s] ? `<line class="world-sight" x1="${x}" y1="${y}" x2="${T.x(mic[0])}" y2="${T.y(mic[1])}"/>` : "";
+      return `${sight}<g class="world-now"><line x1="${x}" y1="${y}" x2="${x + 24 * Math.cos(yaw)}" y2="${y - 24 * Math.sin(yaw)}" stroke="${color}"/><circle cx="${x}" cy="${y}" r="6" fill="${color}"/><text x="${label.left}" y="${label.top + 10}">${esc(text)}</text></g>`;
     }).join("");
     $("#world-readout").innerHTML = scene.sources.map((source, s) => {
       const now = states[s];
@@ -1167,6 +1302,7 @@
         facts.push(t("{angle}° off the mic", { angle: Math.round(offAxis(now, mic)) }));
         facts.push(t("near weight {weight}", { weight: fixed(now.near_weight) }));
       }
+      if (blocked[s]) facts.push(t("direct sound blocked"));
       return `<span class="world-readout-item"><i style="background:${roleColor(scene, s)}"></i><strong>${esc(source.source_id)}</strong>${facts.map((fact) => `<span>${esc(fact)}</span>`).join("")}</span>`;
     }).join("");
     if (state.view === "3d" && state.roomShown) {
@@ -1245,26 +1381,85 @@
     return [Math.min(dims[0] - 0.05, Math.max(0.05, x)), Math.min(dims[1] - 0.05, Math.max(0.05, y))].map((v) => Math.round(v * 100) / 100);
   }
 
+  const HANDLES = "[data-yaw],[data-corner],[data-key],[data-mic],[data-object]";
+
   function dragTarget(node) {
-    if (node.dataset.mic !== undefined) return { mic: true };
-    const [source, key] = node.dataset.key.split(":").map(Number);
-    return { source, key };
+    const data = node.dataset;
+    if (data.mic !== undefined) return { mic: true };
+    if (data.object !== undefined) return { object: Number(data.object) };
+    if (data.corner) {
+      const [object, corner] = data.corner.split(":").map(Number);
+      return { object, corner };
+    }
+    const [source, key] = (data.yaw || data.key).split(":").map(Number);
+    return { source, key, yaw: Boolean(data.yaw) };
+  }
+
+  /* An obstacle picked on the plan is the one Settings shows. */
+  function pickObstacle(index) {
+    if (state.pick === index) return;
+    state.pick = index;
+    if (index !== null) state.obstacleIndex = index;
+    drawPlan();
+    drawNow();
+    if (index !== null) renderSettings();
   }
 
   function onPlanPointerDown(event) {
-    const node = event.target.closest("[data-key],[data-mic]");
-    if (!node || state.job) return;
+    const node = event.target.closest(HANDLES);
+    if (state.job) return;
+    if (!node) return pickObstacle(null);
     event.preventDefault();
     const target = dragTarget(node);
     $("#world-plan").setPointerCapture(event.pointerId);
-    if (!target.mic) select(target.source, target.key, { seek: true });
+    if (target.object !== undefined) {
+      pickObstacle(target.object);
+      target.from = planPoint(event);
+      target.bounds = M.objectBounds(state.scene.room.objects[target.object]);
+    } else if (target.mic) pickObstacle(null);
+    else if (!target.yaw) select(target.source, target.key, { seek: true });
     state.drag = { ...target, moved: false };
   }
 
   function onPlanPointerMove(event) {
-    if (!state.drag) return;
-    moveTarget(state.drag, clampToRoom(planPoint(event)));
-    state.drag.moved = true;
+    const drag = state.drag;
+    if (!drag) return;
+    const point = planPoint(event);
+    if (drag.yaw) turnKey(drag, yawToward(drag, point, event.shiftKey ? 15 : 1));
+    else if (drag.object !== undefined) moveObstacle(drag, point);
+    else moveTarget(drag, clampToRoom(point));
+    drag.moved = true;
+  }
+
+  /* The direction from a keyframe to `point`, in whole steps of degrees. */
+  function yawToward(target, point, step) {
+    const from = state.scene.sources[target.source].keyframes[target.key].position_m;
+    const degrees = (Math.atan2(point[1] - from[1], point[0] - from[0]) * 180) / Math.PI;
+    return Math.round(degrees / step) * step;
+  }
+
+  function turnKey(target, degrees) {
+    state.scene.sources[target.source].keyframes[target.key].yaw_deg = M.angleDelta(0, degrees);
+    drawPlan();
+    drawNow();
+  }
+
+  /* Dragging the body moves an obstacle; a corner moves against the one
+   * opposite, which stays where it is. */
+  function moveObstacle(drag, point) {
+    const [x, y, width, depth] = drag.bounds;
+    let bounds = [x + point[0] - drag.from[0], y + point[1] - drag.from[1], width, depth];
+    if (drag.corner !== undefined) {
+      const dims = state.scene.room.dimensions_m;
+      const fixedX = drag.corner === 0 || drag.corner === 3 ? x + width : x;
+      const fixedY = drag.corner < 2 ? y + depth : y;
+      const px = Math.min(dims[0], Math.max(0, point[0]));
+      const py = Math.min(dims[1], Math.max(0, point[1]));
+      bounds = [Math.min(px, fixedX), Math.min(py, fixedY), Math.abs(px - fixedX), Math.abs(py - fixedY)];
+    }
+    state.scene = M.withObjectBounds(state.scene, drag.object, bounds);
+    drawPlan();
+    drawNow();
   }
 
   function moveTarget(target, [x, y]) {
@@ -1284,7 +1479,7 @@
   }
 
   function onPlanDoubleClick(event) {
-    if (state.job || event.target.closest("[data-key],[data-mic]")) return;
+    if (state.job || event.target.closest(HANDLES)) return;
     const [x, y] = planPoint(event);
     const dims = state.scene.room.dimensions_m;
     if (x <= 0 || y <= 0 || x >= dims[0] || y >= dims[1]) return;
@@ -1292,23 +1487,43 @@
   }
 
   function onPlanKey(event) {
-    const node = event.target.closest("[data-key],[data-mic]");
-    if (node?.dataset.key && (event.key === "Enter" || event.key === " ")) {
-      event.preventDefault();
-      const [s, k] = node.dataset.key.split(":").map(Number);
-      select(s, k, { seek: true });
-      $(`#world-plan [data-key="${s}:${k}"]`)?.focus();
-      return;
-    }
-    const steps = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
-    if (!node || !steps[event.key] || state.job) return;
-    event.preventDefault();
+    const node = event.target.closest(HANDLES);
+    if (!node) return;
     const target = dragTarget(node);
-    const size = event.shiftKey ? 0.25 : 0.05;
-    const from = target.mic ? M.micPosition(state.scene) : state.scene.sources[target.source].keyframes[target.key].position_m;
-    moveTarget(target, clampToRoom([from[0] + steps[event.key][0] * size, from[1] + steps[event.key][1] * size]));
+    const again = target.mic ? "[data-mic]" : target.object !== undefined ? `[data-object="${target.object}"]`
+      : `[data-${target.yaw ? "yaw" : "key"}="${target.source}:${target.key}"]`;
+    const refocus = () => $(`#world-plan ${again}`)?.focus();
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      if (target.object !== undefined) pickObstacle(target.object);
+      else if (target.source !== undefined) select(target.source, target.key, { seek: true });
+      return refocus();
+    }
+    if (state.job) return;
+    const steps = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+    // A keyframe turns with [ and ]; its facing handle with the arrow keys.
+    const turns = target.yaw ? { ArrowLeft: 1, ArrowUp: 1, ArrowRight: -1, ArrowDown: -1 } : target.source !== undefined ? { "[": 1, "]": -1 } : {};
+    if (turns[event.key]) {
+      event.preventDefault();
+      const key = state.scene.sources[target.source].keyframes[target.key];
+      turnKey(target, key.yaw_deg + turns[event.key] * (event.shiftKey ? 15 : 5));
+    } else if (target.object !== undefined && (event.key === "Delete" || event.key === "Backspace")) {
+      event.preventDefault();
+      return removeObstacle(target.object);
+    } else if (steps[event.key]) {
+      event.preventDefault();
+      const size = event.shiftKey ? 0.25 : 0.05;
+      const [dx, dy] = steps[event.key].map((step) => step * size);
+      if (target.object !== undefined) {
+        const [x, y, width, depth] = M.objectBounds(state.scene.room.objects[target.object]);
+        state.scene = M.withObjectBounds(state.scene, target.object, [x + dx, y + dy, width, depth]);
+      } else {
+        const from = target.mic ? M.micPosition(state.scene) : state.scene.sources[target.source].keyframes[target.key].position_m;
+        moveTarget(target, clampToRoom([from[0] + dx, from[1] + dy]));
+      }
+    } else return;
     changed({ settings: true, room: true });
-    $(target.mic ? "#world-plan [data-mic]" : `#world-plan [data-key="${target.source}:${target.key}"]`)?.focus();
+    refocus();
   }
 
   /* Running ------------------------------------------------------------------ */
@@ -1369,6 +1584,7 @@
           shell().setState("world", { state: "ok", label: t("Swept {cells} cells in {seconds} s.", { cells: status.result.cells.length, seconds }) });
         } else {
           await showResult(status.result);
+          $(".world-stage").scrollIntoView({ behavior: "smooth", block: "start" });
           shell().setState("world", { state: "ok", label: t("Rendered in {seconds} s.", { seconds }) });
         }
         break;
@@ -1395,6 +1611,8 @@
     $("#world-cancel").hidden = !busy;
     const form = $("#world-settings-form");
     if (form) form.disabled = busy;
+    $("#world-map-setup").disabled = busy;
+    $("#world-add-obstacle").disabled = busy;
     $("#world-layout").classList.toggle("is-busy", busy);
     updateRunButton();
   }
@@ -1414,9 +1632,10 @@
     state.roomShown = false;
     renderSettings();
     validate();
-    drawStage();
     state.report = report;
     state.cell = cell;
+    $(".world-stage").classList.add("has-result");
+    drawStage();
     state.deviceTrack = null;
     state.deviceNote = null;
     $("#world-empty").hidden = true;
@@ -1470,17 +1689,30 @@
       const change = after - before;
       stats.push(stat(t("SI-SDR · output"), `${fixed(after)} dB`));
       if (modelRun) stats.push(stat(t("SI-SDR · microphone"), `${fixed(before)} dB`), stat(t("Change"), `${change > 0 ? "+" : ""}${fixed(change)} dB`, change > 0.5 ? "is-good" : change < -0.5 ? "is-bad" : ""));
-      stats.push(stat("STOI", fixed(metrics.output.stoi, 3)), stat("PESQ", fixed(metrics.output.pesq_wb)));
+      stats.push(stat("STOI", fixed(metrics.output.stoi, 3)), stat("PESQ-WB", fixed(metrics.output.pesq_wb)));
     } else {
-      const levels = metrics.windows.map((window) => window.residual_dbfs).filter(Number.isFinite);
-      const mean = levels.length ? levels.reduce((a, b) => a + b, 0) / levels.length : NaN;
-      stats.push(stat(t("Reference"), t("silent")), stat(t("Output level"), `${fixed(mean, 1)} dBFS`));
+      stats.push(stat(t("Reference"), t("silent")), stat(t("Output level"), `${fixed(report.output_rms_dbfs, 1)} dBFS`));
       notes.push(SILENT[state.policy]());
     }
     if (state.deviceNote) notes.push(t("This device's output differs from the server's by {difference} dB (energy of the difference against the output), at {rtf}× real time on {threads} threads.", state.deviceNote));
     $("#world-stats").innerHTML = stats.join("");
     $("#world-result-note").textContent = notes.join(" ");
+    renderLevels();
     renderComparison();
+  }
+
+  /* How loud each source is at the microphone, and the mixture's ratios. */
+  function renderLevels() {
+    const levels = state.report.levels;
+    const host = $("#world-levels");
+    host.hidden = !levels;
+    if (!levels) return;
+    const scene = state.report.scene;
+    const sources = scene.sources.map((source, s) => `<span class="world-readout-item"><i style="background:${roleColor(scene, s)}"></i><strong>${esc(source.source_id)}</strong><span>${fixed(levels.sources_dbfs[source.source_id], 1)} dBFS</span></span>`);
+    const ratios = [[t("Speech to noise"), levels.speech_to_noise_db], [t("Target to other talkers"), levels.target_to_interferer_db]]
+      .filter(([, value]) => Number.isFinite(value)).map(([name, value]) => `<span class="world-readout-item"><strong>${esc(name)}</strong><span>${fixed(value, 1)} dB</span></span>`);
+    host.innerHTML = `<p class="world-policy-label">${esc(t("At the microphone · RMS over the whole render"))}</p><div class="world-readout">${sources.join("")}${ratios.join("")}</div>
+      <small class="field-hint">${esc(t("Pauses count here, so a talker who speaks half the time reads about 3 dB lower than while talking. The training recipes set levels while talking."))}</small>`;
   }
 
   function renderComparison() {
@@ -1501,7 +1733,7 @@
       const change = Number.isFinite(out?.si_sdr_db) && Number.isFinite(row.metrics?.input?.si_sdr_db) ? out.si_sdr_db - row.metrics.input.si_sdr_db : null;
       return `<tr><th scope="row">${esc(row.label)}</th><td>${fixed(out?.si_sdr_db)}</td><td>${fixed(change)}</td><td>${fixed(out?.stoi, 3)}</td><td>${fixed(out?.pesq_wb)}</td><td>${fixed(row.rtf, 3)}</td><td>${fixed(row.delay, 1)}</td></tr>`;
     }).join("");
-    host.innerHTML = `<p class="eyebrow">${esc(t("Same input · same reference"))}</p><div class="world-comparison-scroll"><table><caption>${esc(t("Score against"))} · ${esc(POLICIES[state.policy]()[0])}</caption><thead><tr><th>${esc(t("Model"))}</th><th>SI-SDR · dB</th><th>Δ · dB</th><th>STOI</th><th>PESQ</th><th>RTF</th><th>${esc(t("SDK delay · ms"))}</th></tr></thead><tbody>${body}</tbody></table></div>
+    host.innerHTML = `<p class="eyebrow">${esc(t("Same input · same reference"))}</p><div class="world-comparison-scroll"><table><caption>${esc(t("Score against"))} · ${esc(POLICIES[state.policy]()[0])}</caption><thead><tr><th>${esc(t("Model"))}</th><th>SI-SDR · dB</th><th>Δ · dB</th><th>STOI</th><th>PESQ-WB</th><th>RTF</th><th>${esc(t("SDK delay · ms"))}</th></tr></thead><tbody>${body}</tbody></table></div>
       <p class="field-hint">${esc(t("SDK delay is compensated in playback and scoring. RTF measures processing calls, excluding setup and download. Silent references have no SI-SDR."))}</p>
       ${rows[0].metrics?.output ? "" : `<p class="field-hint">${esc(t("Silent reference · output level: PureSound {local} dBFS · ai-coustics {other} dBFS", { local: fixed(state.report.output_rms_dbfs, 1), other: fixed(comparison.output_rms_dbfs, 1) }))}</p>`}`;
   }
@@ -1555,14 +1787,14 @@
     if (metrics?.output) {
       const values = metrics.windows.map((window) => (modelRun ? window.improvement_db : window.input_si_sdr_db) ?? NaN);
       list.push(modelRun
-        ? { label: t("SI-SDR change"), hint: t("per 1 s window, −12 to +12 dB"), values, hopSeconds: 0.5, offsetSeconds: 0.5, range: [-12, 12], color: TRACK_COLORS.windows }
-        : { label: t("SI-SDR · microphone"), hint: t("per 1 s window, −20 to +20 dB"), values, hopSeconds: 0.5, offsetSeconds: 0.5, range: [-20, 20], color: TRACK_COLORS.windows });
+        ? { label: t("SI-SDR change"), hint: t("per 1 s window, −12 to +12 dB; shaded where the reference is silent"), values, hopSeconds: 0.5, offsetSeconds: 0.5, range: [-12, 12], gaps: true, color: TRACK_COLORS.windows }
+        : { label: t("SI-SDR · microphone"), hint: t("per 1 s window, −20 to +20 dB; shaded where the reference is silent"), values, hopSeconds: 0.5, offsetSeconds: 0.5, range: [-20, 20], gaps: true, color: TRACK_COLORS.windows });
     }
     const comparison = report.comparisons?.aicoustics?.metrics?.[state.policy];
     if (comparison?.output) list.push({
-      label: "ai-coustics · SI-SDR change", hint: t("per 1 s window, −12 to +12 dB"),
+      label: "ai-coustics · SI-SDR change", hint: t("per 1 s window, −12 to +12 dB; shaded where the reference is silent"),
       values: comparison.windows.map((window) => window.improvement_db ?? NaN),
-      hopSeconds: 0.5, offsetSeconds: 0.5, range: [-12, 12], color: TRACK_COLORS.aicoustics,
+      hopSeconds: 0.5, offsetSeconds: 0.5, range: [-12, 12], gaps: true, color: TRACK_COLORS.aicoustics,
     });
     const times = report.timeline.times_s;
     const hop = 0.05;
@@ -1671,8 +1903,11 @@
     const full = cell.result?.metrics?.[state.policy];
     const local = full?.output?.si_sdr_db ?? cell.si_sdr_db?.[state.policy] ?? null;
     const other = cell.result?.comparisons?.aicoustics?.metrics?.[state.policy]?.output?.si_sdr_db ?? cell.aicoustics_si_sdr_db?.[state.policy] ?? null;
-    if (state.mapProvider === "difference") return { output: Number.isFinite(local) && Number.isFinite(other) ? other - local : null, input: null };
-    return { output: state.mapProvider === "aicoustics" ? other : local, input: full?.input?.si_sdr_db ?? null };
+    const input = full?.input?.si_sdr_db ?? cell.input_si_sdr_db?.[state.policy] ?? null;
+    const output = state.mapProvider === "aicoustics" ? other : local;
+    const finite = (a, b) => (Number.isFinite(a) && Number.isFinite(b) ? a - b : null);
+    if (state.mapProvider === "difference") return { output: null, change: finite(other, local) };
+    return { output, change: finite(output, input) };
   }
 
   function parameterName(parameter) {
@@ -1689,34 +1924,45 @@
     $("#world-map-empty").hidden = has;
     $("#world-map").hidden = !has;
     $("#world-map-legend").hidden = !has;
+    $("#world-map-value").hidden = !has;
     $("#world-map-title").textContent = "";
     if (!has) return;
     const [across, down] = map.axes;
+    // A difference between the two providers is a change too: it has a sign.
+    const signed = state.mapValue === "change" || state.mapProvider === "difference";
+    const pick = $("#world-map-value");
+    pick.hidden = state.mapProvider === "difference";
+    $$("[data-map-value]", pick).forEach((button) => button.setAttribute("aria-pressed", String(button.dataset.mapValue === state.mapValue)));
     const scores = new Map(map.cells.map((cell) => [cell.index, cellScore(cell)]));
-    const values = [...scores.values()].map((score) => score.output);
+    const shown = (score) => (signed ? score.change : score.output);
+    const values = [...scores.values()].map(shown);
     const done = map.cells.filter((cell) => cell.status === "succeeded").length;
     const failed = map.cells.filter((cell) => cell.status === "failed").length;
     const rendering = map.running ? map.cells.find((cell) => cell.status === "queued")?.index : undefined;
     $("#world-map-title").textContent = `${parameterName(across.parameter)} × ${parameterName(down.parameter)} · ${t("{done} of {total} cells", { done, total: map.cells.length })}${failed ? ` · ${t("{count} failed", { count: failed })}` : ""}`;
     const grid = $("#world-map");
     grid.style.setProperty("--columns", across.values.length);
+    const plus = (value, digits = 1) => `${value > 0 ? "+" : ""}${fixed(value, digits)}`;
     const head = `<div class="world-map-corner"><span>${esc(parameterName(across.parameter))} →</span><span>${esc(parameterName(down.parameter))} ↓</span></div>${across.values.map((value) => `<div class="world-map-head">${esc(value)}</div>`).join("")}`;
     const rows = down.values.map((rowValue, row) => `<div class="world-map-head is-row">${esc(rowValue)}</div>${across.values.map((_, column) => {
       const index = column * down.values.length + row;
       const cell = map.cells.find((item) => item.index === index);
       if (!cell) return `<div class="world-map-cell is-missing"></div>`;
       const score = scores.get(index);
-      const shade = M.shade(score.output, values);
+      const value = shown(score);
+      const shade = signed ? M.signedShade(value, values) : M.shade(value, values);
       const status = index === rendering ? "running" : cell.status;
-      const change = Number.isFinite(score.output) && Number.isFinite(score.input) ? score.output - score.input : null;
-      const body = status === "succeeded"
-        ? `<strong>${Number.isFinite(score.output) ? `${fixed(score.output, 1)} dB` : esc(t(state.mapProvider === "puresound" ? "silent reference" : "no comparison score"))}</strong>${change === null ? "" : `<small>Δ ${change > 0 ? "+" : ""}${fixed(change, 1)} dB</small>`}`
-        : `<small>${esc(CELL_STATES[status]?.() || status)}</small>`;
+      const main = !Number.isFinite(value) ? esc(t(state.mapProvider === "puresound" ? "silent reference" : "no comparison score")) : signed ? `Δ ${plus(value)} dB` : `${fixed(value, 1)} dB`;
+      const other = state.mapProvider === "difference" ? null : signed ? score.output : score.change;
+      const second = !Number.isFinite(other) ? "" : `<small>${signed ? `${esc(t("output"))} ${fixed(other, 1)} dB` : `Δ ${plus(other)} dB`}</small>`;
+      const body = status === "succeeded" ? `<strong>${main}</strong>${second}` : `<small>${esc(CELL_STATES[status]?.() || status)}</small>`;
       const comparisonFailed = (cell.result?.comparisons?.aicoustics?.status || cell.aicoustics_status) === "failed";
       const retry = ["failed", "cancelled"].includes(status) || comparisonFailed ? `<button class="button button-ghost button-small" type="button" data-retry="${index}">${esc(t("Retry"))}</button>` : "";
       const error = cell.error || cell.result?.comparisons?.aicoustics?.error || cell.aicoustics_error;
       const label = t("Open cell {x} × {y}", { x: axisValue(0, cell.x), y: axisValue(1, cell.y) });
-      return `<div class="world-map-cell is-${esc(status)}"${shade === null ? "" : ` style="--shade:${Math.round(10 + shade * 60)}%"`}${error ? ` title="${esc(t(error))}"` : ""}><button class="world-map-open" type="button" data-cell="${index}" aria-label="${esc(label)}"${status === "succeeded" ? "" : " disabled"}>${body}</button>${retry}</div>`;
+      const tone = shade === null ? "" : signed ? ` is-${shade < 0 ? "loss" : "gain"}` : "";
+      const depth = shade === null ? "" : ` style="--shade:${Math.round(signed ? Math.abs(shade) * 60 : 10 + shade * 60)}%"`;
+      return `<div class="world-map-cell is-${esc(status)}${tone}"${depth}${error ? ` title="${esc(t(error))}"` : ""}><button class="world-map-open" type="button" data-cell="${index}" aria-label="${esc(label)}"${status === "succeeded" ? "" : " disabled"}>${body}</button>${retry}</div>`;
     }).join("")}`).join("");
     // Each poll redraws the map; keep the keyboard where it was.
     const focused = document.activeElement?.closest?.("#world-map [data-cell], #world-map [data-retry]");
@@ -1724,7 +1970,12 @@
     grid.innerHTML = head + rows;
     if (focusKey) grid.querySelector(focusKey)?.focus();
     const finite = values.filter(Number.isFinite);
-    $("#world-map-legend").innerHTML = finite.length ? `<span>${esc(t("lower"))} ${fixed(Math.min(...finite), 1)} dB</span><i></i><span>${fixed(Math.max(...finite), 1)} dB ${esc(t("higher"))}</span>` : "";
+    const legend = $("#world-map-legend");
+    legend.classList.toggle("is-signed", signed);
+    const reach = Math.max(0, ...finite.map(Math.abs));
+    legend.innerHTML = !finite.length ? "" : signed
+      ? `<span>${esc(t("worse"))} −${fixed(reach, 1)} dB</span><i></i><span>+${fixed(reach, 1)} dB ${esc(t("better"))}</span>`
+      : `<span>${esc(t("lower"))} ${fixed(Math.min(...finite), 1)} dB</span><i></i><span>${fixed(Math.max(...finite), 1)} dB ${esc(t("higher"))}</span>`;
   }
 
   async function onMapClick(event) {
@@ -1741,7 +1992,7 @@
     if (!cell.result) return shell().toast(t("This cell opens once the sweep has finished."));
     setTab("scene");
     await showResult(cell.result, { cell });
-    $("#world-results").scrollIntoView({ behavior: "smooth", block: "start" });
+    $(".world-stage").scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   /* Files ------------------------------------------------------------------------ */

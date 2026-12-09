@@ -50,6 +50,9 @@ Every source follows keyframes: a time, a position and the direction it faces
 (yaw, and pitch under **Height and pitch**). Edit them on the floor plan — drag a
 numbered keyframe or the microphone; arrow keys nudge the focused one by 5 cm
 (Shift: 25 cm), Enter selects it — or in the keyframe table under **Sources**.
+The selected keyframe carries a round handle pointing where it faces: drag it to
+turn the source (hold Shift for 15° steps), or press `[` and `]` on the focused
+keyframe to turn it 5° at a time. A source that radiates evenly (noise) has none.
 Double-click the floor to put the selected source there at the timeline's time:
 a new keyframe, or the one already at that time moves. **Add keyframe at … s**
 under a source adds one on the existing path, so nothing changes until it is
@@ -58,13 +61,37 @@ moved. Keyframes that share a spot share one handle ("1,3").
 The plan draws the room to scale with a 1 m grid, the microphone, the near region
 around it, obstacles, each path and where every source is at the timeline's
 time. Under it, the readout gives each talker's distance, its angle off the
-microphone and its near-region weight.
+microphone and its near-region weight; when an obstacle stands between a source
+and the microphone, the blocked line is drawn and the readout says so.
+
+Under **Sources**, Settings shows the selected source in full and each other one
+as a line (role, gain, whether it moves); click a line, or a keyframe on the
+plan, to switch.
+
+### Obstacles
+
+**+ Obstacle** above the plan puts a 1.8 m high screen between the microphone
+and the selected source (where it is at the timeline's time), broadside to the
+line between them: halfway, or at the nearest spot on that line that no source
+stands in or walks through and no obstacle occupies, or beside the line when it
+has none. A scene holds eight. On the plan, drag an
+obstacle to move it and its corners to resize it, nudge it with the arrow keys
+and remove it with Delete; it stays inside the room and at least 5 cm on a side.
+**Obstacles** in Settings takes its position, width and depth, bottom and top
+heights and its absorption, scattering and transmission, with either renderer.
+A path that crosses an obstacle is marked and blocks the render.
 
 Other settings:
 
 - **Length** rescales the keyframe times so each keeps its share of the scene.
 - **Seed** draws the room's materials (for the chosen **Room type**) and its
-  reverberant tail. **Size** and **Microphone** are in metres.
+  reverberant tail. **Size** and **Microphone** are in metres. **Predicted RT60**
+  under the room type lists the decay time per octave band from 125 Hz to 4 kHz:
+  a Sabine estimate from the wall, floor and ceiling materials, without obstacles
+  or air absorption. After an edit it is dimmed until the server has predicted it
+  again.
+- With the V2 renderer, the air, surface-material, propagation and reverberant-tail
+  settings are under **Advanced renderer settings**.
 - **Reference** sets what each reference keeps of a talker's sound (below).
 - **Near radius** sets the near-region reference (below).
 - Each source has its audio (a sample or an upload), a gain, a start time and
@@ -81,7 +108,8 @@ Other settings:
 
 Problems are shown as you edit, against the same limits the server checks: a
 keyframe outside the room, closer than 0.2 m to the microphone or inside an
-obstacle, keyframe times out of order, a path faster than 2 m/s. **Render** stays disabled, with the reason on its tooltip, until they are
+obstacle, a path that crosses an obstacle, keyframe times out of order, a path
+faster than 2 m/s. **Render** stays disabled, with the reason on its tooltip, until they are
 fixed; the server's own check follows a moment after each edit.
 
 ## Render and listen
@@ -134,8 +162,12 @@ stems you want to compare. The browser remembers this combination for the player
 including after a reload. **Inspect audio** exposes spectrograms, zoom and analysis
 tools without opening unchecked tracks. Clicking a card switches the audible
 track at the same playback position. Unchecking the audible track switches to
-another checked, loaded track; at least one track remains checked. Scores and
-reference policy are in the disclosure below the player.
+another checked, loaded track; at least one track remains checked. The scores
+and **Score against** are above the player.
+
+When a render finishes the page scrolls to the result. The plan is drawn lower,
+with the timeline and the readout beside it on a wide window, so the scores and
+the player fit under it; editing the scene brings back its full size.
 
 After rendering, the 3-D view shows volume-driven ripples in each source's
 colour. Their brightness and visible range follow that source's RMS level at
@@ -175,9 +207,15 @@ with the training pipeline's names; changing it needs a new render:
 | Anechoic · dry | the dry clip at the direct sound's arrival, as if there were no room |
 
 The stats give SI-SDR of the output and of the microphone, their change, STOI and
-PESQ. The deck plays the microphone, the model output, what was removed, the
-references and each source alone; under it run the SI-SDR change per 1 s window
-and each talker's distance, aligned with the audio. Playing moves the sources on
+wideband PESQ (PESQ-WB). **At the microphone** under them lists each source's
+level at the microphone (RMS over the whole render, dBFS) and the level of all
+talkers over all noise and of the target talkers over the other talkers. These
+are energy ratios over the whole render, pauses included, not the level while
+talking that the training pipeline mixes by. The deck plays the microphone, the
+model output, what was removed, the references and each source alone; under the
+waveforms, in **Listen** and **Inspect audio** alike, run the SI-SDR change per
+1 s window and each talker's distance, aligned with the audio. Windows without a
+score, because the reference is silent there, are shaded. Playing moves the sources on
 the plan and in the 3-D view. The word check transcribes tracks when you want WER.
 
 **Run on this device** runs the same model in the browser (see
@@ -186,8 +224,8 @@ server's output.
 
 ## Limit map
 
-Open the **Limit map** tab, choose a parameter and comma-separated values for the
-columns and the rows (at most 25 cells), and **Run sweep**. Each parameter
+Open the **Limit map** tab, choose above the map a parameter and comma-separated
+values for the columns and the rows (at most 25 cells), and **Run sweep**. Each parameter
 changes every source of its kind by the same amount, so several sources keep
 their differences:
 
@@ -198,8 +236,10 @@ their differences:
 | Target distance change · m | Moves every keyframe of every target talker away from (+) or toward (−) the microphone |
 
 A parameter whose kind the scene lacks (a noise change without noise) blocks the
-sweep. Cells fill in as they finish and show the output's SI-SDR against the
-chosen reference, with its change from the microphone. Maps made before these
+sweep. Cells fill in as they finish. **Output SI-SDR** leads each cell with the
+output's SI-SDR against the chosen reference, shaded from low to high; **Change
+from the microphone** leads with how far that is from the microphone's, green
+for better and red for worse, as deep as the largest change in the map. Maps made before these
 parameters existed still open and show the old parameter names. Shading only compares cells within
 one map. Open a cell to listen to it; retry a failed or cancelled cell. A map
 needs a model.

@@ -22,7 +22,7 @@ from puresound.audio.rir.scene.world_presets import (
     world_preset,
 )
 from puresound.audio.rir.render.dynamic import render_dynamic_scene
-from puresound.evaluation.world import world_metrics
+from puresound.evaluation.world import world_levels, world_metrics
 
 ASSETS = {
     "speaker-a": "samples/speaker-a-full.wav",
@@ -189,6 +189,7 @@ def render_report(spec, assets, enhance, model, progress, refs=None, comparison=
         "scene": spec.to_dict(),
         "timeline": result.timeline,
         "metrics": world_metrics(result, output),
+        "levels": world_levels(result),
         "model": model,
         "processing": {"seconds": processing_seconds, "rtf": processing_seconds / (len(result.mixture) / spec.sample_rate)} if enhance else None,
         "comparisons": comparisons,
@@ -288,7 +289,8 @@ def _apply_sweep(data, parameter, value, mic):
 
 def sweep_progress(result):
     """What a running sweep has finished, without its audio: per cell the
-    status and the output SI-SDR of each target policy.  None for other jobs."""
+    status and the output and microphone SI-SDR of each target policy.  None
+    for other jobs."""
     if not result or "cells" not in result:
         return None
     cells = []
@@ -300,6 +302,10 @@ def sweep_progress(result):
                 **{k: cell.get(k) for k in ("index", "x", "y", "status", "error")},
                 "si_sdr_db": {
                     policy: (scores.get("output") or {}).get("si_sdr_db")
+                    for policy, scores in metrics.items()
+                },
+                "input_si_sdr_db": {
+                    policy: (scores.get("input") or {}).get("si_sdr_db")
                     for policy, scores in metrics.items()
                 },
                 "aicoustics_status": comparison.get("status"),
