@@ -1,0 +1,50 @@
+# Local machine data. A clone does not need these files.
+# See docs/repository_layout.md, "Release artifacts versus experiment artifacts".
+
+# Python / tooling
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+.env
+.python-version
+
+# Editors
+.vscode/
+.idea/
+
+# Generated test audio
+test/test_case/outputs/
+
+# Leftover local package tree from an older checkout
+puresound/src/
+
+# Experiment runs, logs, and local corpora
+exp/
+config/exp/
+data/
+data_report/
+proc/
+dummy_samples/
+backup/
+lightning_logs/
+wandb/
+*.log
+
+# Web SDK build output. device.js, worker.js, and THIRD_PARTY_NOTICES.txt stay tracked.
+sdk/web/node_modules/
+sdk/web/dist/
+puresound/web/static/device/assets/
+puresound/web/static/device/runtime/
+puresound/web/static/device/vendor/
+puresound/web/static/device/catalog.json
