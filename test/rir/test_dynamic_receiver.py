@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from puresound.audio.rir.render import dynamic
+from puresound.audio.rir.render.device import device_reference, process_device
 from puresound.audio.rir.scene.device import DEVICE_PRESETS
 from puresound.audio.rir.scene.dynamic import DynamicSceneSpec, MotionKeyframe
 from tools.benchmark_world import fixture
@@ -85,21 +86,33 @@ def test_reject_crossing_between_receiver_and_source_keys(trajectory):
         )
 
 
-def test_device_edits_keep_ideal_reference_and_skip_propagation():
+def test_device_edits_skip_propagation_and_pass_references_through_linear_stages():
     spec, assets = setup_receiver()
     cache = dynamic.DynamicRenderCache()
     original = dynamic.render_dynamic_scene(spec, assets, cache=cache)
     assert "ideal" not in original.audio()
-    for name in ("smartphone", "laptop", "headset", "conference"):
-        changed = replace(spec, device=DEVICE_PRESETS[name])
+    devices = [DEVICE_PRESETS[n] for n in ("smartphone", "laptop", "headset", "conference")]
+    devices.append(replace(DEVICE_PRESETS["smartphone"], gain_db=6, agc=True))
+    for device in devices:
+        changed = replace(spec, device=device)
         rebuilt = DynamicSceneSpec.from_dict(json.loads(json.dumps(changed.to_dict())))
         with patch.object(dynamic, "_render_source", side_effect=AssertionError):
             result = dynamic.render_dynamic_scene(rebuilt, assets, cache=cache)
         np.testing.assert_array_equal(result.audio()["ideal"], original.mixture)
-        np.testing.assert_array_equal(
-            result.references["target"], original.references["target"]
-        )
         assert not np.array_equal(result.mixture, original.mixture)
+        # References take the linear stages with the gain the mixture produced.
+        sr = spec.sample_rate
+        _, gain = process_device(original.mixture, sr, device, spec.seed, return_gain=True)
+        for before, after in (
+            (original.references, result.references),
+            (original.reference_stems, result.reference_stems),
+        ):
+            for key, reference in before.items():
+                np.testing.assert_array_equal(
+                    after[key], device_reference(reference, sr, device, gain)
+                )
+        for key, stem in original.stems.items():
+            np.testing.assert_array_equal(result.stems[key], stem)
 
 
 @pytest.mark.parametrize("trajectory", ["cubic_hermite", "minimum_jerk"])

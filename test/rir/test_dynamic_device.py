@@ -5,7 +5,7 @@ from dataclasses import FrozenInstanceError, asdict, replace
 import numpy as np
 import pytest
 
-from puresound.audio.rir.render.device import process_device
+from puresound.audio.rir.render.device import device_reference, process_device
 from puresound.audio.rir.scene.device import DEVICE_PRESETS, DeviceSettings
 
 
@@ -171,6 +171,24 @@ def test_agc_maximum_gain_and_causality():
     np.testing.assert_allclose(
         output[SR // 2 :], source[SR // 2 :] * 10 ** (12 / 20), rtol=1e-7
     )
+
+
+def test_reference_takes_the_linear_stages_with_the_agc_gain_of_the_input():
+    time = np.arange(SR * 2) / SR
+    speech = 0.05 * np.sin(2 * np.pi * 200 * time)
+    noise = np.random.default_rng(42).normal(0, 0.01, time.size)
+    noise[SR:] *= 10
+    settings = DeviceSettings(
+        low_cut_hz=120, high_cut_hz=6000, sensitivity_db=-3, gain_db=6, agc=True
+    )
+    output, gain = process_device(speech + noise, SR, settings, 42, return_gain=True)
+    voice = device_reference(speech, SR, settings, gain)
+    np.testing.assert_allclose(
+        voice + device_reference(noise, SR, settings, gain), output, rtol=0, atol=1e-6
+    )
+    # The gain follows the input, so the louder noise turns the steady tone down.
+    level = [np.sqrt(np.mean(voice[a : a + SR // 2] ** 2.0)) for a in (SR // 2, SR * 3 // 2)]
+    assert level[0] > 2 * level[1]
 
 
 def test_overflow_and_invalid_seed_are_rejected():

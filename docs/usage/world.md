@@ -145,7 +145,9 @@ Other settings:
   conference presets, plus editable filters, self-noise, sensitivity, gain,
   AGC, saturation, clipping and quantization. Presets are illustrative and are
   not calibrated to specific hardware. Device processing happens after the
-  shared scene peak normalization and before model inference.
+  shared scene peak normalization and before model inference. References go
+  through the same filters, gain and AGC, but not the self-noise, saturation,
+  clipping or quantization, which a model is expected to remove.
 - **Reference** sets what each reference keeps of a talker's sound (below).
 - **Near radius** sets the near-region reference (below).
 - Each source has its audio (a sample or an upload), a gain, a start time and

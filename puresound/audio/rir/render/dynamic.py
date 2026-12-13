@@ -27,7 +27,11 @@ from scipy.fft import irfft, next_fast_len, rfft
 from scipy.signal import fftconvolve
 
 from puresound.audio.rir.scene.device import DeviceSettings
-from puresound.audio.rir.render.device import DEVICE_PROCESSING_POLICY, process_device
+from puresound.audio.rir.render.device import (
+    DEVICE_PROCESSING_POLICY,
+    device_reference,
+    process_device,
+)
 from puresound.audio.rir.path_events import (
     generate_scene_shoebox_path_events,
     material_absorption_relaxation_models,
@@ -108,7 +112,9 @@ class DynamicSceneRender:
     """The microphone mixture, each source at the microphone (``stems``), each
     source's reference of the scene's RIR type (``reference_stems``), and the
     three references a model is scored against: ``target`` (target talkers),
-    ``speech`` (every talker) and ``near`` (talkers in the near region)."""
+    ``speech`` (every talker) and ``near`` (talkers in the near region).
+    With a device stage, ``mixture`` is its output and ``ideal_mixture`` its
+    input; the references take its linear stages and the stems do not."""
 
     mixture: np.ndarray
     stems: dict[str, np.ndarray]
@@ -369,7 +375,16 @@ def render_dynamic_scene(
     ideal = None
     if spec.device != DeviceSettings():
         ideal = mixture
-        mixture = process_device(ideal.copy(), sr, spec.device, spec.seed)
+        mixture, gain = process_device(
+            ideal.copy(), sr, spec.device, spec.seed, return_gain=True
+        )
+        # The references stay the talkers inside the input: the device's
+        # filters, gain and the AGC gain the mixture produced, without the
+        # noise and non-linear stages the model is to remove.
+        references, reference_stems = (
+            {k: device_reference(v, sr, spec.device, gain) for k, v in group.items()}
+            for group in (references, reference_stems)
+        )
         metadata["device_policy"] = DEVICE_PROCESSING_POLICY
     if context.receiver:
         timeline_receiver = {"receiver": context.receiver.pose_at(context.times).tolist()}

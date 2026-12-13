@@ -335,8 +335,12 @@ The optional V2 `device` stage is applied after common scene peak normalization
 and before model inference. It supports causal low/high cut filters, seeded
 self-noise, relative sensitivity, preamp gain, optional RMS AGC, saturation,
 clipping and quantization. The render includes the pre-device `ideal` track for
-comparison. Built-in device presets are illustrative and have not been
-calibrated against particular hardware.
+comparison. References take the device's linear stages, the filters,
+sensitivity, gain and the AGC gain the mixture produced, but not its self-noise,
+saturation, clipping or quantization: they stay the talkers inside the device
+output, and a model is scored on removing what the device added or distorted.
+Stems stay before the device. Built-in device presets are illustrative and have
+not been calibrated against particular hardware.
 
 ## V2 higher orders and low frequencies
 
