@@ -73,10 +73,11 @@ gain = α + (1 − α) · (forward · direction)
 |---|---|
 | `omnidirectional` | 1（增益為 1，與朝向無關） |
 | `cardioid`、`speech_cardioid` | 0.5 |
+| `supercardioid` | 0.37 |
 | `hypercardioid` | 0.25 |
 | `figure_eight` | 0 |
 
-`forward` 由 pose 的 yaw 與 pitch 決定。Hypercardioid 與 figure-eight 在後瓣為負；
+`forward` 由 pose 的 yaw 與 pitch 決定。Supercardioid、hypercardioid 與 figure-eight 在後瓣為負；
 這個正負號是真實的聲壓相位反轉，不會被截成零。未知的指向型會 raise
 `NotImplementedError`，而不是退回全指向。
 

@@ -2,7 +2,9 @@
 
 English version: [`README.md`](README.md)
 
-兩種 manifest 風格：
+三種 manifest 風格
+
+* **Acoustic World** (`world.py`) — [失效搜尋與訓練資料](../../docs/usage/world_regression.zh-TW.md)
 
 * **Dynamic**（`dynamic_base.py` + `parser.py`，active）：用一份 CSV metafile
   列出乾淨（clean）語音；每個項目的混音（mixture）都是即時（on the fly）合成。

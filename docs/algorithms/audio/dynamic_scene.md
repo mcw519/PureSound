@@ -3,7 +3,7 @@
 Traditional Chinese: [dynamic_scene.zh-TW.md](dynamic_scene.zh-TW.md)
 
 Renders a `DynamicSceneSpec` (`puresound.audio.rir.scene.dynamic`): a static
-`RoomSceneV2` room, one fixed mono microphone and up to eight sources — target
+`RoomSceneV2` room, one mono microphone (fixed in Legacy, optionally moving in V2) and up to eight sources — target
 talkers, other talkers and noise — each standing still or moving along
 keyframed trajectories. It produces the microphone mixture, per-source stems
 and three evaluation references. The web workbench's
@@ -30,6 +30,12 @@ A `DynamicSceneSpec` (schema `puresound.dynamic_scene.v2`) holds 1 to 8 sources
 | `interferer` | another talker | `speech_human` |
 | `noise` | a noise source | `omnidirectional` |
 
+The microphone pattern may be omnidirectional, cardioid, supercardioid,
+hypercardioid or figure-eight. `supercardioid` uses the real first-order
+pressure pattern with coefficient 0.37. The speech-human source pattern uses
+frequency-dependent horizontal measurements with an axisymmetric elevation
+approximation.
+
 The renderer reads directivity from the room transducer; presets and the web
 editor set it from the role. Every source follows its keyframes, and a single
 keyframe means it stands still — noise included. The speed, wall, obstacle
@@ -40,6 +46,22 @@ Speech plays complete clips only. With `repeat`, a talker plays as many whole
 clips as fit and is then quiet, while propagation and reverberation still render
 over the remaining time; a clip that cannot fit once is rejected. Noise may fill
 a partial final cycle.
+
+A source trajectory can be `linear` (the default), `cubic_hermite` or
+`minimum_jerk`. The latter two ease each keyframe segment along its straight
+line with zero velocity at both ends; minimum jerk also has zero endpoint
+acceleration. They therefore stop at every keyframe. The peak speed factor
+relative to linear motion is 1.5 and 1.875 respectively, and scene validation
+uses this peak when enforcing the 2 m/s limit. Older scenes without this field
+retain linear motion.
+
+A V2 scene may add receiver keyframes. The receiver starts at its room pose,
+then follows linear position and orientation interpolation. Receiver points
+must remain inside the room, avoid obstacles, and stay within 2 m/s. Source to
+receiver separation is checked over the shared trajectory intervals. The
+renderer iteratively solves propagation time using receiver position at the
+arrival time. Path-filter gains and obstacle insertion loss still use the
+receiver pose at direct-path arrival as an approximation for reflected paths.
 
 A scene in the older `puresound.dynamic_scene.v1` schema (`fixed_source_id` and
 the roles `speech` / `noise`) converts on read: the fixed talker becomes
@@ -67,21 +89,32 @@ responses produces; Doppler shift follows from the time map itself.
 | Geometry | 10 ms (plus every keyframe instant) | Pose, distance, near weight, travel time of every path |
 | Path filter | 40 ms (plus keyframes and the last frame) | Path events, wall filters, directivity, occlusion |
 
-Between path-filter updates the taps are interpolated linearly, and so is each
-path's image-source position. The latter is exact: an image source is an
-affine function of the source position, and the source moves linearly between
-keyframes, all of which are update frames. Travel times computed from the
-interpolated image positions therefore equal those of a 10 ms evaluation. The
-filters themselves (incidence angles, directivity, Fresnel numbers) change by
-a few degrees per 40 ms at walking speed (≤ 2 m/s).
+Filter taps interpolate linearly in time. A shoebox image is an affine
+function of source position, so eased trajectories interpolate image positions
+by the fraction of distance travelled along each segment.
 
-A path is followed by its type and image order. The order in which a
-second-order path meets its two walls can swap as the source moves, so it is
-not part of the identity; and where a reflection point lands exactly on a
-room edge at one update, that update's filter is interpolated from its
-neighbours instead of dropping the path.
+Optional V2 adaptive sampling starts with a 5 ms grid during motion and the
+configured geometry step during holds. Travel-time curvature, displacement,
+turning and screen visibility can trigger subdivision. Filter frames retain
+keyframes and detected screen crossings. Testing endpoints and midpoints can
+miss a narrow shadow between probes.
 
-### Time-varying filtering
+Extra direct-ray screen samples leave the reflection grid unchanged. For
+Fresnel filters the renderer compares each intermediate FIR with the linear
+estimate from neighbouring anchors. It uses the estimate only if all those
+responses are nonzero and each relative L2 error is at most 0.0001.
+Keyframes remain exact.
+
+Shoebox paths use type and image order to stay continuous when the order of
+two wall hits swaps. Object and support reflections without an image order
+use their event IDs so distinct reflections cannot overwrite each other.
+
+For moving receivers, each path's travel time is solved iteratively from the
+source emission pose and receiver arrival pose. The receiver pose used for path
+filter directivity and occlusion is the direct-path arrival pose, an
+approximation for reflected paths whose arrival times differ.
+
+## Time-varying filtering
 
 Segment `j` between two update frames cross-fades the outputs of the filters
 at its ends. Filtering is linear in the taps, so this equals filtering with
@@ -157,6 +190,54 @@ edge is sharpest. Limits: the object is a thin screen (thick objects attenuate s
 more), reflections from the object's faces are not modelled, and Kirchhoff
 theory overstates the effect of objects much smaller than the wavelength, so
 the loss below about 250 Hz is an upper bound.
+
+### Spectral obstacle materials
+
+Set `use_material_spectrum: true` on a V2 obstacle to use its assigned
+`material_id` instead of its broadband coefficients. At each frequency let
+A be absorption, T transmission and s scattering. The unit incident energy
+splits into A, T, specular (1 − A − T)(1 − s), and diffuse (1 − A − T)s.
+The absorption and transmission grids may differ. Their sum is affine in
+log frequency between adjacent knots of the combined grids, so checking
+A + T ≤ 1 at all knots also bounds the intervals. Older overfull surface
+records retain saturated reflection loss. New spectral obstacles reject them.
+
+The Fresnel screen uses t(f) = √T(f). Discrete transmission multiplies the
+intersected objects' **energy** transmissions before taking a square root.
+The event stores peak energy and a relative band pressure gain, so a null
+at one reference frequency cannot suppress the whole path. The edge model
+uses the reflected budget, and a supporting tabletop retains the 1 kHz
+admittance approximation. This balance applies locally at a material. It
+does not imply that pressure at a receiver sums incoherently or that all
+diffuse energy is delivered to that receiver.
+
+### Optional V2 path models
+
+With `surface_scattering`, the renderer mixes each wall and its patches by
+reflected power. At each frequency the first bounce retains 1 − s of its
+energy and sends s/N to each of N deterministic samples on a disk near the
+reflection point. A golden-angle layout and branch-specific causal all-pass
+filters reduce coherent addition. The filters use a 16-delay truncation.
+Budget conservation applies before spreading, directivity and interference.
+Higher-order specular paths retain the product of the individual retentions.
+Their diffuse share has no explicit branches. The FDN still estimates the late
+field. The scattering and visibility of each first-order branch are evaluated
+separately.
+
+`occlusion="prism"` uses a 3-D visibility graph of free prism edges and keeps
+up to two shortest distinct detours around a blocked direct ray. Contacts can
+span multiple objects. Each bend uses its local path excess to estimate a
+frequency-dependent knife-edge loss. Delays use the entire polyline. A
+candidate point per edge approximates the shortest path at skew incidence.
+This model omits wedge phase and higher-order diffraction of reflected paths.
+
+`speech_body_3d` applies an analytic torso shadow to the octave-band mouth
+pattern. An upright ellipsoid follows yaw. Pitch tilts the mouth independently.
+The assumed centre relative to the mouth is (−0.10, 0, −0.40) m and the radii
+are (0.17, 0.23, 0.25) m. The shadow grows with squared ray coverage and
+f²/(f² + f₀²), where f₀ = 343/(2π × 0.1) Hz. Maximum loss approaches 12 dB.
+These parameters are illustrative. The horizontal plane retains the original
+measurements. There is no model of torso reflection or personalized anatomy.
 
 ## Late field
 
@@ -242,12 +323,94 @@ when the scene has a target, else `speech`.
 | References sum their roles | With two targets and an interferer, `target` is the targets' sum, `speech` adds the interferer and `near` weights every talker |
 | Many sources | Two targets, two interferers and two noise sources, one noise moving, validate; a ninth source is refused |
 
+## Optional rendering and receiver processing
+
+V2 offers two opt-in late-field settings. Band-energy compensation splits
+responses with a causal complementary filterbank and compensates interpolation
+energy independently in each band. Spatial late correlation uses a shared,
+deterministic 128-direction isotropic plane-wave field, sampled at each source
+pose and shaped by the corresponding coupled FDN energy envelope. Its spatial
+coherence approximates a diffuse field and is not an exact Green function for
+the room. Both settings are disabled by default; legacy scenes ignore them.
+
+The optional V2 `device` stage is applied after common scene peak normalization
+and before model inference. It supports causal low/high cut filters, seeded
+self-noise, relative sensitivity, preamp gain, optional RMS AGC, saturation,
+clipping and quantization. The render includes the pre-device `ideal` track for
+comparison. Built-in device presets are illustrative and have not been
+calibrated against particular hardware.
+
+## V2 higher orders and low frequencies
+
+With a late field above order two, `prune_early_paths` skips images arriving
+after the early fade, allowing for maximum receiver travel and one sample of
+margin. Late calibration stays unpruned. Disable pruning for exhaustive checks.
+
+`hybrid_modal` requires the late field. Rigid rectangular modes are excited
+at emission and sampled at reception with material-dependent damping. An LR4
+crossover combines modal lows and FDN highs with shared early sound. Modes
+extend to 1.3 times the crossover (default 150 Hz). The default cap of 96
+keeps or drops equal-frequency groups together. Check truncation in metadata.
+Absolute SPL is uncalibrated. Use the [measured comparison](../../../tools/README.md#measured-classroom-comparison)
+to quantify error.
+
+In V2.3, first-order receivers mix modal pressure and the directional gradient
+in quadrature, using the receiver axis at reception. The pressure weights
+are 1 for omni, 0.5 for cardioid, 0.37 for supercardioid and 0 for figure-eight.
+The gradient takes the remaining weight.
+
+For `direct` and `early`, the renderer applies the causal LR4 filters to each
+response before limiting it to 6 or 50 ms from that emission's direct arrival.
+Shared early paths use both branches, modes use low-pass and FDN tails use
+high-pass. Fractional-delay interpolation can still spread the cutoff by up
+to 16 samples. The full mixture and `full` references retain the crossover
+on the complete signal. With moving receivers the time-varying projection
+and crossover do not generally commute, so a windowed reference can differ
+slightly from the full waveform even inside the window.
+
+## Sliding doors, windows and panels
+
+With V2 occlusion enabled, `opening_keyframes` accepts up to 64 entries of
+`object_id`, `time_s` and `openness`. Each panel starts closed unless keyed at
+zero, interpolates linearly at emission time and holds its last value. Its
+bottom edge rises to the top, disappearing at one. Early kernels update at
+filter frames and aperture keys. Late coupling follows pose and aperture keys.
+Room boundaries and decay targets stay fixed. Collision checks reserve the
+closed volume. Hinges, traversal and inter-room exchange are outside this model.
+
+## Synchronous monitoring and spatial diagnostics
+
+`render.dynamic_spatial.render_spatial_monitor` accepts receivers in channel
+order with world-fixed offsets and attitudes during translation. Monitoring
+uses ideal channels with per-pass limiting undone before one common gain.
+The model retains its own mono render. Coincident omni and dipoles encode
+ACN/SN3D W,Y,Z,X. Listener rotation uses reception-time yaw and pitch plus
+initial roll. Modal dipoles use spatial gradients and quadrature kernels.
+Omni pressure determines late band gains and interpolation weights. Moving
+receivers blend adjacent plane-wave projections on the output clock while
+source drives interpolate on the emission clock.
+
+`decoder_from_hrirs` fits aligned two-ear HRIRs by equal-weight least squares.
+Front/left/up unit vectors towards the sources must span the four first-order
+components. Pass the result as `decoder`. Head-relative projection followed
+by causal FIR decoding updates the effective directional HRTF and BRIR as the
+listener turns. The FIR tail is retained. First order loses finer spatial detail.
+
+`POST /api/world/analysis` freezes geometry at the given time and renders an
+impulse before limiting. Paths are transported early components before hybrid
+filtering. ETC uses squared pressure and EDC reverse cumulative energy, each
+normalized before display. D50 uses the first 50 ms from the first arrival.
+RT60 extrapolates T30 then falls back to T20. Maps use a 9×9 receiver grid,
+incoherent path power through order two and an optional diffuse approximation.
+Mode search stops at 250 Hz. Empty cells have no estimate.
+
 ## Limits
 
-A static room with one omnidirectional microphone; no moving microphone, no
-binaural rendering, no opening doors. At most eight sources; render time grows
-about linearly with their number. Several target talkers are scored as one
-sum, not separately. Coherent reflections stop at second
-order; later energy is the statistical FDN field. Path filters update every
-40 ms. Directivity is horizontal data applied axisymmetrically. Obstacles are
-thin Kirchhoff screens.
+The room remains static and supports one mono receiver; V2 can move that
+receiver along keyframes, but binaural rendering requires a separate monitoring path. There are at most eight sources. Several target talkers are scored
+as one sum. Legacy supports two reflection orders and V2 supports six. The default path-filter interval is 40 ms, while the
+optional adaptive mode refines it according to motion and detected occlusion.
+Directivity uses horizontal data with an axisymmetric elevation approximation.
+By default, obstacles use thin Kirchhoff screens. For moving receivers,
+reflected-path filter gains use the direct-arrival receiver pose approximation
+described above.

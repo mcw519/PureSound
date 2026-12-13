@@ -9,6 +9,23 @@ against the reference its task calls for. A limit
 map repeats the render over a grid of two parameters. The renderer is described
 in [moving-source rendering](../algorithms/audio/dynamic_scene.md).
 
+See the [development roadmap](../architecture/acoustic_world_roadmap.md) for planned work and acceptance criteria.
+
+Use the controls above the floor plan to undo or redo up to 50 scene edits
+or duplicate the selected source. The copy starts with the same recording
+and trajectory and can be edited independently. Outside input fields, press
+Ctrl/Cmd+Z to undo and add Shift to redo. Reloading clears history. Export
+JSON to save the scene or download a rendered package to include recordings.
+
+Choose **Full screen** to expand the current editor. Exit with the same button
+or Escape. The playhead, selection and undo history stay in place. Select a
+track name to leave the expanded view and open its settings. On phones,
+open **Editing tips** for gestures. The readout below the preview shows
+the selected source key, orientation and near radius. If several keys share
+one location, select the desired key in the track to see its number on the plan.
+
+[Failure search and training data](world_regression.md) · [Visual regression](world_visual_regression.md)
+
 ## Build a scene
 
 Pick a **Starting point** in Settings:
@@ -64,11 +81,33 @@ time. Under it, the readout gives each talker's distance, its angle off the
 microphone and its near-region weight; when an obstacle stands between a source
 and the microphone, the blocked line is drawn and the readout says so.
 
+Choose a **Trajectory** for each source: **Linear**, **Smooth start and stop**
+(`cubic_hermite`) or **Minimum jerk**. The eased options travel along the same
+straight segment and stop at every keyframe; minimum jerk also smooths endpoint
+acceleration. Their higher peak speeds count toward the 2 m/s limit.
+
+With the V2 renderer, **Microphone path** adds receiver keyframes. Its first
+row follows the microphone position and orientation in the room settings. Add
+points from the current timeline position, edit their time, position and yaw or
+pitch in the table, or select them on the plan. The microphone moves linearly
+between points, at up to 2 m/s. The renderer checks room boundaries, obstacles
+and source separation along the paths. This control is available only in V2.
+
 Under **Sources**, Settings shows the selected source in full and each other one
 as a line (role, gain, whether it moves); click a line, or a keyframe on the
 plan, to switch.
 
 ### Obstacles
+
+Enable V2 obstacle acoustics, select a door, window or partition and add
+opening keys at the playhead. The bottom edge rises linearly from closed (0%)
+to fully clear (100%). Click a timeline marker to seek. Keep trajectories
+outside the closed volume. Opening a panel leaves room boundaries unchanged.
+
+Advanced settings allow up to six reflection orders. With a late field,
+pruning skips paths beyond the early fade. The optional modal model replaces
+low-frequency late sound with rectangular modes at additional compute cost.
+
 
 **+ Obstacle** above the plan puts a 1.8 m high screen between the microphone
 and the selected source (where it is at the timeline's time), broadside to the
@@ -90,8 +129,25 @@ Other settings:
   a Sabine estimate from the wall, floor and ceiling materials, without obstacles
   or air absorption. After an edit it is dimmed until the server has predicted it
   again.
-- With the V2 renderer, the air, surface-material, propagation and reverberant-tail
-  settings are under **Advanced renderer settings**.
+- With the V2 renderer, air, surface-material, propagation and reverberant-tail
+  controls are under **Advanced renderer settings**. **Adapt sampling to motion
+  and occlusion** refines geometry and filter updates around motion changes and
+  detected screen edges. It is optional; screen-edge detection samples interval
+  endpoints and midpoints.
+- V2 **Frequency-dependent early scattering** splits first reflections into
+  one specular path and 1–8 diffuse branches. More branches cost more CPU.
+  **Multi-edge prism diffraction** models detours around thick screens.
+  Choose **3-D speech with torso shadow** under source directivity to attenuate
+  downward rays through an approximate torso. These options affect server renders.
+- In V2, **Compensate late energy by frequency band** adjusts late-field
+  interpolation energy per band. **Spatially correlated reverberation** uses a
+  shared plane-wave approximation of a diffuse field. Both are optional and
+  apply when late reverberation is enabled.
+- **Microphone electronics** offers ideal, smartphone, laptop, headset and
+  conference presets, plus editable filters, self-noise, sensitivity, gain,
+  AGC, saturation, clipping and quantization. Presets are illustrative and are
+  not calibrated to specific hardware. Device processing happens after the
+  shared scene peak normalization and before model inference.
 - **Reference** sets what each reference keeps of a talker's sound (below).
 - **Near radius** sets the near-region reference (below).
 - Each source has its audio (a sample or an upload), a gain, a start time and
@@ -111,6 +167,25 @@ keyframe outside the room, closer than 0.2 m to the microphone or inside an
 obstacle, a path that crosses an obstacle, keyframe times out of order, a path
 faster than 2 m/s. **Render** stays disabled, with the reason on its tooltip, until they are
 fixed; the server's own check follows a moment after each edit.
+
+### Scene and tracks
+
+Drag a numbered point on the plan or a sphere in 3-D. A sphere selects the keyframe nearest the playhead, with ties going to the earlier key. Drag horizontally with Ctrl or Command to rotate, or vertically with Alt to change height. Hold Shift to snap to 0.1 m or 15°. In 3-D drag empty space to orbit. Edit obstacle bounds on the plan.
+
+Select a track name to open its properties. Click a marker to seek, drag to retime it or use Left and Right for 10 ms steps. Shift snaps to 100 ms. The first pose stays at zero and adjacent keys cannot cross. V2 also shows moving microphone keys. Duplicate copies the selected source with its audio assignment. Undo and redo retain up to 50 edits in memory. Export scene JSON to keep the scene across sessions.
+
+In **Obstacles**, choose a V2 **Obstacle material spectrum** to use the
+assigned material for frequency-dependent transmission. The default uses
+the saved broadband coefficients. Keep absorption plus transmission at or
+below one at each frequency. The preview uses a simplified obstruction filter.
+
+### Live preview and render quality
+
+**Live preview** runs in a browser AudioWorklet on localhost or HTTPS. It follows the moving sources and microphone, approximating direct sound with distance gain, propagation delay, directionality, stereo panning and a low-pass filter behind obstacles. It omits reflected paths, the reverberant tail, microphone electronics and model inference. Use **S** for solo and **M** for mute. Multiple tracks can play solo together, and mute takes priority. **Loop preview** repeats the scene. Switch between **A · Dry** and **B · Spatial** at the same playback position. These controls never change the exported scene or scores.
+
+For a V2 server render, **Standard** uses 10 ms geometry and 40 ms filter steps. **Reference** uses 5 ms and 20 ms, halves the late pose spacing to 0.5 m, samples turns every 30°, and uses 32 delay lines, order-6 FDN filters and a 257-tap air filter. Both presets use fixed sampling. They preserve materials, obstacle acoustics and the device. Changing a resolution parameter can show **Custom**. Scene JSON stores the effective settings. Reference is a denser numerical configuration, not measured ground truth.
+
+You can keep editing during a single render. When the submitted scene, assets, model or comparison settings differ from the editor, the result is marked outdated and its scores stay hidden. Render again or explicitly restore the rendered scene and model. Limit-map sweeps still lock editing while they run.
 
 ## Render and listen
 
@@ -157,7 +232,8 @@ Official references: [Python SDK](https://docs.ai-coustics.com/reference/sdk/lan
 [delay alignment](https://docs.ai-coustics.com/reference/concepts/latency).
 
 The player opens in **Listen** with larger track cards and waveforms. Use
-**Visible tracks** to check the microphone, model output, references or source
+**Visible tracks** to check the microphone, the pre-electronics **Ideal microphone**
+track when device processing is enabled, model output, references or source
 stems you want to compare. The browser remembers this combination for the player,
 including after a reload. **Inspect audio** exposes spectrograms, zoom and analysis
 tools without opening unchecked tracks. Clicking a card switches the audible
@@ -165,7 +241,7 @@ track at the same playback position. Unchecking the audible track switches to
 another checked, loaded track; at least one track remains checked. The scores
 and **Score against** are above the player.
 
-When a render finishes the page scrolls to the result. The plan is drawn lower,
+When a matching render finishes, the plan is drawn lower,
 with the timeline and the readout beside it on a wide window, so the scores and
 the player fit under it; editing the scene brings back its full size.
 
@@ -222,6 +298,31 @@ the plan and in the 3-D view. The word check transcribes tracks when you want WE
 [On this device](web.md#on-this-device)) and adds it as a track, with its difference from the
 server's output.
 
+## Spatial monitoring and acoustic analysis
+
+Select spatial monitoring in V2 and render again. Switch between headphones,
+W/Y/Z/X and microphone tracks in the comparison player. The browser uses an
+analytic first-order demonstration decoder without a personal HRTF. Monitoring
+takes extra render time and leaves model inputs and scores unchanged. The ZIP
+contains stereo headphones and four mono FOA tracks.
+
+Open **Acoustic analysis**, select a source and move the playhead. During playback, snapshots refresh at most once every 500 ms. Pause to request the exact playhead position. Select a propagation path to locate it
+on the plan and audition up to three seconds of dry audio filtered by that
+early path. Auditions are peak-normalized individually. Compare path levels
+using the numerical readout. Frequency affects the horizontal patterns and
+maps. Response curves and temporal measures are broadband.
+
+Select **Acoustic heatmap** and **Analyze at playhead**. Compare relative
+levels, SNR, DRR, obstruction and the nearest low-frequency mode by switching
+layers. The previous result and its timestamp remain visible during playback.
+Recalculate after pausing. Maps assume equal dry power and are uncalibrated
+in dB SPL. Editor animations illustrate positions only.
+
+Select a heatmap cell to read its coordinates and value. Keyboard users can
+Tab to the grid, move with the arrow keys and select with Enter or Space.
+Hatched cells have no estimate. The response plots show broadband RIR,
+ETC and EDC on labelled time and amplitude scales.
+
 ## Limit map
 
 Open the **Limit map** tab, choose above the map a parameter and comma-separated
@@ -236,7 +337,10 @@ their differences:
 | Target distance change · m | Moves every keyframe of every target talker away from (+) or toward (−) the microphone |
 
 A parameter whose kind the scene lacks (a noise change without noise) blocks the
-sweep. Cells fill in as they finish. **Output SI-SDR** leads each cell with the
+sweep. Gain-only cells reuse unit-gain source renders within that sweep job, then
+remix, normalize, infer and score each cell. Other scene changes invalidate the
+corresponding cached acoustics. The bounded cache is released when the job
+succeeds, fails or is cancelled. Cells fill in as they finish. **Output SI-SDR** leads each cell with the
 output's SI-SDR against the chosen reference, shaded from low to high; **Change
 from the microphone** leads with how far that is from the microphone's, green
 for better and red for worse, as deep as the largest change in the map. Maps made before these

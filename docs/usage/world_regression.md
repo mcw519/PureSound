@@ -1,0 +1,78 @@
+# Acoustic World failure search and training data
+
+[繁體中文](world_regression.zh-TW.md) · [Scene editor](world.md) · [Roadmap](../architecture/acoustic_world_roadmap.md)
+
+## Review suspected failures
+
+Render with an enhancement model in Playground. Choose the target, all speech or near-field reference. Select an event to switch to the model track and play from its start. Changing the reference updates the events.
+
+Analysis uses one-second windows with a half-second hop and skips tails shorter than 250 ms. At reference levels of at least −55 dBFS, it projects the input and output onto the centered reference. A reduction of at least 12 dB in projection magnitude flags possible speech loss if the initial magnitude was at least 0.1. Residual levels of at least −45 dBFS before and after processing with less than 6 dB attenuation flag possible residual noise. For weaker references only the overall residual is checked.
+
+Consecutive windows of the same kind merge into events. Each reference report includes `failure_thresholds`, `windows` and `failure_intervals`. Review flags by ear. Other speakers outside the reference, reverberation and timing errors can also trigger them.
+
+SI-SDR and its change are unavailable if either signal has no energy after DC removal. Active windows with audible reference speech in the input and a constant or silent output flag `speech_loss` and set `speech_collapse`. The merged event counts these windows in `speech_collapse_windows`.
+
+## Search and replay
+
+Run from the repository root with installed 16 kHz enhancement models. This example uses the CPU and a five-second preset. Choose a new output directory.
+
+```sh
+python -m tools.search_world run-01 --preset approach --policy target --seed 42 \
+  --budget 15 --threshold 3 --models noise-suppression-dpcrn-mamba-v2 noise-suppression-dpcrn-mamba-v3
+```
+
+- Compare versions in `room/map.svg`. Each position is rendered once and each model receives a separate copy of the same input. Streaming latency is compensated. See `room/map.json` for output SNR, minima, boundary widths and geometry errors.
+- The search translates the entire receiver trajectory over a 3×3 grid. It bisects neighboring segments that cross the threshold first, then segments differing by at least 2 dB, down to 0.25 m by default or until the budget runs out. Brackets describe sampled endpoints. Small pockets may go undetected. Invalid geometry and unscorable references do not count as failures.
+- `stress/extremes.json` compares the original and reversed orientations with 0, 6 and 12 dB of target attenuation and interference gain. The three worst sampled cases are saved by default.
+- Stored `.npz` cases contain dry recordings, scene, model names, scores and input/output hashes. Check audio rights before sharing. Use a `case` path from the room report or replay the first stress case as follows.
+
+```sh
+python -m tools.search_world replay.json --replay run-01/stress/stress-000.npz \
+  --models noise-suppression-dpcrn-mamba-v2 noise-suppression-dpcrn-mamba-v3
+```
+
+Replay verifies dry audio and the rerendered input against their hashes. Keep the original weights and use unique model names when comparing `baseline` and `current`. For custom scenes, load a Playground ZIP with `tools.build_world_dataset.exported_case`. Pass a mapping of model names to functions to `puresound.evaluation.world_search.search_room` or `search_extremes`. Each function takes a mono array and sample rate and returns aligned audio of equal length.
+
+## Build isolated splits
+
+Save this as `plan.json`. Paths resolve relative to the plan. Use independent recordings for validation and test. Assign the same `group` to related speakers, sessions and derivatives. Built-in samples share `playground-samples`. The builder checks groups, scenes, dry audio and mixtures across splits. It cannot recognize a speaker across different recordings.
+
+```json
+{
+  "version": "puresound.world-plan.v1",
+  "seed": 42,
+  "policy": "target",
+  "entries": [
+    {"split": "train", "package": "design.zip", "group": "session-a", "variants": 2},
+    {"split": "train", "failures": "run-01/stress", "model": "noise-suppression-dpcrn-mamba-v2"},
+    {"split": "validation", "package": "validation.zip", "group": "session-b"},
+    {"split": "test", "package": "test.zip", "group": "session-c"}
+  ]
+}
+```
+
+```sh
+python -m tools.build_world_dataset plan.json dataset-01 --workers 2
+```
+
+Mining is restricted to training. The selected model must score below `threshold_db` (default 3 dB output SNR) or have a flagged event. Variants change materials, seeds, gains and orientation within the same group. Serial and parallel runs use the same pregenerated parameters. Publication waits for all cases to succeed.
+
+`manifest.json` lists versions, splits, groups, tracks, hashes and sample counts. Each case contains `metadata.json` and float WAVs for mixture, dry signals, stems and references. Scenes use `DynamicSceneSpec` v1 migration and v2 validation. Cases and datasets have independent versions. Paths without spaces also support Kaldi `wav2scp.txt` and `wav2ref.txt`. Their absolute paths depend on the original location.
+
+## Compare after retraining
+
+Use the caller's existing SISO training arguments and recipe.
+
+```python
+from puresound.system.runner import run_training
+from puresound.system.world_regression import world_loaders
+
+train, valid = world_loaders("dataset-01", seed=42)
+run_training(args, recipe, train, valid)
+```
+
+Each batch contains a complete recording. Models should accept a 16 kHz mixture and clean reference for training and produce aligned output of equal length. Supply additional labels separately if required. The shared runner evaluates the same held-out test cases at training start and end. See `world-regression.json` in the Lightning log directory for individual scores, valid counts and mean changes. Reserve test results for final comparisons and tune on validation.
+
+During a World training run, `EncDecMaskBase` with `ConvEncDec` zero-pads the right edge to the next complete analysis frame and trims the reconstruction to the original sample count. This also covers clips shorter than one analysis window. The callback restores the previous setting after fitting. Other models must return aligned waveforms of the input length.
+
+For each metric, `count` includes only pairs with both scores available. Check `before_unscored` and `after_unscored` alongside `mean_change` to detect newly unscorable output.

@@ -86,10 +86,11 @@ gain = α + (1 − α) · (forward · direction)
 |---|---|
 | `omnidirectional` | 1 (gain is 1, no orientation dependence) |
 | `cardioid`, `speech_cardioid` | 0.5 |
+| `supercardioid` | 0.37 |
 | `hypercardioid` | 0.25 |
 | `figure_eight` | 0 |
 
-`forward` follows from the pose's yaw and pitch. Hypercardioid and figure-eight
+`forward` follows from the pose's yaw and pitch. Supercardioid, hypercardioid and figure-eight
 go negative on the rear lobe; that sign is a real pressure-phase reversal and is
 not clamped. An unknown pattern raises `NotImplementedError` rather than
 falling back to omnidirectional.

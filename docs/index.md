@@ -13,6 +13,7 @@ How the packages fit together and how data flows from corpus to deployment.
 | page | covers |
 | --- | --- |
 | [Architecture overview](architecture/index.md) | package map; corpus → synthesis → training → gate → export → deployment; the config system and the model zoo |
+| [Acoustic World development roadmap](architecture/acoustic_world_roadmap.md) | phase order, dependencies and acceptance criteria |
 | [Datasets](architecture/dataset/index.md) | metafile parser, `DynamicBaseDataset` |
 | [Tasks](architecture/task/index.md) | task datasets, speaker sampler, synthesis stages |
 | [Training systems](architecture/system/index.md) | Lightning modules, training driver, optimizer factory |

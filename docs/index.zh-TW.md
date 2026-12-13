@@ -12,6 +12,7 @@ English: [index.md](index.md)
 | 頁面 | 涵蓋 |
 | --- | --- |
 | [架構總覽](architecture/index.zh-TW.md) | package 分工；語料 → 合成 → 訓練 → 閘門 → 匯出 → 部署；設定系統與 model zoo |
+| [Acoustic World 開發路線圖](architecture/acoustic_world_roadmap.zh-TW.md) | 開發順序、階段依賴與驗收條件 |
 | [Datasets](architecture/dataset/index.zh-TW.md) | metafile parser、`DynamicBaseDataset` |
 | [Tasks](architecture/task/index.zh-TW.md) | 任務 dataset、speaker sampler、合成階段 |
 | [訓練系統](architecture/system/index.zh-TW.md) | Lightning module、訓練 driver、optimizer 工廠 |
