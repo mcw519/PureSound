@@ -92,17 +92,37 @@ def test_device_reference_tracks_are_available_in_history_and_exports(tmp_path):
     restored = WebService(history_dir=tmp_path).jobs.snapshot(job["job_id"])["result"]
     assert restored["output_urls"] == result["output_urls"]
     package = service.run_output(result["run_id"], "scene-package").data
+
+    def samples(data):
+        # Separate WAV writes can have different PEAK chunk timestamps.
+        with sf.SoundFile(io.BytesIO(data)) as stream:
+            assert (
+                stream.format,
+                stream.subtype,
+                stream.samplerate,
+                stream.channels,
+            ) == (
+                "WAV",
+                "FLOAT",
+                scene.sample_rate,
+                1,
+            )
+            return stream.read(dtype="float32")
+
     with zipfile.ZipFile(io.BytesIO(package)) as archive:
         for name in ("target", "near", "speech", "source-speaker-a"):
             for prefix in ("reference-", "acoustic-reference-"):
                 key = prefix + name
                 assert key in restored["output_urls"]
-                assert (
-                    archive.read(key + ".wav")
-                    == service.run_output(result["run_id"], key).data
+                np.testing.assert_array_equal(
+                    samples(archive.read(key + ".wav")).view(np.uint32),
+                    samples(service.run_output(result["run_id"], key).data).view(
+                        np.uint32
+                    ),
                 )
-        assert archive.read("reference-target.wav") != archive.read(
-            "acoustic-reference-target.wav"
+        assert not np.array_equal(
+            samples(archive.read("reference-target.wav")),
+            samples(archive.read("acoustic-reference-target.wav")),
         )
     page, _, _ = service.job_export(job["job_id"], "report")
     assert b"acoustic-reference-target" in page and b"Scores use reference-" in page
