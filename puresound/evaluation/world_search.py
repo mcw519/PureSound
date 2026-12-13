@@ -19,6 +19,33 @@ def digest(signal):
     return hashlib.sha256(np.asarray(signal, dtype="<f4").tobytes()).hexdigest()
 
 
+def _render_info(metadata):
+    """Carry recorded versions and reference semantics without guessing old values."""
+    keys = (
+        "modal_model",
+        "device_policy",
+        "reference_policy",
+        "reference_domain",
+        "reference_window_domain",
+        "reference_window_s",
+    )
+    versions = {"renderer": metadata["renderer"]}
+    versions.update({k: metadata[k] for k in keys if k in metadata})
+    if "hybrid_modal" in metadata:
+        versions["modal_model"] = metadata["hybrid_modal"]["model"]
+    return versions
+
+
+def _same_scene(a, b):
+    # JSON turns tuples into lists and the parser normalizes 65 to 65.0.
+    return a == b or json.loads(json.dumps(a)) == json.loads(json.dumps(b))
+
+
+def _check_group(group):
+    if not isinstance(group, str) or not group.strip():
+        raise ValueError("a source family ID is required")
+
+
 @dataclass(frozen=True)
 class WorldCase:
     scene: DynamicSceneSpec
@@ -26,8 +53,7 @@ class WorldCase:
     group: str
 
     def __post_init__(self):
-        if not isinstance(self.group, str) or not self.group.strip():
-            raise ValueError("a source family ID is required")
+        _check_group(self.group)
         ids = {s.asset_id for s in self.scene.sources}
         if not ids.issubset(self.assets):
             raise ValueError("missing source clips")
@@ -44,24 +70,73 @@ class WorldCase:
         }
 
 
+class EvaluationReport(dict):
+    """JSON report retaining only the four scored tracks for save_case."""
+
+    def __init__(self, render, **fields):
+        super().__init__(**fields)
+        # Keep audio out of JSON and release the stems, timeline and dry clips.
+        self.mixture = render.mixture
+        self.references = render.references
+
+
+def _check_audio(mixture, references):
+    if set(references) != set(PURPOSES):
+        raise ValueError("expected target, speech and near references")
+    for track in (mixture, *references.values()):
+        if (
+            track.ndim != 1
+            or not track.size
+            or track.dtype.kind != "f"
+            or track.dtype.itemsize != 4
+            or track.shape != mixture.shape
+            or not np.isfinite(track).all()
+        ):
+            raise ValueError("expected aligned, finite, nonempty float32 mono tracks")
+
+
+def _check_models(models):
+    if not models or any(not isinstance(k, str) or not k for k in models):
+        raise ValueError("provide named model versions")
+
+
 def evaluate_versions(case, models, *, cache=None, render=None):
     """Each named callable receives its own copy of exactly the same aligned mix.
     ``render`` scores audio rendered earlier, such as a saved case's, instead."""
-    if not models or any(not isinstance(k, str) or not k for k in models):
-        raise ValueError("provide named model versions")
+    _check_models(models)
     if render is None:
         render = render_dynamic_scene(case.scene, case.assets, cache=cache)
-    report = {
-        "scene": case.scene.to_dict(),
-        "input_sha256": digest(render.mixture),
-        "reference_sha256": {k: digest(v) for k, v in render.references.items()},
-        "assets": case.hashes,
-        "renderer": render.metadata["renderer"],
-        "models": {},
-    }
+    else:
+        # A caller may reuse or mutate its buffers after evaluation.
+        render = replace(
+            render,
+            mixture=render.mixture.astype(np.float32),
+            references={k: v.astype(np.float32) for k, v in render.references.items()},
+        )
+    scene, hashes = case.scene.to_dict(), case.hashes
+    _check_audio(render.mixture, render.references)
+    if render.metadata["sample_rate"] != scene["sample_rate"]:
+        raise ValueError("render sample rate differs from scene")
+    if not _same_scene(render.metadata.get("scene", scene), scene) or (
+        render.metadata.get("asset_hashes", hashes) != hashes
+    ):
+        raise ValueError("render differs from case")
+    return _score(scene, hashes, render, models)
+
+
+def _score(scene, hashes, render, models):
+    report = EvaluationReport(
+        render,
+        scene=scene,
+        input_sha256=digest(render.mixture),
+        reference_sha256={k: digest(v) for k, v in render.references.items()},
+        assets=hashes,
+        **_render_info(render.metadata),
+        models={},
+    )
     for version, enhance in models.items():
         output = np.asarray(
-            enhance(render.mixture.copy(), case.scene.sample_rate), dtype=np.float32
+            enhance(render.mixture.copy(), scene["sample_rate"]), dtype=np.float32
         )
         if output.shape != render.mixture.shape or not np.isfinite(output).all():
             raise ValueError(f"{version} must return aligned, finite mono output")
@@ -73,27 +148,34 @@ def evaluate_versions(case, models, *, cache=None, render=None):
 
 
 def _matches_scored(report, mixture, references):
-    return digest(mixture) == report["input_sha256"] and {
-        k: digest(v) for k, v in references.items()
-    } == report["reference_sha256"]
+    return (
+        digest(mixture) == report["input_sha256"]
+        and {k: digest(v) for k, v in references.items()} == report["reference_sha256"]
+    )
 
 
-def save_case(path, case, report):
+def save_case(path, case, report, *, render=None):
     """Store numeric clips, the input and references the baseline scored, and
-    the baseline in a non-pickle replay bundle."""
-    if report["assets"] != case.hashes or report["scene"] != case.scene.to_dict():
+    the baseline in a non-pickle replay bundle. For a detached JSON report
+    supply its original render explicitly."""
+    scene = case.scene.to_dict()
+    hashes = case.hashes
+    if report["assets"] != hashes or not _same_scene(report["scene"], scene):
         raise ValueError("case assets differ from evaluation")
-    # Rendering repeats exactly on one machine; the hashes confirm it.
-    render = render_dynamic_scene(case.scene, case.assets)
+    if render is None:
+        if not isinstance(report, EvaluationReport):
+            raise ValueError("provide the evaluation report or its scored render")
+        render = report
+    _check_audio(render.mixture, render.references)
     if not _matches_scored(report, render.mixture, render.references):
         raise ValueError("render differs from evaluation")
     record = dict(
         version=CASE_VERSION,
         group=case.group,
-        scene=case.scene.to_dict(),
+        scene=scene,
         baseline=report,
     )
-    clips = {f"clip_{k}": np.asarray(case.assets[k], dtype="<f4") for k in case.hashes}
+    clips = {f"clip_{k}": np.asarray(case.assets[k], dtype="<f4") for k in hashes}
     audio = {
         "input": render.mixture,
         **{f"reference-{k}": v for k, v in render.references.items()},
@@ -104,29 +186,65 @@ def save_case(path, case, report):
         )
 
 
-def load_case(path):
-    """The case, its baseline report and, as a render, the input and
-    references the baseline scored."""
+def _load_bundle(path):
+    """Check the recording independently of the installed scene parser."""
     with np.load(path, allow_pickle=False) as data:
         record = json.loads(data["record"].item())
         if record["version"] != CASE_VERSION:
             raise ValueError("unsupported regression version")
-        spec = DynamicSceneSpec.from_dict(record["scene"])
+        _check_group(record["group"])
         baseline = record["baseline"]
         if record["scene"] != baseline["scene"]:
             raise ValueError("regression scene differs from baseline")
-        case = WorldCase(
-            spec, {k: data[f"clip_{k}"] for k in baseline["assets"]}, record["group"]
-        )
-        if case.hashes != baseline["assets"]:
+        scene = record["scene"]
+        if scene["sample_rate"] != 16000:
+            raise ValueError("expected 16 kHz regression audio")
+        assets = {k: data[f"clip_{k}"] for k in baseline["assets"]}
+        if {s["asset_id"] for s in scene["sources"]} != set(assets) or any(
+            x.ndim != 1
+            or not x.size
+            or not np.isfinite(x).all()
+            or digest(x) != baseline["assets"][k]
+            for k, x in assets.items()
+        ):
             raise ValueError("regression asset hash mismatch")
         mixture = data["input"]
         references = {k: data[f"reference-{k}"] for k in baseline["reference_sha256"]}
+        _check_audio(mixture, references)
         if not _matches_scored(baseline, mixture, references):
             raise ValueError("stored audio differs from baseline")
-        metadata = {"sample_rate": spec.sample_rate, "renderer": baseline["renderer"]}
-        stored = DynamicSceneRender(mixture, {}, {}, references, {}, metadata, {})
-        return case, baseline, stored
+        metadata = {
+            "scene": scene,
+            "asset_hashes": baseline["assets"],
+            "sample_rate": scene["sample_rate"],
+            **_render_info(baseline),
+        }
+        stored = DynamicSceneRender(
+            mixture,
+            {},
+            {},
+            references,
+            {},
+            metadata,
+            {},
+            acoustic_references=references
+            if metadata.get("reference_domain") == "acoustic"
+            else None,
+        )
+        return record, assets, stored
+
+
+def _parse_case(record, assets):
+    return WorldCase(
+        DynamicSceneSpec.from_dict(record["scene"]), assets, record["group"]
+    )
+
+
+def load_case(path):
+    """Return the typed scene, baseline report and the scored audio."""
+    record, assets, stored = _load_bundle(path)
+    baseline = EvaluationReport(stored, **record["baseline"])
+    return _parse_case(record, assets), baseline, stored
 
 
 def _difference_db(stored, current):
@@ -222,6 +340,7 @@ def search_room(
             row["invalid"] = str(exc)
             return
         report = evaluate_versions(candidate, models)
+        row.update(_render_info(report))
         row["input_sha256"] = report["input_sha256"]
         for name, result in report["models"].items():
             metrics = result["metrics"][policy]
@@ -349,7 +468,9 @@ def search_extremes(cases, models, *, policy="target", limit=3, directory):
     for i, (score, name, case, report) in enumerate(ranked):
         filename = f"stress-{i:03}.npz"
         save_case(root / filename, case, report)
-        selected.append(dict(case=filename, model=name, snr_db=score))
+        selected.append(
+            dict(case=filename, model=name, snr_db=score, **_render_info(report))
+        )
     result = dict(evaluated=count, policy=policy, worst=selected)
     (root / "extremes.json").write_text(
         json.dumps(result, allow_nan=False, indent=2) + "\n"
