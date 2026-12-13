@@ -163,7 +163,7 @@ class RoomView {
       this.room.add(rulers);
     }
 
-    (room.obstacles || []).forEach((obstacle) => {
+    (room.obstacles || []).forEach((obstacle, index) => {
       const points = obstacle.footprint || [];
       if (points.length < 3) return;
       const shape = new THREE.Shape(points.map(([x, y]) => new THREE.Vector2(x - width / 2, y - depth / 2)));
@@ -171,19 +171,26 @@ class RoomView {
       const geometry = new THREE.ExtrudeGeometry(shape, { depth: tall, bevelEnabled: false });
       geometry.rotateX(-Math.PI / 2);
       const mesh = new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({ color: MATERIAL_COLORS[obstacle.material] || 0x4a4d78, roughness: 0.8, transparent: true, opacity: 0.82 }));
-      mesh.position.y = obstacle.z_min || 0;
       const outline = new THREE.LineSegments(new THREE.EdgesGeometry(geometry, 30), new THREE.LineBasicMaterial({ color: 0xa4a6d8, transparent: true, opacity: 0.35 }));
-      outline.position.y = obstacle.z_min || 0;
-      this.room.add(mesh, outline);
+      const panel = new THREE.Group();
+      const bottom = obstacle.z_min || 0;
+      panel.position.y = bottom;
+      panel.add(mesh, outline);
+      this.obstacles[index] = { panel, bottom, height: Math.max(0, (obstacle.z_max || 0) - bottom) };
+      this.room.add(panel);
     });
 
     const receiver = place(room.receiver);
     this.receiver = receiver;
     const mic = new THREE.Mesh(new THREE.SphereGeometry(0.07, 24, 16), new THREE.MeshStandardMaterial({ color: MIC, emissive: MIC, emissiveIntensity: 0.6 }));
     mic.position.copy(receiver);
-    this.room.add(mic, this.stand(receiver, MIC));
+    this.micBall = mic;
+    this.micStand = this.stand(receiver, MIC);
+    this.micArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), receiver, 0.28, MIC, 0.07, 0.045);
+    this.room.add(mic, this.micStand, this.micArrow);
     const micLabel = label("mic", "#6fd3db", 0.2);
     micLabel.position.copy(receiver).add(new THREE.Vector3(0, 0.3, 0));
+    this.micLabel = micLabel;
     this.room.add(micLabel);
 
     (room.sources || []).forEach((source) => {
@@ -223,6 +230,91 @@ class RoomView {
     this.renderLegend();
     this.frameCamera(width, depth, height);
     this.applyEmphasis();
+    this.request();
+  }
+
+  // Only the world editor opts in. Leave empty space and secondary clicks to OrbitControls.
+  enablePoseEditing(begin) {
+    const canvas = this.renderer.domElement;
+    const ray = new THREE.Raycaster();
+    const pointer = new THREE.Vector2();
+    const plane = new THREE.Plane();
+    let drag = null;
+    const aim = (event) => {
+      const box = canvas.getBoundingClientRect();
+      pointer.set(2 * (event.clientX - box.left) / box.width - 1, 1 - 2 * (event.clientY - box.top) / box.height);
+      ray.setFromCamera(pointer, this.camera);
+    };
+    const down = (event) => {
+      if (drag || event.button !== 0 || !this.micBall) return;
+      aim(event);
+      const balls = [this.micBall, ...this.sources.map(entry => entry.ball)];
+      const hit = ray.intersectObjects(balls, false)[0];
+      if (!hit) return;
+      const edit = begin(balls.indexOf(hit.object) - 1);
+      if (!edit) return;
+      event.stopImmediatePropagation();
+      canvas.setPointerCapture(event.pointerId);
+      this.controls.enabled = false;
+      plane.set(new THREE.Vector3(0, 1, 0), -hit.object.position.y);
+      const origin = ray.ray.intersectPlane(plane, new THREE.Vector3());
+      drag = { id: event.pointerId, origin, edit, x: event.clientX, y: event.clientY };
+    };
+    const move = (event) => {
+      if (drag?.id !== event.pointerId) return;
+      aim(event);
+      const to = ray.ray.intersectPlane(plane, new THREE.Vector3());
+      if (!to || !drag.origin) return;
+      const delta = to.sub(drag.origin);
+      drag.edit.move([delta.x, -delta.z], event.clientX - drag.x, drag.y - event.clientY, event);
+    };
+    const end = (event) => {
+      if (drag?.id !== event.pointerId) return;
+      const { edit } = drag;
+      drag = null;
+      this.controls.enabled = true;
+      edit.end(event.type !== "pointerup");
+    };
+    this.editorEvents = new AbortController();
+    const options = { capture: true, signal: this.editorEvents.signal };
+    canvas.addEventListener("pointerdown", down, options);
+    canvas.addEventListener("pointermove", move, options);
+    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) canvas.addEventListener(type, end, options);
+  }
+
+  updateObstacleOpenings(openings) {
+    this.obstacles.forEach(({ panel, bottom, height }, index) => {
+      const openness = openings[index] ?? 0;
+      panel.visible = openness < 1;
+      panel.position.y = bottom + height * openness;
+      panel.scale.y = 1 - openness;
+    });
+    this.request();
+  }
+
+  updateReceiverPosition(position, orientation = {}) {
+    if (!this.receiver) return;
+    const next = this.place(position);
+    const delta = next.clone().sub(this.receiver);
+    this.receiver.copy(next);
+    this.micBall.position.copy(next);
+    this.micLabel.position.add(delta);
+    const [drop, ring] = this.micStand.children;
+    drop.geometry.setFromPoints([next, new THREE.Vector3(next.x, 0, next.z)]);
+    drop.computeLineDistances();
+    ring.position.set(next.x, 0.004, next.z);
+    const yaw = (orientation.yaw_deg || 0) * Math.PI / 180;
+    const pitch = (orientation.pitch_deg || 0) * Math.PI / 180;
+    this.micArrow.position.copy(next);
+    this.micArrow.setDirection(new THREE.Vector3(Math.cos(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.sin(yaw) * Math.cos(pitch)));
+    for (const entry of this.sources) {
+      for (const part of entry.parts) {
+        if (part.isLine && part.material.isLineDashedMaterial && part.material.dashSize === 0.12) {
+          part.geometry.setFromPoints([entry.position, this.receiver]);
+          part.computeLineDistances();
+        }
+      }
+    }
     this.request();
   }
 
@@ -441,8 +533,11 @@ class RoomView {
   }
 
   clear() {
+    this.receiver = null;
+    this.micBall = this.micLabel = this.micStand = this.micArrow = null;
     this.waves = [];
     this.sources = [];
+    this.obstacles = [];
     this.room.traverse((object) => {
       object.geometry?.dispose?.();
       object.material?.map?.dispose?.();
@@ -457,6 +552,7 @@ class RoomView {
     this.visibility.disconnect();
     this.clear();
     document.removeEventListener("visibilitychange", this.onVisibility);
+    this.editorEvents?.abort();
     this.controls.dispose();
     this.renderer.dispose();
     // Browsers cap live WebGL contexts; toggling the view must not pile them up.

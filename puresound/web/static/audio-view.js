@@ -236,32 +236,40 @@
   }
 
   /* WAV ------------------------------------------------------------------- */
-  function encodeWav(samples, sampleRate) {
-    const buffer = new ArrayBuffer(44 + samples.length * 2);
+  function encodeWav(samples, sampleRate, right = null) {
+    const channels = right ? 2 : 1;
+    const frameBytes = channels * 2;
+    const dataBytes = samples.length * frameBytes;
+    const buffer = new ArrayBuffer(44 + dataBytes);
     const view = new DataView(buffer);
     const text = (offset, value) => [...value].forEach((char, index) => view.setUint8(offset + index, char.charCodeAt(0)));
     text(0, "RIFF");
-    view.setUint32(4, 36 + samples.length * 2, true);
+    view.setUint32(4, 36 + dataBytes, true);
     text(8, "WAVE");
     text(12, "fmt ");
     view.setUint32(16, 16, true);
     view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
+    view.setUint16(22, channels, true);
     view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true);
-    view.setUint16(32, 2, true);
+    view.setUint32(28, sampleRate * frameBytes, true);
+    view.setUint16(32, frameBytes, true);
     view.setUint16(34, 16, true);
     text(36, "data");
-    view.setUint32(40, samples.length * 2, true);
+    view.setUint32(40, dataBytes, true);
+    function write(offset, sample) {
+      const value = clamp(sample, -1, 1);
+      view.setInt16(offset, value < 0 ? value * 0x8000 : value * 0x7fff, true);
+    }
     for (let index = 0; index < samples.length; index += 1) {
-      const value = clamp(samples[index], -1, 1);
-      view.setInt16(44 + index * 2, value < 0 ? value * 0x8000 : value * 0x7fff, true);
+      const offset = 44 + index * frameBytes;
+      write(offset, samples[index]);
+      if (right) write(offset + 2, right[index]);
     }
     return buffer;
   }
 
-  /* [start, end) seconds of a 16-bit PCM WAV, cut from its own samples at its
-   * own rate; null when the bytes are some other format. */
+  /* [start, end) seconds of a PCM16 or float32 WAV at the original rate and
+   * channel count. Return null for other formats. */
   function sliceWav(bytes, startSeconds, endSeconds) {
     if (!bytes || bytes.byteLength < 44) return null;
     const view = new DataView(bytes);
@@ -271,29 +279,39 @@
     for (let offset = 12; offset + 8 <= bytes.byteLength;) {
       const id = text(offset);
       const size = view.getUint32(offset + 4, true);
-      if (id === "fmt ") {
+      if (id === "fmt " && size >= 16 && offset + 24 <= bytes.byteLength) {
         format = { audioFormat: view.getUint16(offset + 8, true), channels: view.getUint16(offset + 10, true), rate: view.getUint32(offset + 12, true), bits: view.getUint16(offset + 22, true) };
-      } else if (id === "data" && format && format.audioFormat === 1 && format.bits === 16) {
-        const frameBytes = 2 * format.channels;
+      } else if (id === "data" && format?.channels && format.rate && (
+        (format.audioFormat === 1 && format.bits === 16) || (format.audioFormat === 3 && format.bits === 32)
+      )) {
+        const float = format.audioFormat === 3;
+        const frameBytes = format.bits / 8 * format.channels;
         const frames = Math.floor(Math.min(size, bytes.byteLength - offset - 8) / frameBytes);
         const first = clamp(Math.floor(startSeconds * format.rate), 0, frames);
         const last = clamp(Math.ceil(endSeconds * format.rate), first, frames);
         const body = new Uint8Array(bytes, offset + 8 + first * frameBytes, (last - first) * frameBytes);
-        const out = new ArrayBuffer(44 + body.byteLength);
+        const dataOffset = float ? 48 : 36;
+        const out = new ArrayBuffer(dataOffset + 8 + body.byteLength);
         const header = new DataView(out);
-        new Uint8Array(out).set(new Uint8Array(bytes, 0, 12));
-        new Uint8Array(out).set(new Uint8Array([0x66, 0x6d, 0x74, 0x20]), 12);
+        const outBytes = new Uint8Array(out);
+        outBytes.set(new Uint8Array(bytes, 0, 12));
+        outBytes.set([0x66, 0x6d, 0x74, 0x20], 12);
         header.setUint32(16, 16, true);
-        header.setUint16(20, 1, true);
+        header.setUint16(20, format.audioFormat, true);
         header.setUint16(22, format.channels, true);
         header.setUint32(24, format.rate, true);
         header.setUint32(28, format.rate * frameBytes, true);
         header.setUint16(32, frameBytes, true);
-        header.setUint16(34, 16, true);
-        new Uint8Array(out).set(new Uint8Array([0x64, 0x61, 0x74, 0x61]), 36);
-        header.setUint32(40, body.byteLength, true);
-        header.setUint32(4, 36 + body.byteLength, true);
-        new Uint8Array(out, 44).set(body);
+        header.setUint16(34, format.bits, true);
+        if (float) {
+          outBytes.set([0x66, 0x61, 0x63, 0x74], 36);
+          header.setUint32(40, 4, true);
+          header.setUint32(44, last - first, true);
+        }
+        outBytes.set([0x64, 0x61, 0x74, 0x61], dataOffset);
+        header.setUint32(dataOffset + 4, body.byteLength, true);
+        header.setUint32(4, out.byteLength - 8, true);
+        outBytes.set(body, dataOffset + 8);
         return { bytes: out, sampleRate: format.rate };
       }
       offset += 8 + size + (size % 2);

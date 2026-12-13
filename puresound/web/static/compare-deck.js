@@ -478,11 +478,21 @@
         }
         const buffer = await A.audioContext().decodeAudioData(bytes.slice(0));
         if (this.track(id) !== track) return null; // replaced while decoding
+        if (track.expectedChannels && buffer.numberOfChannels !== track.expectedChannels) {
+          throw new Error(t("Expected {count} audio channels.", { count: track.expectedChannels }));
+        }
         track.bytes = bytes;
         track.buffer = buffer;
+        // Playback keeps the decoded channels. The plot uses a mono projection.
         track.samples = A.mixToMono(buffer);
-        track.peak = A.peakOf(track.samples);
-        track.rms = A.rmsOf(track.samples);
+        if (track.expectedChannels === 2) {
+          const left = buffer.getChannelData(0), right = buffer.getChannelData(1);
+          track.peak = Math.max(A.peakOf(left), A.peakOf(right));
+          track.rms = Math.hypot(A.rmsOf(left), A.rmsOf(right)) / Math.SQRT2;
+        } else {
+          track.peak = A.peakOf(track.samples);
+          track.rms = A.rmsOf(track.samples);
+        }
         track.spectrogram.invalidate();
         this.levelTraces?.delete(track.id);
       } catch (error) {
@@ -993,20 +1003,14 @@
       else this.setTimeView(start, end);
     }
 
-    /* The audible track's selection as WAV: cut from the file itself when it
-     * is 16-bit PCM (so a 16 kHz output stays 16 kHz), else from the decoded
-     * audio at the browser's rate. */
+    /* Export PCM16 and float32 WAV at the original rate. Other formats use the
+     * browser's decoded samples. */
     exportRegion() {
       const track = this.selectedTrack();
       if (!track?.buffer || !this.region) return;
       const { start, end } = this.region;
       const sliced = A.sliceWav(track.bytes, start, end);
-      let bytes;
-      if (sliced) bytes = sliced.bytes;
-      else {
-        const rate = track.buffer.sampleRate;
-        bytes = A.encodeWav(track.samples.subarray(Math.floor(start * rate), Math.ceil(end * rate)), rate);
-      }
+      const bytes = sliced?.bytes || this.decodedWav(track, start, end);
       const name = `${String(track.label).replace(/[^A-Za-z0-9_.-]+/g, "_").replace(/^_+|_+$/g, "") || "track"}_${start.toFixed(2)}-${end.toFixed(2)}s.wav`;
       const url = URL.createObjectURL(new Blob([bytes], { type: "audio/wav" }));
       const link = document.createElement("a");
@@ -1016,6 +1020,14 @@
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    }
+
+    decodedWav(track, start = 0, end = track.buffer.duration) {
+      const buffer = track.buffer;
+      const rate = buffer.sampleRate;
+      const slice = samples => samples.subarray(Math.floor(start * rate), Math.ceil(end * rate));
+      if (track.expectedChannels === 2) return A.encodeWav(slice(buffer.getChannelData(0)), rate, slice(buffer.getChannelData(1)));
+      return A.encodeWav(slice(track.samples), rate);
     }
 
     updateRegionLabel() {
@@ -1029,7 +1041,7 @@
       const track = this.selectedTrack();
       const annotate = window.PureSoundAnnotate;
       if (!track?.buffer || !annotate) return;
-      const bytes = track.bytes || A.encodeWav(track.samples, track.buffer.sampleRate);
+      const bytes = track.bytes || this.decodedWav(track);
       // The name is what windows.json keys by, so it must not follow the page's
       // language or carry the audio extension twice.
       const label = String(track.label || "").replace(/\.(wav|wave|flac|mp3|ogg|oga|opus|m4a|mp4|aac|aif|aiff|aifc|caf|webm)$/i, "");

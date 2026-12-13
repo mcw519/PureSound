@@ -67,3 +67,17 @@ test("a result for the audio that was sent is shown", async () => {
   await word.run();
   assert.equal(word.rendered, 1);
 });
+
+test("monitoring audio cannot become a transcript input or reference", () => {
+  const word = panel(load(async () => {}));
+  word.deck.tracks = [
+    { id: "input", label: "Input", url: "/api/runs/r/input", levelReference: true },
+    { id: "headphones", label: "Headphones", url: "/api/runs/r/headphones", monitorOnly: true },
+    { id: "foa-x", label: "FOA X", url: "/api/runs/r/foa-x", monitorOnly: true },
+  ];
+  word.renderTrackList({ keep: false });
+  assert.match(word.trackList.innerHTML, /value="input"/);
+  assert.doesNotMatch(word.trackList.innerHTML, /headphones|foa-x/);
+  assert.match(word.referenceTrack.innerHTML, /value="input" selected/);
+  assert.doesNotMatch(word.referenceTrack.innerHTML, /headphones|foa-x/);
+});

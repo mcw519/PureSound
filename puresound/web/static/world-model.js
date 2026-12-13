@@ -54,22 +54,30 @@
     return delta === -180 && raw > 0 ? 180 : delta;
   }
 
-  /* Position and orientation of a source at `time`, linear between keyframes
-   * and held outside them, turning the short way round — the renderer's rule. */
+  function trajectoryFactor(source) {
+    const name = source.trajectory === undefined ? "linear" : source.trajectory;
+    return { linear: 1, cubic_hermite: 1.5, minimum_jerk: 1.875 }[name];
+  }
+
+  /* Each eased segment follows its straight line and stops at its endpoints. */
   function pose(source, time) {
     const keys = source.keyframes;
-    let before = keys[0];
-    let after = keys[keys.length - 1];
-    for (let i = 0; i < keys.length; i++) {
-      if (keys[i].time_s <= time) before = keys[i];
-      if (keys[i].time_s >= time) { after = keys[i]; break; }
-    }
-    const span = after.time_s - before.time_s;
-    const u = span > 0 ? clamp((time - before.time_s) / span, 0, 1) : 0;
+    const angles = [];
+    keys.forEach((key, i) => {
+      const raw = [key.yaw_deg, key.pitch_deg || 0];
+      angles.push(i === 0 ? raw : raw.map((v, j) => angles[i - 1][j] + angleDelta(j === 0 ? keys[i - 1].yaw_deg : keys[i - 1].pitch_deg || 0, v)));
+    });
+    let before = 0;
+    while (before + 1 < keys.length && keys[before + 1].time_s <= time) before++;
+    const after = Math.min(before + 1, keys.length - 1);
+    const span = keys[after].time_s - keys[before].time_s;
+    const u = span > 0 ? clamp((time - keys[before].time_s) / span, 0, 1) : 0;
+    const name = source.trajectory === undefined ? "linear" : source.trajectory;
+    const weight = name === "cubic_hermite" ? u * u * (3 - 2 * u) : name === "minimum_jerk" ? u ** 3 * (10 - 15 * u + 6 * u * u) : u;
     return {
-      position_m: before.position_m.map((v, i) => v + (after.position_m[i] - v) * u),
-      yaw_deg: before.yaw_deg + angleDelta(before.yaw_deg, after.yaw_deg) * u,
-      pitch_deg: (before.pitch_deg || 0) + angleDelta(before.pitch_deg || 0, after.pitch_deg || 0) * u,
+      position_m: keys[before].position_m.map((v, i) => v + (keys[after].position_m[i] - v) * weight),
+      yaw_deg: angles[before][0] + (angles[after][0] - angles[before][0]) * weight,
+      pitch_deg: angles[before][1] + (angles[after][1] - angles[before][1]) * weight,
     };
   }
 
@@ -83,15 +91,122 @@
     return scene.room.receivers[0].pose.position_m;
   }
 
+  function receiverKeys(scene) {
+    const mic = scene.room.receivers[0].pose;
+    return [{ time_s: 0, position_m: mic.position_m, yaw_deg: mic.orientation_ypr_deg?.[0] || 0, pitch_deg: mic.orientation_ypr_deg?.[1] || 0 }, ...(scene.receiver_keyframes || [])];
+  }
+
+  function receiverPose(scene, time) {
+    return pose({ keyframes: scene.rir_algorithm === "v2" ? receiverKeys(scene) : receiverKeys(scene).slice(0, 1) }, time);
+  }
+
+  function receiverIssues(scene, limits) {
+    const keys = receiverKeys(scene);
+    const issues = [];
+    const dims = scene.room.dimensions_m;
+    if (keys.length > 1 && scene.rir_algorithm !== "v2") issues.push({ kind: "renderer", key: 0 });
+    if (keys.length > 64) issues.push({ kind: "count", key: 0 });
+    keys.forEach((key, i) => {
+      const add = (kind) => issues.push({ kind, key: i });
+      const p = key.position_m;
+      if (![key.time_s, ...p, key.yaw_deg ?? 0, key.pitch_deg ?? 0].every(Number.isFinite)) add("finite");
+      if (p.some((v, axis) => v <= 0 || v >= dims[axis])) add("outside");
+      if (scene.room.objects.some(obj => insideObject(p, obj))) add("obstacle");
+      if (key.time_s < 0 || key.time_s > scene.duration_s) add("range");
+      if (i > 0) {
+        const before = keys[i - 1];
+        const dt = key.time_s - before.time_s;
+        if (dt <= 0) add("order");
+        else if (distance(before.position_m, p) / dt > limits.speed_m_s + 1e-9) add("speed");
+        if (scene.room.objects.some(obj => segmentHitsObject(before.position_m, p, obj))) add("crosses");
+      }
+    });
+    return issues.map(issue => ({ ...issue, receiver: true, source: -1 }));
+  }
+
+  function withReceiverKeyframe(scene, time) {
+    const next = structuredClone(scene);
+    const at = clamp(Math.round(time * 1000) / 1000, 0, next.duration_s);
+    const keys = next.receiver_keyframes || (next.receiver_keyframes = []);
+    if (next.rir_algorithm !== "v2" || at <= 0 || keys.length >= 63 || keys.some(key => key.time_s === at)) return next;
+    const state = receiverPose(next, at);
+    keys.push({ time_s: at, position_m: state.position_m, yaw_deg: state.yaw_deg, pitch_deg: state.pitch_deg });
+    keys.sort((a, b) => a.time_s - b.time_s);
+    return next;
+  }
+
   /* What a source is doing at `time`, for the readout under the plan. */
   function sourceState(scene, source, time) {
     const state = pose(source, time);
-    const metres = distance(state.position_m, micPosition(scene));
+    const metres = distance(state.position_m, receiverPose(scene, time).position_m);
     return {
       ...state,
       distance_m: metres,
       near_weight: isTalker(source) ? nearWeight(metres, scene.near_radius_m) : 0,
     };
+  }
+
+  // Restore only the public controls recorded by the backend, even for failed comparisons.
+  function comparisonSettings(report) {
+    const config = report.comparisons?.aicoustics;
+    if (!config?.model_id || !Number.isFinite(config.enhancement_level)) return { enabled: false, autoShow: false };
+    return { enabled: true, autoShow: true, model_id: config.model_id, enhancement_level: config.enhancement_level };
+  }
+
+  // Compare the submitted scene with the editor without retaining credentials.
+  function renderIdentity({ scene, assets, model_id, provider, aicoustics, monitor }) {
+    const comparison = aicoustics?.enabled ? [aicoustics.model_id, aicoustics.enhancement_level] : null;
+    // Asynchronous validation refreshes this derived display value during jobs.
+    const { predicted_octave_rt60_s, ...room } = scene.room;
+    return JSON.stringify([{ ...scene, room }, assets, model_id, provider, comparison, monitor === true]);
+  }
+
+  function spatialMonitorTracks(report) {
+    if (!report.monitor || !report.output_urls) return [];
+    return [
+      { id: "headphones", label: "Headphones · analytic FOA", color: "#a78ad7", hint: "stereo listening demonstration", defaultVisible: true, expectedChannels: 2 },
+      ...["W", "Y", "Z", "X"].map(channel => ({
+        id: `foa-${channel.toLowerCase()}`, label: `FOA ${channel}`, color: "#a78ad7",
+        hint: "isolated first-order Ambisonics channel", expectedChannels: 1, diagnostic: true,
+      })),
+    ].filter(track => report.output_urls[track.id]).map(track => ({
+      ...track, monitorOnly: true, url: report.output_urls[track.id],
+    }));
+  }
+
+  // Direct-path listening aid. It deliberately produces no reference or score.
+  function previewParams(scene, time, { muted, solo, dry }) {
+    const mic = receiverPose(scene, time);
+    const air = scene.room.environment || {};
+    const speed = air.sound_speed_m_s || 331.3 + 0.606 * (air.temperature_c ?? 20) + 0.0124 * (air.relative_humidity_percent ?? 50);
+    const rad = Math.PI / 180;
+    function response(pattern, pose, dx, dy, dz) {
+      const yaw = pose.yaw_deg * rad, pitch = (pose.pitch_deg || 0) * rad;
+      const cosine = Math.cos(pitch) * (dx * Math.cos(yaw) + dy * Math.sin(yaw)) + dz * Math.sin(pitch);
+      const alpha = { cardioid: 0.5, supercardioid: 0.37, hypercardioid: 0.25, figure_eight: 0, speech_cardioid: 0.6, speech_human: 0.7, speech_body_3d: 0.7 }[pattern] ?? 1;
+      return Math.abs(alpha + (1 - alpha) * cosine);
+    }
+    return { sources: scene.sources.map(source => {
+      const id = source.source_id;
+      const audible = !muted.has(id) && (!solo.size || solo.has(id));
+      const gain = audible ? 0.4 * 10 ** ((source.gain_db || 0) / 20) : 0;
+      if (dry) return { gain, delay: 0, cutoff: 96000, pan: 0 };
+      const now = pose(source, time);
+      const delta = now.position_m.map((value, i) => value - mic.position_m[i]);
+      const distance = Math.max(0.001, Math.hypot(...delta));
+      const [x, y, z] = delta.map(value => value / distance);
+      const tr = scene.room.sources.find(item => item.transducer_id === id);
+      const direct = response(tr?.directivity_id, now, -x, -y, -z)
+        * response(scene.room.receivers[0].directivity_id, mic, x, y, z);
+      const blocked = scene.render_settings?.occlusion !== "none" && sightBlocked(scene, now.position_m, time);
+      const yaw = mic.yaw_deg * rad;
+      return {
+        gain: gain * direct * (blocked ? 0.25 : 1) / Math.max(0.25, distance),
+        pan: x * Math.sin(yaw) - y * Math.cos(yaw),
+        delay: distance / speed,
+        cutoff: blocked ? 950 : 96000,
+      };
+    }) };
   }
 
   /* A source's role: "target", "interferer" (another talker) or "noise". */
@@ -154,10 +269,76 @@
     return insidePolygon(p, polygon) || insidePolygon(q, polygon) || polygon.some((corner, i) => segmentsMeet(p, q, corner, polygon[(i + 1) % polygon.length]));
   }
 
+  const MAX_OPENING_KEYFRAMES = 64;
+
+  function openingEnabled(scene) {
+    return scene.rir_algorithm === "v2" && scene.render_settings?.occlusion !== "none";
+  }
+
+  function openingKeys(scene, objectId) {
+    return (scene.opening_keyframes || []).filter(key => key.object_id === objectId);
+  }
+
+  function opennessAt(scene, objectId, time) {
+    if (!openingEnabled(scene)) return 0;
+    let previous = { time_s: 0, openness: 0 };
+    for (const key of openingKeys(scene, objectId)) {
+      if (time < key.time_s) {
+        const share = clamp((time - previous.time_s) / (key.time_s - previous.time_s), 0, 1);
+        return previous.openness + share * (key.openness - previous.openness);
+      }
+      previous = key;
+    }
+    return previous.openness;
+  }
+
+  function obstacleAt(scene, object, time) {
+    const openness = opennessAt(scene, object.object_id, time);
+    if (openness >= 1) return null;
+    if (openness <= 0) return object;
+    return { ...object, z_min: object.z_min + (object.z_max - object.z_min) * openness };
+  }
+
+  function withOpeningKeyframe(scene, objectId, time) {
+    const all = scene.opening_keyframes || [];
+    const at = clamp(Math.round(time * 1000) / 1000, 0, scene.duration_s);
+    if (!openingEnabled(scene) || all.length >= MAX_OPENING_KEYFRAMES ||
+        !scene.room.objects.some(object => object.object_id === objectId) ||
+        openingKeys(scene, objectId).some(key => key.time_s === at)) return scene;
+    const next = structuredClone(scene);
+    const keys = next.opening_keyframes ||= [];
+    const successor = keys.findIndex(key => key.object_id === objectId && key.time_s > at);
+    keys.splice(successor < 0 ? keys.length : successor, 0,
+      { object_id: objectId, time_s: at, openness: opennessAt(scene, objectId, at) });
+    return next;
+  }
+
+  function openingIssues(scene) {
+    const keys = scene.opening_keyframes || [];
+    if (!keys.length) return [];
+    const issues = [];
+    if (!openingEnabled(scene)) issues.push({ opening: true, kind: "renderer" });
+    if (keys.length > MAX_OPENING_KEYFRAMES) issues.push({ opening: true, kind: "count" });
+    const previous = new Map();
+    for (const key of keys) {
+      const index = previous.has(key.object_id) ? previous.get(key.object_id).index + 1 : 0;
+      const add = kind => issues.push({ opening: true, kind, objectId: key.object_id, key: index });
+      if (!scene.room.objects.some(object => object.object_id === key.object_id)) add("object");
+      if (!Number.isFinite(key.time_s) || key.time_s < 0 || key.time_s > scene.duration_s) add("range");
+      if (previous.has(key.object_id) && key.time_s <= previous.get(key.object_id).time) add("order");
+      if (!Number.isFinite(key.openness) || key.openness < 0 || key.openness > 1) add("openness");
+      previous.set(key.object_id, { time: key.time_s, index });
+    }
+    return issues;
+  }
+
   /* Whether an obstacle stands between a point and the microphone. */
-  function sightBlocked(scene, point) {
-    const mic = micPosition(scene);
-    return scene.room.objects.some((object) => segmentHitsObject(point, mic, object));
+  function sightBlocked(scene, point, time = 0) {
+    const mic = receiverPose(scene, time).position_m;
+    return scene.room.objects.some(object => {
+      const effective = obstacleAt(scene, object, time);
+      return effective && segmentHitsObject(point, mic, effective);
+    });
   }
 
   /* An obstacle's floor rectangle as [x, y, width, depth]. */
@@ -225,11 +406,11 @@
    * the corner, counted from `prefer` so a label keeps its side while it can,
    * that stays inside `bounds` and overlaps the `taken` boxes least.  Boxes
    * are [left, top, right, bottom]; the chosen one joins `taken`. */
-  function placeLabel(taken, bounds, x, y, width, height, prefer = 0, gap = 10) {
+  function placeLabel(taken, bounds, x, y, width, height, prefer = 0, gap = 10, { omitIfCrowded = false, centered = false } = {}) {
     let best = null;
-    for (let i = 0; i < 4; i += 1) {
-      const corner = (prefer + i) % 4;
-      const left = corner % 2 ? x - gap - width : x + gap;
+    const corners = centered ? [0, 2] : [0, 1, 2, 3].map((i) => (prefer + i) % 4);
+    for (const corner of corners) {
+      const left = centered ? x - width / 2 : (corner % 2 ? x - gap - width : x + gap);
       const top = corner < 2 ? y - gap - height : y + gap;
       const box = [left, top, left + width, top + height];
       const outside = Math.max(0, bounds[0] - box[0]) + Math.max(0, box[2] - bounds[2]) + Math.max(0, bounds[1] - box[1]) + Math.max(0, box[3] - bounds[3]);
@@ -239,8 +420,27 @@
       if (!best || cost < best.cost - 1e-9) best = { corner, box, cost };
       if (cost === 0) break;
     }
+    if (omitIfCrowded && best.cost > 0) return null;
     taken.push(best.box);
     return { corner: best.corner, left: best.box[0], top: best.box[1] };
+  }
+
+  // A return to the same floor position shares a handle. Draw the selected
+  // handle last, with the selected frame number isolated when a spot is shared.
+  function planKeyframes(keys, selectedKey) {
+    const spots = new Map();
+    keys.forEach((key, index) => {
+      const spot = key.position_m.slice(0, 2).map((value) => value.toFixed(2)).join(",");
+      if (!spots.has(spot)) spots.set(spot, []);
+      spots.get(spot).push(index);
+    });
+    const handles = [...spots.values()].map((members) => {
+      const selected = members.includes(selectedKey);
+      const index = selected ? selectedKey : members[0];
+      const label = members.map((member) => member + 1).join(",");
+      return { members, selected, index, label, face: selected ? String(index + 1) : label };
+    });
+    return handles.sort((a, b) => Number(a.selected) - Number(b.selected));
   }
 
   /* Problems the editor can see without the server, as { source, key, kind }
@@ -254,11 +454,12 @@
     const mic = micPosition(scene);
     scene.sources.forEach((source, s) => {
       const keys = source.keyframes;
+      if (trajectoryFactor(source) === undefined) issues.push({ source: s, key: 0, kind: "trajectory" });
       keys.forEach((key, k) => {
         const add = (kind, extra = {}) => issues.push({ source: s, key: k, kind, ...extra });
         const p = key.position_m;
         if (p.some((v, i) => v <= 0 || v >= dims[i])) add("outside");
-        else if (distance(p, mic) < limits.min_mic_distance_m - 1e-9) add("mic");
+        else if (!(scene.rir_algorithm === "v2" && scene.receiver_keyframes?.length) && distance(p, mic) < limits.min_mic_distance_m - 1e-9) add("mic");
         else if (scene.room.objects.some((object) => insideObject(p, object))) add("obstacle");
         if (k === 0 && key.time_s !== 0) add("start");
         if (key.time_s < 0 || key.time_s > scene.duration_s) add("range");
@@ -267,7 +468,7 @@
         const dt = key.time_s - previous.time_s;
         const moved = distance(p, previous.position_m);
         if (dt <= 0) add("order");
-        else if (moved / dt > limits.speed_m_s + 1e-9) add("speed", { speed: moved / dt });
+        else if (trajectoryFactor(source) * moved / dt > limits.speed_m_s + 1e-9) add("speed", { speed: trajectoryFactor(source) * moved / dt });
         if (moved > 1e-10 && scene.room.objects.some((object) => segmentHitsObject(previous.position_m, p, object))) add("crosses");
       });
     });
@@ -280,7 +481,7 @@
     const a = source.keyframes[k - 1];
     const b = source.keyframes[k];
     const dt = b.time_s - a.time_s;
-    return dt > 0 ? distance(a.position_m, b.position_m) / dt : Infinity;
+    return dt > 0 ? trajectoryFactor(source) * distance(a.position_m, b.position_m) / dt : Infinity;
   }
 
   /* Change the duration; keyframe times keep their share of the scene and
@@ -289,6 +490,10 @@
     const next = structuredClone(scene);
     const scale = seconds / scene.duration_s;
     next.duration_s = seconds;
+    for (const key of next.receiver_keyframes || []) key.time_s = Math.round(key.time_s * scale * 1000) / 1000;
+    for (const key of next.opening_keyframes || []) {
+      key.time_s = key.time_s === scene.duration_s ? seconds : key.time_s * scale;
+    }
     for (const source of next.sources) {
       for (const key of source.keyframes) key.time_s = Math.round(key.time_s * scale * 1000) / 1000;
       source.start_s = Math.min(source.start_s, Math.max(0, seconds - 0.1));
@@ -307,8 +512,7 @@
     return next;
   }
 
-  /* A keyframe at `time` on the path itself, so adding one changes nothing
-   * until it is moved; past the last keyframe it extends the path in place. */
+  /* Insert a keyframe on the current path. Eased segments stop at the new key. */
   function withKeyframe(scene, s, time) {
     const next = structuredClone(scene);
     const source = next.sources[s];
@@ -515,10 +719,100 @@
     return { ...previous, cells: previous.cells.map((cell) => replaced.get(cell.index) || cell) };
   }
 
+  // Apply absolute deltas from the start of a gesture, avoiding accumulated rounding.
+  function dragPose(scene, track, frame, start, delta, dx, dy, mode, snap) {
+    const key = track < 0 ? receiverKeys(scene)[frame] : scene.sources[track].keyframes[frame];
+    const step = snap ? 10 : 100;
+    const position = start.position_m.map((value, axis) => {
+      if (mode === "yaw" || (mode === "height") !== (axis === 2)) return value;
+      const next = value + (axis === 2 ? dy / 100 : delta[axis]);
+      return Math.max(0.05, Math.min(scene.room.dimensions_m[axis] - 0.05, Math.round(next * step) / step));
+    });
+    key.position_m.splice(0, 3, ...position);
+    const degrees = snap ? 15 : 1;
+    const yaw = mode === "yaw" ? angleDelta(0, Math.round((start.yaw_deg + dx) / degrees) * degrees) : start.yaw_deg;
+    if (track < 0 && !frame) {
+      const pose = scene.room.receivers[0].pose;
+      if (mode === "yaw" || pose.orientation_ypr_deg) (pose.orientation_ypr_deg ??= [0, 0, 0])[0] = yaw;
+    } else key.yaw_deg = yaw;
+  }
+
+  function retimeKey(scene, track, index, seconds, snap = false) {
+    const keys = track === -1 ? receiverKeys(scene) : scene.sources[track]?.keyframes;
+    if (!keys?.[index] || index < 1 || !Number.isFinite(seconds)) return scene;
+    const min = Math.floor(keys[index - 1].time_s * 1000) + 1;
+    const max = keys[index + 1] ? Math.ceil(keys[index + 1].time_s * 1000) - 1 : Math.floor(scene.duration_s * 1000);
+    if (min > max) return scene;
+    const units = snap ? 10 : 1000;
+    const time = clamp(Math.round(seconds * units) * (1000 / units), min, max) / 1000;
+    if (time === keys[index].time_s) return scene;
+    const next = structuredClone(scene);
+    const key = track === -1 ? next.receiver_keyframes[index - 1] : next.sources[track].keyframes[index];
+    key.time_s = time;
+    return next;
+  }
+
+  // Keep credentials, playback objects and pending jobs outside the edit history.
+  function editHistory(limit = 50) {
+    const entries = [];
+    let index = -1;
+    const snapshot = ({ scene, assets, uploads, selected, preset, receiverSelection = null, pick = null, obstacleIndex = 0 }) =>
+      structuredClone({ scene, assets, uploads, selected, preset, receiverSelection, pick, obstacleIndex });
+    return {
+      get canUndo() { return index > 0; },
+      get canRedo() { return index + 1 < entries.length; },
+      record(state, replaceCurrent = false) {
+        const item = snapshot(state);
+        if (index >= 0 && replaceCurrent) {
+          entries[index] = item;
+          return;
+        }
+        if (index >= 0 && JSON.stringify(entries[index]) === JSON.stringify(item)) return;
+        entries.splice(index + 1);
+        entries.push(item);
+        if (entries.length > limit + 1) entries.shift();
+        index = entries.length - 1;
+      },
+      move(direction) {
+        if (direction !== 1 && direction !== -1 || !entries[index + direction]) return null;
+        index += direction;
+        return structuredClone(entries[index]);
+      },
+    };
+  }
+
+  function duplicateSource(state, limits) {
+    const { scene, assets, uploads, selected } = state;
+    if (scene.sources.length >= limits.sources) return null;
+    const source = scene.sources[selected.source];
+    const tr = scene.room.sources.find((item) => item.transducer_id === source.source_id);
+    const taken = new Set([...scene.sources.flatMap((item) => [item.source_id, item.asset_id]), ...Object.keys(assets)]);
+    let n = 1;
+    while (taken.has("copy-" + n)) n++;
+    const id = "copy-" + n;
+    const next = structuredClone(scene);
+    next.sources.push({ ...structuredClone(source), source_id: id, asset_id: id });
+    next.room.sources.push({ ...structuredClone(tr), transducer_id: id });
+    const asset = assets[source.asset_id] || { sample: source.asset_id };
+    return {
+      scene: next, receiverSelection: null, pick: null, selected: { source: next.sources.length - 1, key: selected.key },
+      assets: { ...assets, [id]: structuredClone(asset) },
+      uploads: uploads[source.asset_id] ? { ...uploads, [id]: uploads[source.asset_id] } : uploads,
+    };
+  }
+
   return {
+    retimeKey,
+    editHistory,
+    duplicateSource,
     volumeAt,
     volumeRipples,
     angleDelta,
+    dragPose,
+    previewParams,
+    renderIdentity,
+    spatialMonitorTracks,
+    comparisonSettings,
     cellPosition,
     distance,
     addObstacle,
@@ -529,10 +823,22 @@
     isTalker,
     keyframeIssues,
     placeLabel,
+    planKeyframes,
     mergeCells,
     micPosition,
+    receiverKeys,
+    receiverPose,
+    receiverIssues,
+    withReceiverKeyframe,
     nearWeight,
     objectBounds,
+    obstacleAt,
+    openingEnabled,
+    openingIssues,
+    openingKeys,
+    opennessAt,
+    withOpeningKeyframe,
+    MAX_OPENING_KEYFRAMES,
     parseValues,
     planTransform,
     pose,

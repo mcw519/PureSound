@@ -30,3 +30,38 @@ test("a slice of a 16-bit WAV is a WAV of that span at the file's own rate", () 
   assert.equal(slice.bytes.byteLength, 44 + 0.75 * rate * 2);
   assert.equal(A.sliceWav(new ArrayBuffer(10), 0, 1), null);
 });
+
+test("a headphone slice retains both float channels and the original rate", () => {
+  const rate = 16000;
+  const wav = new ArrayBuffer(56 + 4 * 8);
+  const view = new DataView(wav);
+  const text = (offset, value) => [...value].forEach((char, index) => view.setUint8(offset + index, char.charCodeAt(0)));
+  text(0, "RIFF");
+  view.setUint32(4, wav.byteLength - 8, true);
+  text(8, "WAVEfmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 3, true);
+  view.setUint16(22, 2, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate * 8, true);
+  view.setUint16(32, 8, true);
+  view.setUint16(34, 32, true);
+  text(36, "fact");
+  view.setUint32(40, 4, true);
+  view.setUint32(44, 4, true);
+  text(48, "data");
+  view.setUint32(52, 4 * 8, true);
+  for (let i = 0; i < 4; i += 1) {
+    view.setFloat32(56 + 8 * i, i / 8, true);
+    view.setFloat32(60 + 8 * i, -i / 4, true);
+  }
+  const result = A.sliceWav(wav, 1 / rate, 3 / rate);
+  const sliced = new DataView(result.bytes);
+  assert.equal(result.sampleRate, rate);
+  assert.equal(sliced.getUint32(4, true), result.bytes.byteLength - 8);
+  assert.equal(sliced.getUint16(20, true), 3);
+  assert.equal(sliced.getUint16(22, true), 2);
+  assert.equal(sliced.getUint32(44, true), 2);
+  assert.equal(sliced.getUint32(52, true), 16);
+  assert.deepEqual([56, 60, 64, 68].map(offset => sliced.getFloat32(offset, true)), [0.125, -0.25, 0.25, -0.5]);
+});

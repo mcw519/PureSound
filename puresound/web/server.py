@@ -312,12 +312,15 @@ def _json_bytes(value: Any) -> bytes:
 
 
 def _float_wav(samples: Any, sample_rate: int) -> bytes:
-    """Mono 32-bit float WAV: pipeline stages before the converter may exceed
+    """Frame-major float WAV. Pipeline stages before the converter may exceed
     full scale, and an integer WAV would clip exactly what the page shows."""
     import soundfile as sf
 
     buffer = io.BytesIO()
-    sf.write(buffer, np.asarray(samples, dtype=np.float32).reshape(-1), int(sample_rate), format="WAV", subtype="FLOAT")
+    frames = np.asarray(samples, dtype=np.float32)
+    if frames.ndim != 2 or frames.shape[1] != 2:
+        frames = frames.reshape(-1)
+    sf.write(buffer, frames, int(sample_rate), format="WAV", subtype="FLOAT")
     return buffer.getvalue()
 
 
@@ -1451,6 +1454,34 @@ class WebService:
         except (ValueError, TypeError, KeyError) as exc:
             raise WebServiceError(str(exc)) from exc
 
+    def analyze_world(self, payload):
+        from puresound.audio.rir.render.dynamic_analysis import acoustic_snapshot
+        from puresound.audio.rir.render.dynamic_maps import acoustic_map
+
+        try:
+            spec = world.validate_request(payload)
+            if spec.rir_algorithm != "v2":
+                raise ValueError("analysis requires V2")
+            args = (spec, payload["time_s"], payload["source_id"], payload["frequency_hz"])
+            view = payload["view"]
+            if view == "map":
+                return acoustic_map(*args)
+            if view == "snapshot":
+                return acoustic_snapshot(*args)
+            if view != "path" or not isinstance(payload.get("event_id"), str):
+                raise ValueError("expected snapshot, map or a path with event_id")
+            source = next((s for s in spec.sources if s.source_id == args[2]), None)
+            if source is None:
+                raise ValueError("unknown source")
+            assets = world.load_assets(spec, payload.get("assets", {}), self.static_dir, self._upload_path)
+            clip = acoustic_snapshot(*args, event_id=payload["event_id"], dry=assets[source.asset_id])
+            token = self.runs.put({"path": StoredOutput(
+                _float_wav(clip, spec.sample_rate), "audio/wav", "path.wav", 0.0,
+            )})
+            return {"audio_url": f"/api/runs/{token}/path"}
+        except (ValueError, TypeError, KeyError, OverflowError) as exc:
+            raise WebServiceError(str(exc)) from exc
+
     def submit_world(self, payload):
         from puresound.web.aicoustics import options, capabilities
         try:
@@ -1468,14 +1499,14 @@ class WebService:
         job = self.jobs.create(model_id or "acoustic-world", kind=payload.get("kind", "world_render"))
         return self._start_job(job, self._run_world_job, payload)
 
-    def _world_result(self, payload, spec, assets, progress):
+    def _world_result(self, payload, spec, assets, progress, cache=None):
         from puresound.web.aicoustics import options, process
         enhance, model = self._pipeline_enhancer(payload.get("model_id"), str(payload.get("provider") or "cpu"))
         if payload.get("model_id") and enhance is None:
             raise ValueError("selected model cannot process a 16 kHz world")
         comparison_config = options(payload.get("aicoustics"))
         comparison = (lambda samples, rate, notify: process(samples, rate, comparison_config, progress=notify)) if comparison_config else None
-        report, audio, sources = world.render_report(spec, assets, enhance, model, progress, payload.get("assets"), comparison=comparison)
+        report, audio, sources = world.render_report(spec, assets, enhance, model, progress, payload.get("assets"), comparison=comparison, cache=cache, monitor=payload.get("monitor", False) and payload.get("kind") != "world_sweep")
         if comparison_config:
             report["comparisons"]["aicoustics"].update({k: v for k, v in comparison_config.items() if k != "api_key"})
         stored = {name: StoredOutput(_float_wav(samples, 16000), "audio/wav", name+".wav", 0.) for name, samples in audio.items()}
@@ -1488,14 +1519,17 @@ class WebService:
 
     def _run_world_job(self, job_id, payload):
         from puresound.web.aicoustics import public_request, error_message
+        from puresound.audio.rir.render.dynamic import DynamicRenderCache
         if not self.jobs.start(job_id, phase="preparing", progress=.01):
             return
         def progress(value, phase):
             self._update_job_progress(job_id, value, phase)
+        cache = None
         try:
             spec = world.validate_request(payload)
             assets = world.load_assets(spec, payload.get("assets", {}), self.static_dir, self._upload_path)
             if payload.get("kind") == "world_sweep":
+                cache = DynamicRenderCache()
                 cells = world.sweep_scenes(payload)
                 reports = [{**{k: v for k, v in cell.items() if k != "scene"}, "status": "queued"} for cell in cells]
                 partial = {"axes": payload["axes"], "cells": reports, "scene": spec.to_dict(), "job_id": job_id, "request": public_request(payload)}
@@ -1513,7 +1547,7 @@ class WebService:
                         row["status"] = "failed"
                     else:
                         try:
-                            row["result"] = self._world_result(payload, cell["scene"], assets, lambda v, p: progress((i+v)/len(cells), p))
+                            row["result"] = self._world_result(payload, cell["scene"], assets, lambda v, p: progress((i+v)/len(cells), p), cache=cache)
                             row["status"] = "succeeded"
                         except InferenceCancelled:
                             for pending in reports[i:]:
@@ -1534,6 +1568,9 @@ class WebService:
         except Exception as exc:
             if not self.jobs.fail(job_id, error_message(exc, payload)):
                 self.jobs.finish_cancelled(job_id)
+        finally:
+            if cache is not None:
+                cache.clear()
 
     # Pipeline inspector -----------------------------------------------------------
     def run_output(self, token: str, output_name: str) -> StoredOutput | None:
@@ -2750,6 +2787,20 @@ class _RequestHandler(BaseHTTPRequestHandler):
                     state = {**state, "result": world.sweep_progress(state.get("result"))}
                 self._json(HTTPStatus.OK, state)
                 return
+            if path.startswith("/api/world/clip/"):
+                from puresound.web.world import load_world_clip
+
+                stored = self.app.uploads.get(urllib.parse.unquote(path[len("/api/world/clip/") :]))
+                if stored is None:
+                    self._error(HTTPStatus.NOT_FOUND, "upload not found", "not_found")
+                    return
+                try:
+                    samples = load_world_clip(stored[0], 16000)
+                except (ValueError, RuntimeError, OSError):
+                    self._error(HTTPStatus.BAD_REQUEST, "invalid world clip")
+                    return
+                self._send(HTTPStatus.OK, _audio_wav_bytes(samples, 16000), "audio/wav")
+                return
             if path.startswith("/api/uploads/"):
                 described = self.app.uploads.describe(urllib.parse.unquote(path[len("/api/uploads/") :]))
                 if described is None:
@@ -2796,7 +2847,7 @@ class _RequestHandler(BaseHTTPRequestHandler):
         if path == "/api/uploads":
             self._receive_upload()
             return
-        if path not in {"/api/infer", "/api/jobs", "/api/measure", "/api/world/validate", "/api/world/materials"}:
+        if path not in {"/api/infer", "/api/jobs", "/api/measure", "/api/world/validate", "/api/world/materials", "/api/world/analysis"}:
             self._error(HTTPStatus.NOT_FOUND, "endpoint not found", "not_found")
             return
         try:
@@ -2830,6 +2881,8 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 else:
                     raise WebServiceError("job kind must be one of: inference, measurement, transcription, pipeline_trace, world_render, world_sweep")
                 self._json(HTTPStatus.ACCEPTED, response)
+            elif path == "/api/world/analysis":
+                self._json(HTTPStatus.OK, self.app.analyze_world(payload))
             elif path == "/api/world/validate":
                 self._json(HTTPStatus.OK, self.app.validate_world(payload))
             elif path == "/api/world/materials":

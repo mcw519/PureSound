@@ -335,3 +335,137 @@ test("a label takes the first corner that is free and inside the plan, and keeps
   const crowded = [[0, 0, 200, 99], [0, 101, 95, 200]];
   assert.equal(M.placeLabel(crowded, frame, 100, 100, 50, 12).corner, 2);
 });
+
+test("plan labels that cannot fit do not overlap or reserve space", () => {
+  const frame = [30, 30, 170, 170];
+  const taken = [[30, 30, 170, 90], [30, 110, 170, 170]];
+  assert.equal(M.placeLabel(taken, frame, 100, 100, 44, 14, 0, 10, { omitIfCrowded: true }), null);
+  assert.equal(taken.length, 2);
+  taken.pop();
+  assert.deepEqual(M.placeLabel(taken, frame, 100, 100, 44, 14, 0, 10, { omitIfCrowded: true }),
+    { corner: 2, left: 110, top: 110 });
+  assert.deepEqual(M.placeLabel([[30, 30, 170, 90]], frame, 100, 100, 44, 14, 0, 24,
+    { omitIfCrowded: true, centered: true }), { corner: 2, left: 78, top: 124 });
+});
+
+test("the handle for a shared floor position identifies the selected key precisely", () => {
+  const keys = [
+    { position_m: [1, 2, 1] },
+    { position_m: [3, 4, 1] },
+    { position_m: [1, 2, 2] },
+  ];
+  assert.deepEqual(M.planKeyframes(keys, 2), [
+    { members: [1], selected: false, index: 1, label: "2", face: "2" },
+    { members: [0, 2], selected: true, index: 2, label: "1,3", face: "3" },
+  ]);
+  assert.deepEqual(M.planKeyframes(keys, -1)[0],
+    { members: [0, 2], selected: false, index: 0, label: "1,3", face: "1,3" });
+});
+
+test("edits retain scene and assigned recordings, not credentials or run state", () => {
+  const edits = M.editHistory(2);
+  const state = { scene: scene(), assets: {}, uploads: {}, preset: "turn", selected: { source: 0, key: 1 }, aicoustics: { key: "private" }, job: "pending" };
+  edits.record(state);
+  edits.record(state);
+  assert.equal(edits.canUndo, false);
+  state.assets.a = { upload_id: "sample" };
+  state.uploads.a = "voice.wav";
+  state.receiverSelection = 0;
+  edits.record(state);
+  Object.assign(state, M.duplicateSource(state, LIMITS));
+  edits.record(state);
+  assert.equal(state.receiverSelection, null);
+  const copied = state.scene.sources.at(-1);
+  assert.equal(copied.asset_id, "copy-1");
+  assert.equal(state.assets[copied.asset_id].upload_id, "sample");
+  assert.equal(state.scene.room.sources.at(-1).transducer_id, copied.source_id);
+  copied.keyframes[0].position_m[0] = 0;
+  assert.equal(state.scene.sources[0].keyframes[0].position_m[0], 4.5);
+  const old = edits.move(-1);
+  assert.equal(old.scene.sources.length, 3);
+  assert.equal(old.receiverSelection, 0);
+  assert.equal(old.aicoustics, undefined);
+  assert.equal(old.job, undefined);
+  assert.equal(edits.move(1).scene.sources.at(-1).keyframes[0].position_m[0], 4.5);
+  edits.move(-1);
+  old.scene.duration_s = 15;
+  edits.record(old);
+  assert.equal(edits.canRedo, false);
+  old.scene.duration_s = 20;
+  edits.record(old);
+  assert.equal(edits.move(-1).scene.duration_s, 15);
+  assert.equal(edits.move(-1).uploads.a, "voice.wav");
+  assert.equal(edits.move(-1), null);
+  assert.equal(M.duplicateSource(state, {sources: 4}), null);
+});
+
+test("timeline edits preserve the origin, enforce ordering and share receiver timing", () => {
+  const original = scene();
+  const keys = original.sources[0].keyframes;
+  keys.push({ ...keys[1], time_s: 8 });
+  original.receiver_keyframes = [{ ...keys[1] }];
+  assert.equal(M.retimeKey(original, 0, 0, 1), original);
+  assert.equal(M.retimeKey(original, -1, 0, 1), original);
+  assert.equal(M.retimeKey(original, 0, 1, NaN), original);
+  assert.equal(M.retimeKey(original, 0, 1, -1).sources[0].keyframes[1].time_s, 0.001);
+  assert.equal(M.retimeKey(original, 0, 1, 9).sources[0].keyframes[1].time_s, 7.999);
+  assert.equal(M.retimeKey(original, 0, 2, 15).sources[0].keyframes[2].time_s, 10);
+  assert.equal(M.retimeKey(original, -1, 1, 4.567, true).receiver_keyframes[0].time_s, 4.6);
+  assert.equal(M.retimeKey(original, 0, 1, 4.567).sources[0].keyframes[1].time_s, 4.567);
+  assert.equal(keys[1].time_s, 5);
+  assert.equal(original.receiver_keyframes[0].time_s, 5);
+});
+
+test("live preview follows geometry, directivity, blockage and air speed without editing the render", () => {
+  const s = scene();
+  const mix = { solo: new Set(), muted: new Set(), dry: false };
+  const request = { scene: s, assets: {}, model_id: "model", provider: "cpu" };
+  const signature = M.renderIdentity(request);
+  const [far, left, right] = M.previewParams(s, 0, mix).sources;
+  const near = M.previewParams(s, 5, mix).sources[0];
+  assert(far.delay > near.delay && far.gain < near.gain && far.cutoff < near.cutoff);
+  assert(left.pan < 0 && right.pan > 0);
+  mix.solo.add("a");
+  mix.muted.add("a");
+  assert(M.previewParams(s, 0, mix).sources.every(source => source.gain === 0));
+  mix.muted.clear();
+  mix.dry = true;
+  assert.deepEqual(M.previewParams(s, 0, mix).sources.map(p => p.gain), [0.4, 0, 0]);
+  assert.equal(M.renderIdentity(request), signature);
+  mix.dry = false;
+  s.room.environment = { sound_speed_m_s: 300 };
+  s.render_settings = { occlusion: "none" };
+  const clear = M.previewParams(s, 0, mix).sources[0];
+  assert(clear.delay > far.delay && clear.gain > far.gain);
+  s.sources[0].keyframes[0].yaw_deg = 0;
+  assert(M.previewParams(s, 0, mix).sources[0].gain < clear.gain);
+});
+
+test("render comparison covers geometry, assets, model, provider and comparison settings but excludes credentials", () => {
+  const request = { scene: scene(), assets: { a: { sample: "sample" } }, model_id: "v1", provider: "cpu",
+    aicoustics: { enabled: true, model_id: "test", enhancement_level: 0.5, api_key: "private" } };
+  const signature = M.renderIdentity(request);
+  assert(!signature.includes("private"));
+  request.scene.room.predicted_octave_rt60_s = { 125: 0.6 };
+  assert.equal(M.renderIdentity(request), signature);
+  for (const change of [
+    item => item.scene.sources[0].keyframes[0].position_m[1]++,
+    item => item.assets.a = { upload_id: "new" },
+    item => item.model_id = "v2",
+    item => item.provider = "gpu",
+    item => item.aicoustics.enhancement_level = 0.7,
+    item => item.aicoustics.enabled = false,
+  ]) {
+    const other = structuredClone(request);
+    change(other);
+    assert.notEqual(M.renderIdentity(other), signature);
+  }
+});
+
+test("restoring a report restores only its public comparison controls", () => {
+  const model = { status: "failed", model_id: "original", enhancement_level: 0, api_key: "never-import" };
+  assert.deepEqual(M.comparisonSettings({ comparisons: { aicoustics: model } }), {
+    enabled: true, autoShow: true, model_id: "original", enhancement_level: 0,
+  });
+  assert.deepEqual(M.comparisonSettings({}), { enabled: false, autoShow: false });
+});

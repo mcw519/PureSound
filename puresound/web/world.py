@@ -110,6 +110,8 @@ def asset_refs(spec, inputs):
 
 def validate_request(payload):
     spec = _parse(DynamicSceneSpec.from_dict, payload["scene"])
+    if type(payload.get("monitor", False)) is not bool or (payload.get("monitor") and spec.rir_algorithm != "v2"):
+        raise ValueError("monitor requires a boolean and V2 when enabled")
     inputs = payload.get("assets", {})
     if not isinstance(inputs, dict):
         raise ValueError("assets must be an object")
@@ -135,26 +137,39 @@ def load_assets(spec, refs, static_dir, upload_path):
         )
         if path is None:
             raise ValueError("uploaded asset has expired; upload it again")
-        info = sf.info(path)
-        if info.duration > 120 or info.channels > 2 or info.frames < 1:
-            raise ValueError(
-                "assets must be nonempty mono/stereo audio under two minutes"
-            )
-        audio, rate = sf.read(path, dtype="float32", always_2d=True)
-        audio = audio.mean(axis=1)
-        if rate != spec.sample_rate:
-            divisor = np.gcd(rate, spec.sample_rate)
-            audio = resample_poly(audio, spec.sample_rate // divisor, rate // divisor)
-        if not np.isfinite(audio).all():
-            raise ValueError("nonfinite audio asset")
-        loaded[asset_id] = audio
+        loaded[asset_id] = load_world_clip(path, spec.sample_rate)
     return loaded
 
 
-def render_report(spec, assets, enhance, model, progress, refs=None, comparison=None):
-    result = render_dynamic_scene(
-        spec, assets, progress=lambda v, p: progress(v * 0.8, p)
-    )
+def load_world_clip(path, sample_rate):
+    """Use identical asset validation and downmix for uploads and renders."""
+    info = sf.info(path)
+    if info.duration > 120 or info.channels > 2 or info.frames < 1:
+        raise ValueError(
+            "assets must be nonempty mono/stereo audio under two minutes"
+        )
+    audio, rate = sf.read(path, dtype="float32", always_2d=True)
+    audio = audio.mean(axis=1)
+    if rate != sample_rate:
+        divisor = np.gcd(rate, sample_rate)
+        audio = resample_poly(audio, sample_rate // divisor, rate // divisor)
+    if not np.isfinite(audio).all():
+        raise ValueError("nonfinite audio asset")
+    return audio
+
+
+
+def render_report(spec, assets, enhance, model, progress, refs=None, comparison=None, cache=None, monitor=False):
+    def rendering(v, phase):
+        progress(v * 0.8, phase)
+
+    if monitor:
+        from puresound.audio.rir.render.dynamic_spatial import render_spatial_monitor
+
+        spatial = render_spatial_monitor(spec, assets, progress=rendering)
+        result = spatial.model_input
+    else:
+        result = render_dynamic_scene(spec, assets, progress=rendering, cache=cache)
     progress(0.81, "inference")
     began = time.perf_counter()
     output = (
@@ -203,6 +218,10 @@ def render_report(spec, assets, enhance, model, progress, refs=None, comparison=
             for i, asset in enumerate(result.source_audio)
         },
     }
+    if monitor:
+        report["monitor"] = spatial.metadata
+        audio["headphones"] = spatial.binaural.T
+        audio.update({f"foa-{label}": track for label, track in zip("wyzx", spatial.ambisonic)})
     return report, audio, result.source_audio
 
 

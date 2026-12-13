@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const saved = new Map();
-const context = {window:{PureSoundAudio:{DEFAULT_SPECTROGRAM:{}, clamp:(value,low,high)=>Math.min(high,Math.max(low,value))}}, localStorage:{setItem:(k,v)=>saved.set(k,v)}, requestAnimationFrame:()=>{}};
+const context = {Blob, window:{PureSoundAudio:{DEFAULT_SPECTROGRAM:{}, clamp:(value,low,high)=>Math.min(high,Math.max(low,value))}}, localStorage:{setItem:(k,v)=>saved.set(k,v)}, requestAnimationFrame:()=>{}};
 vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../../puresound/web/static/compare-deck.js'),'utf8'),context);
 const Deck = context.window.PureSoundCompareDeck;
 function deck() {
@@ -59,4 +59,60 @@ test('a gesture the browser cancels leaves no listener behind and seeks nowhere'
   listeners.get('pointercancel')[0]({});
   for(const type of ['pointermove','pointerup','pointercancel'])assert.equal(listeners.get(type).length,0,type);
   assert.deepEqual(d.seeks,[]);
+});
+
+test("switches from mono input to the original two-channel headphone buffer on the same clock", async () => {
+  const left = Float32Array.of(0.125, 0.25, 0.5);
+  const right = left.map(value => -value);
+  const headphones = {
+    length: 3, duration: 3, sampleRate: 1, numberOfChannels: 2,
+    getChannelData: channel => channel === 0 ? left : right,
+  };
+  const sources = [];
+  const audio = context.window.PureSoundAudio;
+  const fakeContext = {
+    currentTime: 5,
+    decodeAudioData: async () => headphones,
+    createBufferSource() {
+      const source = {
+        connect(node) { return node; },
+        start(when, offset) { Object.assign(this, { when, offset }); },
+      };
+      sources.push(source);
+      return source;
+    },
+    createGain() {
+      return { gain: { setTargetAtTime(value) { this.target = value; } }, connect() {} };
+    },
+  };
+  Object.assign(audio, {
+    audioContext: () => fakeContext, resumeAudio: async () => true, claimPlayback() {},
+    createOutputChain: () => ({ input: {} }), linearGain: () => 1,
+    mixToMono: () => new Float32Array(left.length), peakOf: samples => Math.max(...samples.map(Math.abs)),
+    rmsOf: samples => Math.sqrt(samples.reduce((sum, sample) => sum + sample * sample, 0) / samples.length),
+  });
+  const d = deck();
+  d.tracks = [
+    { id: "input", buffer: { numberOfChannels: 1, duration: 3 }, lane: { classList: { toggle() {} } } },
+    {
+      id: "headphones", expectedChannels: 2, spectrogram: { invalidate() {} },
+      lane: { classList: { add() {}, remove() {}, toggle() {} } },
+    },
+  ];
+  Object.assign(d, {
+    visibleTracks: new Set(["input", "headphones"]), selectedId: "input", offset: 1,
+    stopSources() {}, playButton: { setAttribute() {} }, tick() {}, applySettingsToControls() {},
+  });
+  d.applyGains = Deck.prototype.applyGains;
+  await d.loadTrack("headphones", new ArrayBuffer(2));
+  assert.equal(d.track("headphones").peak, 0.5);
+  assert(d.track("headphones").rms > 0); // Opposite-phase channels cancel only in the plot.
+  await d.play();
+  d.select("headphones");
+  assert.equal(sources.length, 2);
+  assert.equal(sources[1].buffer, headphones);
+  assert.deepEqual(sources.map(source => [source.when, source.offset]), [[5.02, 1], [5.02, 1]]);
+  assert.equal(d.track("input").gainNode.gain.target, 0);
+  assert.equal(d.track("headphones").gainNode.gain.target, 1);
+  assert.equal(d.currentTime(), 1);
 });

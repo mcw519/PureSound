@@ -891,6 +891,14 @@ def test_web_uploads_are_sent_once_and_referenced_by_id(monkeypatch):
         assert response.status == 201 and uploaded["filename"] == "my_clip.wav" and uploaded["bytes"] == len(body)
         connection.request("GET", f"/api/uploads/{uploaded['upload_id']}")
         assert connection.getresponse().read() and True
+        connection.request("GET", f"/api/world/clip/{uploaded['upload_id']}")
+        preview = connection.getresponse()
+        assert preview.status == 200 and preview.getheader("Content-Type") == "audio/wav"
+        assert preview.read().startswith(b"RIFF")
+        connection.request("GET", "/api/world/clip/missing")
+        missing = connection.getresponse()
+        assert missing.status == 404
+        missing.read()
     finally:
         server.shutdown()
         server.server_close()

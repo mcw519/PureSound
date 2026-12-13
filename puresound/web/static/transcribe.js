@@ -155,8 +155,7 @@
     /* The deck's tracks changed: offer them, and drop results about old audio. */
     refresh() {
       this.generation += 1;
-      const tracks = this.deck.tracks.filter((track) => track.url || track.data);
-      this.host.hidden = !tracks.length;
+      this.host.hidden = !this.transcribableTracks().length;
       this.renderTrackList({ keep: false });
       this.results.innerHTML = "";
       this.result = null;
@@ -167,13 +166,17 @@
     /* The tracks to transcribe and the one to compare against; `keep` holds
      * the current choices (a language switch redraws the labels only). */
     renderTrackList({ keep = true } = {}) {
-      const tracks = this.deck.tracks.filter((track) => track.url || track.data);
+      const tracks = this.transcribableTracks();
       const was = keep ? new Set([...this.trackList.querySelectorAll("input:checked")].map((input) => input.value)) : null;
       const wasReference = keep ? this.referenceTrack.value : null;
       const checked = (track) => (was ? was.has(track.id) : !track.diagnostic);
       this.trackList.innerHTML = `<span>${escapeHtml(t("Tracks"))}</span>${tracks.map((track) => `<label class="transcribe-track"><input type="checkbox" value="${escapeHtml(track.id)}"${checked(track) ? " checked" : ""}><i style="background:${escapeHtml(track.color)}"></i>${escapeHtml(t(track.label))}</label>`).join("")}`;
       const reference = tracks.find((track) => track.id === wasReference) || tracks.find((track) => track.levelReference) || tracks[0];
       this.referenceTrack.innerHTML = tracks.map((track) => `<option value="${escapeHtml(track.id)}"${track === reference ? " selected" : ""}>${escapeHtml(t("{track}’s transcript", { track: t(track.label) }))}</option>`).join("");
+    }
+
+    transcribableTracks() {
+      return this.deck.tracks.filter(track => !track.monitorOnly && (track.url || track.data));
     }
 
     async trackSource(track) {

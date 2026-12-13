@@ -91,11 +91,21 @@ def test_sweep_bounds_failures_and_single_cell_retry():
 
 
 def test_cancel_sweep_retains_cell_states(monkeypatch):
+    from puresound.audio.rir.render.dynamic import DynamicRenderCache
+
+    cleared = []
+    original_clear = DynamicRenderCache.clear
+
+    def clear(cache):
+        cleared.append(cache)
+        original_clear(cache)
+
+    monkeypatch.setattr(DynamicRenderCache, "clear", clear)
     service = WebService()
     calls = []
 
-    def render(payload, spec, assets, progress):
-        calls.append(1)
+    def render(payload, spec, assets, progress, cache=None):
+        calls.append(cache)
         if len(calls) == 2:
             service.jobs.cancel(job.job_id)
             progress(0.5, "rendering")
@@ -114,6 +124,8 @@ def test_cancel_sweep_retains_cell_states(monkeypatch):
     service._run_world_job(job.job_id, payload)
     state = service.jobs.snapshot(job.job_id)
     assert state["status"] == "cancelled"
+    assert calls[0] is not None and calls[0] is calls[1]
+    assert cleared == [calls[0]]
     assert [cell["status"] for cell in state["result"]["cells"]] == [
         "succeeded",
         "cancelled",
@@ -414,3 +426,129 @@ def test_a_scene_of_the_wrong_shape_is_the_requests_error(path, value, route):
     holder[path[-1]] = value
     with pytest.raises(WebServiceError, match="malformed scene"):
         getattr(WebService(), route)(payload)
+
+
+@pytest.mark.parametrize("algorithm", ["legacy", "v2"])
+def test_gain_sweep_cache_matches_uncached_audio_and_scores(monkeypatch, algorithm):
+    from puresound.audio.rir.render import dynamic
+    from puresound.web.world import render_report
+
+    spec = replace(
+        world_preset("turn", duration_s=0.4),
+        max_order=0,
+        late_reverb=False,
+        rir_algorithm=algorithm,
+    )
+    rng = np.random.default_rng(19)
+    # Force shared peak normalization so reuse must preserve its per-cell gain.
+    assets = {s.asset_id: rng.normal(0, 100, 6400).astype(np.float32) for s in spec.sources}
+    cells = sweep_scenes({
+        "scene": spec.to_dict(),
+        "axes": [
+            {"parameter": "noise_gain_change_db", "values": [-12, 6]},
+            {"parameter": "interferer_gain_change_db", "values": [-6, 12]},
+        ],
+    })
+    cache = dynamic.DynamicRenderCache()
+    original = dynamic._render_source
+    calls = []
+
+    def render_source(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(dynamic, "_render_source", render_source)
+
+    def assert_scores_equal(actual, expected):
+        if isinstance(expected, dict):
+            assert actual.keys() == expected.keys()
+            for key in expected:
+                assert_scores_equal(actual[key], expected[key])
+        elif isinstance(expected, list):
+            assert len(actual) == len(expected)
+            for a, b in zip(actual, expected):
+                assert_scores_equal(a, b)
+        elif isinstance(expected, (int, float)):
+            assert actual == pytest.approx(expected, abs=1e-4, rel=1e-4)
+        else:
+            assert actual == expected
+
+    def report(scene, cache=None):
+        return render_report(scene, assets, lambda x, sr: x * 0.5, None, lambda v, p: None, cache=cache)
+
+    cached = [report(cell["scene"], cache) for cell in cells]
+    assert len(calls) == len(spec.sources)
+    for cell, (saved, saved_audio, _) in zip(cells, cached):
+        full, full_audio, _ = report(cell["scene"])
+        assert saved["metadata"]["input_gain"] < 1
+        assert saved_audio.keys() == full_audio.keys()
+        for track in full_audio:
+            np.testing.assert_allclose(saved_audio[track], full_audio[track], atol=1e-6, rtol=1e-5)
+        assert_scores_equal(saved["metrics"], full["metrics"])
+        assert_scores_equal(saved["levels"], full["levels"])
+    cache.clear()
+
+
+def test_sweep_cache_is_scoped_to_one_job_and_cleared_after_cell_failure(monkeypatch):
+    from puresound.audio.rir.render.dynamic import DynamicRenderCache
+
+    service = WebService()
+    seen, cleared = [], []
+    original_clear = DynamicRenderCache.clear
+
+    def clear(cache):
+        cleared.append(cache)
+        original_clear(cache)
+
+    def render(payload, spec, assets, progress, cache=None):
+        seen.append(cache)
+        if len(seen) == 1:
+            raise ValueError("failed cell")
+        return {"metrics": {}}
+
+    monkeypatch.setattr(DynamicRenderCache, "clear", clear)
+    monkeypatch.setattr(service, "_world_result", render)
+    payload = {
+        **request(),
+        "kind": "world_sweep",
+        "axes": [
+            {"parameter": "noise_gain_change_db", "values": [-12, 0]},
+            {"parameter": "interferer_gain_change_db", "values": [0]},
+        ],
+    }
+    for expected in (["failed", "succeeded"], ["succeeded", "succeeded"]):
+        job = service.jobs.create("acoustic-world", kind="world_sweep")
+        service._run_world_job(job.job_id, payload)
+        state = service.jobs.snapshot(job.job_id)
+        assert state["status"] == "succeeded"
+        assert [cell["status"] for cell in state["result"]["cells"]] == expected
+    assert seen[0] is seen[1] and seen[2] is seen[3]
+    assert seen[0] is not None and seen[0] is not seen[2]
+    assert cleared == [seen[0], seen[2]]
+
+
+def test_monitor_keeps_model_metrics_and_stereo_wav(tmp_path):
+    service = WebService(history_dir=tmp_path)
+    payload = request()
+    payload["scene"]["rir_algorithm"] = "v2"
+    baseline = wait(service, service.submit_world(payload))["result"]
+    job = wait(service, service.submit_world({**payload, "monitor": True}))
+    assert job["status"] == "succeeded", job["error"]
+    report = job["result"]
+    assert report["metrics"] == baseline["metrics"]
+    assert report["monitor"]["binaural"]["decoder"]["decoder_kind"] == "analytic_demonstration_not_hrtf"
+
+    def wav(result, name):
+        data = service.run_output(result["run_id"], name).data
+        return sf.read(io.BytesIO(data), dtype="float32")[0]
+
+    np.testing.assert_array_equal(wav(baseline, "input"), wav(report, "input"))
+    ears = wav(report, "headphones")
+    assert ears.shape == (len(wav(report, "input")), 2)
+    np.testing.assert_allclose(ears.sum(axis=1), wav(report, "foa-w"), atol=1e-6)
+    np.testing.assert_allclose(ears[:, 0] - ears[:, 1], wav(report, "foa-y"), atol=1e-6)
+    with zipfile.ZipFile(io.BytesIO(service.run_output(report["run_id"], "scene-package").data)) as archive:
+        saved = sf.read(io.BytesIO(archive.read("headphones.wav")), dtype="float32")[0]
+        np.testing.assert_array_equal(saved, ears)
+    with pytest.raises(ValueError, match="monitor"):
+        validate_request({**request(), "monitor": True})
