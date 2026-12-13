@@ -11,6 +11,8 @@ from puresound.dataset.world import WorldDataset
 from puresound.evaluation.reference import reference_metrics
 from puresound.system.siso import EncDecMaskBase
 
+METRICS = ("snr_db", "si_sdr_db", "correlation", "stoi", "pesq_wb")
+
 
 def world_loaders(root, *, seed=0):
     """Build SISO input batches, keeping full propagation and decay tails."""
@@ -76,11 +78,13 @@ class WorldRegression(Callback):
                     raise ValueError(
                         "held-out evaluation requires aligned finite SISO output"
                     )
-                scores = reference_metrics(
-                    batch["clean_speech"].numpy(),
-                    estimate[0].float().cpu().numpy(),
-                    batch["sr"],
-                )
+                reference = batch["clean_speech"].numpy()
+                scores = dict.fromkeys(METRICS)
+                # A silent reference has no speech to score, as in world_metrics.
+                if np.var(reference.astype(float)) > 1e-12:
+                    scores = reference_metrics(
+                        reference, estimate[0].float().cpu().numpy(), batch["sr"]
+                    )
                 rows[row["id"]] = {
                     "input_sha256": row["input_sha256"],
                     "scores": scores,
@@ -99,7 +103,7 @@ class WorldRegression(Callback):
         if not trainer.is_global_zero:
             return
         changes = {}
-        for name in ("snr_db", "si_sdr_db", "correlation", "stoi", "pesq_wb"):
+        for name in METRICS:
             delta = []
             for key, row in after.items():
                 a, b = self.before[key]["scores"][name], row["scores"][name]

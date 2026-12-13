@@ -267,3 +267,33 @@ def test_held_out_silence_excluded_from_improvement(tmp_path):
         "after_unscored": 1,
         "mean_change": None,
     }
+
+
+def test_held_out_silent_reference_is_unscored(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from puresound.system.world_regression import METRICS, WorldRegression
+
+    class Mute(torch.nn.Module):
+        device = torch.device("cpu")
+
+        def forward(self, x):
+            return torch.zeros_like(x)
+
+    root = tmp_path / "dataset"
+    build_dataset(root, splits())
+    read = WorldDataset.__getitem__
+
+    def silent(self, index):
+        row = read(self, index)
+        return dict(row, clean_speech=torch.zeros_like(row["clean_speech"]))
+
+    # A scene whose target is silent, e.g. a noise-only row.
+    monkeypatch.setattr(WorldDataset, "__getitem__", silent)
+    callback = WorldRegression(root)
+    trainer = SimpleNamespace(log_dir=tmp_path, global_step=1, is_global_zero=True)
+    callback.on_train_start(trainer, Mute())
+    (row,) = callback.before.values()
+    assert row["scores"] == dict.fromkeys(METRICS)

@@ -33,6 +33,7 @@ import logging
 
 import argparse
 import os
+import sys
 from typing import Callable, Dict, Optional, Tuple
 
 import lightning as L
@@ -370,11 +371,14 @@ def run_training(
         save_on_train_epoch_end=True, every_n_epochs=1, save_top_k=-1
     )
     callbacks = [lr_monitor, ckpt_monitor]
-    from puresound.system.world_regression import regression_callback
+    # A WorldDataset exists only once its module is loaded. Other recipes
+    # therefore never import the renderer here.
+    if "puresound.dataset.world" in sys.modules:
+        from puresound.system.world_regression import regression_callback
 
-    regression = regression_callback(train_dataloader, valid_dataloader)
-    if regression is not None:
-        callbacks.append(regression)
+        regression = regression_callback(train_dataloader, valid_dataloader)
+        if regression is not None:
+            callbacks.append(regression)
     if recipe.curriculum is not None and recipe.curriculum.used:
         from puresound.system.curriculum import CurriculumCallback
 
