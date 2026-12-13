@@ -28,6 +28,7 @@ lightning>=2.6.6
 gradio>=6.16.0
 # Keep the transitive security floors in sync with pyproject.toml.
 anyio>=4.14.2
+filelock>=4.3.0
 fsspec>=2026.6.0
 msgpack>=1.2.1
 multidict>=6.9.1
