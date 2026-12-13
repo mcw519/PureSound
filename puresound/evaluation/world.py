@@ -2,26 +2,7 @@
 
 import numpy as np
 
-from puresound.evaluation.reference import reference_metrics
-
-
-def si_sdr(target, candidate):
-    target = np.asarray(target, dtype=np.float64)
-    candidate = np.asarray(candidate, dtype=np.float64)
-    target = target - target.mean()
-    candidate = candidate - candidate.mean()
-    energy = float(target @ target)
-    if energy < 1e-10:
-        return None
-    projected = target * float(candidate @ target) / energy
-    residual = candidate - projected
-    return float(
-        10
-        * np.log10(
-            max(float(projected @ projected), 1e-12)
-            / max(float(residual @ residual), 1e-12)
-        )
-    )
+from puresound.evaluation.reference import reference_metrics, si_sdr as si_sdr
 
 
 PURPOSES = {
@@ -40,7 +21,9 @@ def world_levels(rendered):
     """RMS level over the whole render of the mixture and of each source at
     the microphone, with the level of all talkers over all noise and of the
     target talkers over the other talkers (``None`` without both sides)."""
-    roles = {name: source["role"] for name, source in rendered.timeline["sources"].items()}
+    roles = {
+        name: source["role"] for name, source in rendered.timeline["sources"].items()
+    }
 
     def together(*wanted):
         stems = [rendered.stems[name] for name, role in roles.items() if role in wanted]
@@ -52,14 +35,93 @@ def world_levels(rendered):
     return {
         "mixture_dbfs": _dbfs(rendered.mixture),
         "sources_dbfs": {name: _dbfs(stem) for name, stem in rendered.stems.items()},
-        "speech_to_noise_db": ratio(together("target", "interferer"), together("noise")),
+        "speech_to_noise_db": ratio(
+            together("target", "interferer"), together("noise")
+        ),
         "target_to_interferer_db": ratio(together("target"), together("interferer")),
     }
 
 
+FAILURE_THRESHOLDS = {
+    "active_dbfs": -55.0,
+    "speech_loss_db": -12.0,
+    "residual_dbfs": -45.0,
+    "residual_reduction_db": 6.0,
+}
+
+
+def _window_evidence(target, raw, out):
+    """Estimate coherent speech retention and incoherent interference leakage.
+
+    Report candidates for listening, including other speakers and late sound
+    excluded by the chosen policy. A weak reference is not evidence of loss.
+    """
+    gates = FAILURE_THRESHOLDS
+    ref = np.asarray(target, dtype=float)
+    mic = np.asarray(raw, dtype=float)
+    signal = np.asarray(out, dtype=float)
+    ref = ref - ref.mean()
+    mic = mic - mic.mean()
+    signal = signal - signal.mean()
+    active = _dbfs(ref) >= gates["active_dbfs"]
+    events = []
+    gain_db = None
+    speech_collapse = False
+    if active:
+        power = ref @ ref
+        incoming, retained = float(mic @ ref / power), float(signal @ ref / power)
+        mic = mic - incoming * ref
+        signal = signal - retained * ref
+        if abs(incoming) >= 0.1:
+            speech_collapse = bool(np.max(out) == np.min(out))
+            gain_db = -120.0 if speech_collapse else 20 * np.log10(max(abs(retained / incoming), 1e-6))
+            if gain_db <= gates["speech_loss_db"]:
+                events.append("speech_loss")
+    before, after = _dbfs(mic), _dbfs(signal)
+    reduction = before - after
+    if (
+        before >= gates["residual_dbfs"]
+        and after >= gates["residual_dbfs"]
+        and reduction < gates["residual_reduction_db"]
+    ):
+        events.append("noise_leakage")
+    return {
+        "reference_active": active,
+        "speech_gain_db": gain_db,
+        "speech_collapse": speech_collapse,
+        "interference_dbfs": after,
+        "interference_reduction_db": reduction,
+        "flags": events,
+    }
+
+
+def failure_intervals(windows):
+    """Merge adjacent flagged frames without mixing different failure kinds."""
+    intervals = []
+    for flag in ("speech_loss", "noise_leakage"):
+        current = None
+        for window in windows:
+            if flag not in window["flags"]:
+                current = None
+                continue
+            if current is None or window["start_s"] > current["end_s"]:
+                current = {
+                    "kind": flag,
+                    "start_s": window["start_s"],
+                    "end_s": window["end_s"],
+                    "windows": 0,
+                }
+                intervals.append(current)
+            current["end_s"] = window["end_s"]
+            current["windows"] += 1
+            if flag == "speech_loss" and window.get("speech_collapse"):
+                current["speech_collapse_windows"] = current.get("speech_collapse_windows", 0) + 1
+    return sorted(intervals, key=lambda event: event["start_s"])
+
+
 def world_metrics(rendered, enhanced):
     """Scores of ``enhanced`` against each reference, whole-file and per 1 s
-    window (0.5 s hop).  A silent reference reports the output's level."""
+    window (0.5 s hop). Undefined window scores report the output's level."""
     sr = rendered.metadata["sample_rate"]
     result = {}
     for policy, reference in rendered.references.items():
@@ -76,11 +138,12 @@ def world_metrics(rendered, enhanced):
             base, score = si_sdr(target, raw), si_sdr(target, out)
             windows.append(
                 {
+                    **_window_evidence(target, raw, out),
                     "start_s": start / sr,
                     "end_s": end / sr,
                     "input_si_sdr_db": base,
                     "output_si_sdr_db": score,
-                    "improvement_db": None if score is None else score - base,
+                    "improvement_db": score - base if score is not None and base is not None else None,
                     "residual_dbfs": float(
                         10
                         * np.log10(max(float(np.mean(out.astype(float) ** 2)), 1e-12))
@@ -89,9 +152,11 @@ def world_metrics(rendered, enhanced):
                     else None,
                 }
             )
-        active = np.mean(reference.astype(float) ** 2) > 1e-12
+        active = np.var(reference.astype(float)) > 1e-12
         result[policy] = {
             "windows": windows,
+            "failure_intervals": failure_intervals(windows),
+            "failure_thresholds": dict(FAILURE_THRESHOLDS),
             "input": reference_metrics(reference, rendered.mixture, sr)
             if active
             else None,
