@@ -761,7 +761,8 @@
           <li data-i18n>All speech: every talker, target or not; the default for noise-suppression models.</li>
           <li data-i18n>Near region: every talker inside the near radius, faded out across 0.2 m at its edge, silent while nobody is inside; the default for voice-isolation models.</li>
         </ul>
-        <p data-i18n>Settings › Scene › Reference sets what a reference keeps of each talker's sound: Early, the direct sound and 50 ms of reflections (the default, as in training); Direct, 6 ms; Full, with reverberation; Anechoic, the dry clip. Switching between the three references re-scores the same render; another reference type needs a new render. Without a model the output is the microphone itself, so the scores describe the input.</p>
+        <p data-i18n>Settings › Scene › Reference controls the room response. Direct includes reflections within 6 ms of the direct sound. Early keeps 50 ms by default. Full keeps all reverberation. Anechoic aligns the dry clip to the direct sound. Changing this setting requires a new render. Switch between target, speech and near region on the same render. Without a model, scores describe the microphone input.</p>
+        <p data-i18n>With microphone electronics enabled, compare Acoustic tracks before processing with Device tracks used for scoring. Device references include filtering and the gain from the mixture, including AGC. Filter tails can extend beyond the acoustic window. Noise, saturation, clipping and quantization apply only to the microphone input.</p>
         <h3 data-i18n>Limit map</h3>
         <p data-i18n>Pick two parameters and their values; a parameter changes every source of its kind by the same amount, and each cell renders the scene once with the model. Open a cell to listen to it, and retry a failed or cancelled one.</p>
         <h3 data-i18n>Files</h3>

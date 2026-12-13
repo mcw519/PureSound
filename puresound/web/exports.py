@@ -268,10 +268,17 @@ def _world_section(
             rows.append(
                 f"<tr><td>{html.escape(label)} · {html.escape(policy)}</td><td>{html.escape(scores.get('purpose', ''))}</td><td>{_number(metric.get('si_sdr_db'), 2, ' dB')}</td><td>{_number(metric.get('stoi'), 3)}</td><td>{_number(metric.get('pesq_wb'), 2)}</td></tr>"
             )
+    references = {"reference-target", "reference-speech", "reference-near"}
+    if metadata.get("reference_domain") == "device":
+        comparison_notes.append(
+            "Scores use reference-* with microphone filters and gain. "
+            "The ideal input and acoustic-reference-* tracks precede the electronics."
+        )
     tracks = [
         _audio_tag(fetch, url, key, budget)
         for key, url in (result.get("output_urls") or {}).items()
-        if key in {"input", "aligned", "removed", "reference-target", "reference-speech", "reference-near", "aicoustics", "aicoustics-removed"}
+        if key in {"input", "ideal", "aligned", "removed", "aicoustics", "aicoustics-removed"}
+        or key.removeprefix("acoustic-") in references
         or key.startswith("source-")
     ]
     facts = f"Seed {scene.get('seed', '—')} · renderer {metadata.get('renderer', '—')} · source {_number(metadata.get('source_duration_s'), 2, ' s')} · tail {_number(metadata.get('tail_s'), 2, ' s')}"

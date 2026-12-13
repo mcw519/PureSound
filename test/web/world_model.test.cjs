@@ -469,3 +469,27 @@ test("restoring a report restores only its public comparison controls", () => {
   });
   assert.deepEqual(M.comparisonSettings({}), { enabled: false, autoShow: false });
 });
+
+test("reference tracks pair acoustic and device audio without relabelling history", () => {
+  const output_urls = {};
+  for (const policy of ["target", "speech", "near"]) {
+    for (const prefix of ["reference-", "acoustic-reference-"]) {
+      output_urls[prefix + policy] = "/audio/" + prefix + policy;
+    }
+  }
+  const report = { scene: scene(), output_urls };
+  const colors = { target: "green", speech: "blue", near: "yellow" };
+  assert.deepEqual(M.referenceTracks(report, colors).map(t => t.label), ["Target talkers", "All speech", "Near region"]);
+  report.metadata = { reference_domain: "device" };
+  const tracks = M.referenceTracks(report, colors);
+  assert.deepEqual(tracks.map(t => t.label), ["Target · device", "Target · acoustic", "Speech · device", "Speech · acoustic", "Near · device", "Near · acoustic"]);
+  for (const track of tracks) {
+    assert.equal(track.url, "/audio/" + track.id);
+    assert.equal(track.label.endsWith("acoustic"), track.id.startsWith("acoustic-"));
+  }
+  report.scene.sources = [{ role: "interferer" }];
+  delete output_urls["acoustic-reference-near"];
+  assert.deepEqual(M.referenceTracks(report, colors).map(t => t.id), ["reference-speech", "acoustic-reference-speech", "reference-near"]);
+  report.scene.sources = [{ role: "noise" }];
+  assert.deepEqual(M.referenceTracks(report, colors), []);
+});

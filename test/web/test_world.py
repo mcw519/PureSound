@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+from puresound.audio.rir.scene.device import DEVICE_PRESETS
 from puresound.audio.rir.scene.world_presets import world_preset
 from puresound.web import WebService
 from puresound.web.server import WebServiceError, _float_wav
@@ -68,6 +69,43 @@ def test_world_job_package_replays_and_exports(tmp_path):
     assert b"reference-speech" in page and b"all speech" in page
     restored = WebService(history_dir=tmp_path).jobs.snapshot(job["job_id"])
     assert restored["result"]["metadata"]["renderer"] == report["metadata"]["renderer"]
+
+
+def test_device_reference_tracks_are_available_in_history_and_exports(tmp_path):
+    service = WebService(history_dir=tmp_path)
+    scene = replace(
+        world_preset("turn", duration_s=5),
+        rir_algorithm="v2",
+        max_order=0,
+        late_reverb=False,
+        reference_rir="direct",
+        device=DEVICE_PRESETS["smartphone"],
+    )
+    job = wait(
+        service,
+        service.submit_world({"kind": "world_render", "scene": scene.to_dict()}),
+    )
+    assert job["status"] == "succeeded", job["error"]
+    result = job["result"]
+    assert result["metadata"]["reference_domain"] == "device"
+    assert set(result["metrics"]) == {"target", "speech", "near"}
+    restored = WebService(history_dir=tmp_path).jobs.snapshot(job["job_id"])["result"]
+    assert restored["output_urls"] == result["output_urls"]
+    package = service.run_output(result["run_id"], "scene-package").data
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        for name in ("target", "near", "speech", "source-speaker-a"):
+            for prefix in ("reference-", "acoustic-reference-"):
+                key = prefix + name
+                assert key in restored["output_urls"]
+                assert (
+                    archive.read(key + ".wav")
+                    == service.run_output(result["run_id"], key).data
+                )
+        assert archive.read("reference-target.wav") != archive.read(
+            "acoustic-reference-target.wav"
+        )
+    page, _, _ = service.job_export(job["job_id"], "report")
+    assert b"acoustic-reference-target" in page and b"Scores use reference-" in page
 
 
 def test_sweep_bounds_failures_and_single_cell_retry():

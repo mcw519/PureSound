@@ -161,6 +161,32 @@
     return JSON.stringify([{ ...scene, room }, assets, model_id, provider, comparison, monitor === true]);
   }
 
+  function referenceTracks(report, colors) {
+    const { scene, output_urls: urls, metadata } = report;
+    const device = metadata?.reference_domain === "device";
+    const hasTalker = scene.sources.some(isTalker);
+    const policies = [
+      ["target", scene.sources.some(s => s.role === "target"), "Target talkers", "Target · device", "Target · acoustic", "reference: every target talker"],
+      ["speech", hasTalker, "All speech", "Speech · device", "Speech · acoustic", "reference: every talker"],
+      ["near", hasTalker, "Near region", "Near · device", "Near · acoustic", "reference: talkers inside the near radius"],
+    ];
+    const tracks = [];
+    for (const [key, active, label, deviceLabel, acousticLabel, hint] of policies) {
+      if (!active) continue;
+      const id = `reference-${key}`;
+      const acoustic = `acoustic-${id}`;
+      if (urls[id]) tracks.push({
+        id, url: urls[id], color: colors[key], label: device ? deviceLabel : label,
+        hint: device ? "scoring reference with microphone filters and gain" : hint,
+      });
+      if (device && urls[acoustic]) tracks.push({
+        id: acoustic, url: urls[acoustic], color: colors[key], label: acousticLabel,
+        hint: "reference before microphone electronics",
+      });
+    }
+    return tracks;
+  }
+
   function spatialMonitorTracks(report) {
     if (!report.monitor || !report.output_urls) return [];
     return [
@@ -811,6 +837,7 @@
     dragPose,
     previewParams,
     renderIdentity,
+    referenceTracks,
     spatialMonitorTracks,
     comparisonSettings,
     cellPosition,

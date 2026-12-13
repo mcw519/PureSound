@@ -151,9 +151,9 @@ Other settings:
   conference presets, plus editable filters, self-noise, sensitivity, gain,
   AGC, saturation, clipping and quantization. Presets are illustrative and are
   not calibrated to specific hardware. Device processing happens after the
-  shared scene peak normalization and before model inference. References go
-  through the same filters, gain and AGC, but not the self-noise, saturation,
-  clipping or quantization, which a model is expected to remove.
+  shared scene peak normalization and before model inference. Device references
+  use the same filters and the mixture's gain, including AGC. They exclude
+  self-noise, saturation, clipping and quantization.
 - **Reference** sets what each reference keeps of a talker's sound (below).
 - **Near radius** sets the near-region reference (below).
 - Each source has its audio (a sample or an upload), a gain, a start time and
@@ -284,9 +284,18 @@ with the training pipeline's names; changing it needs a new render:
 | Reference | Keeps |
 | --- | --- |
 | Early · direct + 50 ms (default) | the direct sound and the first 50 ms of reflections |
-| Direct · direct + 6 ms | the direct sound only |
-| Full · with reverberation | the whole sound at the microphone |
-| Anechoic · dry | the dry clip at the direct sound's arrival, as if there were no room |
+| Direct · direct + 6 ms | the direct sound and reflections arriving within 6 ms of it |
+| Full · with reverberation | the complete room response including reverberation |
+| Anechoic · dry | the dry clip aligned to the direct arrival |
+
+Each window starts at the direct arrival of each emission. With microphone
+electronics enabled, open **Visible tracks** to compare **Target · acoustic**
+before electronics with **Target · device** used for scoring. Speech and
+near-region references have the same pair. Filters and gain apply after the
+room response for all four settings, including Anechoic. The filter tail can
+extend beyond 6 or 50 ms. The scene ZIP names the pre-device references
+`acoustic-reference-*` and the scored tracks `reference-*`. Ideal capture
+uses the acoustic tracks directly for scoring and exports a single set.
 
 The stats give **Output match · SI-SDR**, **Microphone match · SI-SDR**,
 **Improvement** (the first minus the second), **Intelligibility · STOI** and

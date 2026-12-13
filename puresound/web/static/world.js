@@ -43,9 +43,9 @@
   // What a reference keeps of each talker's sound, with training's names.
   const REFERENCES = {
     early: () => [t("Early · direct + 50 ms"), t("the direct sound and the first 50 ms of reflections")],
-    direct: () => [t("Direct · direct + 6 ms"), t("the direct sound only")],
-    full: () => [t("Full · with reverberation"), t("the whole sound at the microphone, reverberation included")],
-    anechoic: () => [t("Anechoic · dry"), t("the dry clip, as if there were no room")],
+    direct: () => [t("Direct · direct + 6 ms"), t("the direct sound and reflections arriving within 6 ms of it")],
+    full: () => [t("Full · with reverberation"), t("the complete room response including reverberation")],
+    anechoic: () => [t("Anechoic · dry"), t("the dry clip aligned to the direct arrival")],
   };
   const POLICIES = {
     target: (v) => [t("Target talkers"), t("Every target talker: {reference}.", v)],
@@ -63,7 +63,7 @@
     preset: () => t("A ready-made scene to begin with: the room, the talkers, the noise and how they move. You can change all of it afterwards."),
     duration: () => t("How long the scene lasts. Changing it stretches or squeezes every keyframe, so each one keeps its place in the scene."),
     seed: () => t("A number that picks the random details: the exact materials this room type gets and the fine texture of the reverberation. The same number always gives the same room; the dice button tries another variation."),
-    reference: () => t("What counts as the clean speech when the output is scored. Early, the default and the one training uses, keeps the voice with its first 50 ms of echoes. Direct keeps only the sound that travels straight to the microphone, Full keeps all the reverberation, and Anechoic is the dry recording, as if there were no room. Changing it needs a new render."),
+    reference: () => t("Direct keeps the direct sound and reflections within 6 ms. Early keeps 50 ms by default. Full includes all reverberation. Anechoic aligns dry speech to the direct arrival. Microphone filters and gain, including AGC, apply afterward to all four scoring references. Filters can ring past the window. Render again after changing this setting."),
     roomType: () => t("Gives the walls, floor and ceiling the materials that are typical of this kind of room. Hard surfaces such as glass and concrete reflect sound and make a room echoey; soft ones such as carpet and curtains soak it up."),
     rt60: () => t("How long a sound keeps ringing after it stops: the seconds it takes to fade by 60 dB, to a millionth of its energy. There is one value per pitch, from low (125 Hz) to high (4 kHz). Under 0.5 s sounds dry, like a furnished living room; 1 s or more sounds clearly echoey. Estimated from the materials alone: obstacles and air are not counted."),
     micPosition: () => t("Where the microphone stands: X and Y on the floor plan, Z its height above the floor. You can also drag it on the plan."),
@@ -2650,9 +2650,7 @@
       modelRun && { id: "removed", label: "Removed", color: TRACK_COLORS.removed, hint: "microphone − output", diagnostic: true, url: urls.removed },
       comparison?.status === "succeeded" && { id: "aicoustics", label: "ai-coustics", color: TRACK_COLORS.aicoustics, hint: comparison.display_name, defaultVisible: true, url: urls.aicoustics },
       comparison?.status === "succeeded" && { id: "aicoustics-removed", label: "ai-coustics removed", color: TRACK_COLORS.removed, hint: "microphone − ai-coustics", diagnostic: true, url: urls["aicoustics-removed"] },
-      scene.sources.some((source) => source.role === "target") && { id: "reference-target", label: "Target talkers", color: TRACK_COLORS.target, hint: "reference: every target talker", url: urls["reference-target"] },
-      scene.sources.some(M.isTalker) && { id: "reference-speech", label: "All speech", color: TRACK_COLORS.speech, hint: "reference: every talker", url: urls["reference-speech"] },
-      scene.sources.some(M.isTalker) && { id: "reference-near", label: "Near region", color: TRACK_COLORS.near, hint: "reference: talkers inside the near radius", url: urls["reference-near"] },
+      ...M.referenceTracks(report, TRACK_COLORS),
       ...monitoring,
       ...scene.sources.map((source, s) => ({ id: `source-${source.source_id}`, label: source.source_id, color: roleColor(scene, s), hint: "this source alone, at the microphone", url: urls[`source-${source.source_id}`] })),
     ].filter((track) => track && (track.url || track.data));
