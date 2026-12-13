@@ -369,9 +369,18 @@ needs a model.
 **Export scene JSON** keeps the scene and references to its audio (uploads must
 still exist). A render's **Scene package** carries the scene, renderer version and
 settings, the source audio with SHA-256 hashes, every rendered track and the
-report; **Import…** a package to reproduce the render. Scenes and packages saved
+report. Use **Import…** to load a package. Scenes and packages saved
 before roles existed import with the scored talker as the target and the others
 as other talkers.
+
+Older files can include `surface_scattering` and `scattering_branches` even
+when the feature was off. Import, History and the Python scene reader accept
+valid values and omit these retired settings on the next scene export.
+If a V2 scene enabled scattering, the editor warns that new renders use
+specular early reflections. Python emits a warning and the validation API
+returns `scattering_removed: true`. Keep the original package to hear the
+previous rendering. Legacy always ignored this option. Material and obstacle
+scattering coefficients are preserved.
 
 - `GET /api/world` — presets, room types, sample assets, limits (roles, reference
   types, source count), sweep parameters and the role each changes, and the

@@ -13,7 +13,7 @@ import numpy as np
 import soundfile as sf
 from scipy.signal import resample_poly
 
-from puresound.audio.rir.scene.dynamic import DynamicSceneSpec, scene_limits
+from puresound.audio.rir.scene.dynamic import DynamicSceneSpec, migrate_render_settings, scene_limits
 from puresound.audio.rir.scene.materials import ROOM_TYPE_RECIPES
 from puresound.audio.rir.scene.schema import RoomSceneV2
 from puresound.audio.rir.scene.world_presets import (
@@ -125,6 +125,16 @@ def validate_request(payload):
         if asset.get("sample") and asset["sample"] not in ASSETS:
             raise ValueError("unknown sample asset")
     return spec
+
+
+def editor_scene(payload):
+    """Normalize an import or historical scene and flag audible migrations."""
+    scene, changed = _parse(migrate_render_settings, payload["scene"])
+    return {
+        **payload,
+        "scene": scene,
+        **({"scattering_removed": True} if changed else {}),
+    }
 
 
 def load_assets(spec, refs, static_dir, upload_path):
@@ -356,10 +366,17 @@ def current_result(kind, result):
         {**cell, "result": _current_report(cell["result"])} if cell.get("result") else cell
         for cell in result.get("cells", [])
     ]
-    return {**result, "cells": cells}
+    current = {**result, "cells": cells}
+    if current.get("scene"):
+        current = editor_scene(current)
+    if (current.get("request") or {}).get("scene"):
+        current["request"] = editor_scene(current["request"])
+    return current
 
 
 def _current_report(report):
+    if report.get("scene"):
+        report = editor_scene(report)
     scene = report.get("scene") or {}
     if scene.get("schema_version") != "puresound.dynamic_scene.v1":
         return report

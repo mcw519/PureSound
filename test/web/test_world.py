@@ -409,6 +409,31 @@ def test_a_v1_scene_package_still_validates():
     assert [s["role"] for s in scene["sources"]] == ["target", "interferer", "noise"]
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_scattering_migration_reaches_import_history_and_sweep_retry(enabled):
+    from puresound.web.world import current_result
+
+    original = replace(world_preset("turn"), rir_algorithm="v2").to_dict()
+    original["render_settings"].update(
+        surface_scattering=enabled, scattering_branches=4
+    )
+    payload = {"scene": original}
+    validated = WebService().validate_world(payload)
+    sweep = current_result(
+        "world_sweep",
+        {
+            **payload,
+            "request": payload,
+            "cells": [{"result": payload}],
+        },
+    )
+    for view in (validated, sweep, sweep["request"], sweep["cells"][0]["result"]):
+        assert view.get("scattering_removed", False) is enabled
+        assert "surface_scattering" not in view["scene"]["render_settings"]
+        assert "scattering_branches" not in view["scene"]["render_settings"]
+    assert original["render_settings"]["surface_scattering"] is enabled
+
+
 def _v1_report():
     scene = world_preset("turn").to_dict()
     scene.pop("reference_rir")

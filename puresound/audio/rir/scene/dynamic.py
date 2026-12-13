@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 import math
 import re
 from typing import Any
+import warnings
 
 import numpy as np
 
@@ -99,6 +100,27 @@ class DynamicRenderSettings:
                 raise ValueError(f"{name} must be boolean")
         if type(self.air_absorption) is not bool or type(self.directional_decay) is not bool:
             raise ValueError("air absorption and directional decay must be boolean")
+
+
+def migrate_render_settings(scene: dict) -> tuple[dict, bool]:
+    """Drop only retired scattering settings, reporting a change to V2 physics.
+
+    Old writers included both settings even when scattering was disabled.
+    Legacy never used them. Leave callers' scene and nested dictionaries intact.
+    """
+    settings = scene.get("render_settings", {})
+    if not isinstance(settings, dict):
+        raise ValueError("render_settings must be an object")
+    if "surface_scattering" not in settings and "scattering_branches" not in settings:
+        return scene, False
+    settings = settings.copy()
+    enabled = settings.pop("surface_scattering", False)
+    branches = settings.pop("scattering_branches", 4)
+    if type(enabled) is not bool:
+        raise ValueError("surface_scattering must be boolean")
+    if type(branches) is not int or not 1 <= branches <= 8:
+        raise ValueError("scattering_branches must be an integer in [1, 8]")
+    return {**scene, "render_settings": settings}, enabled and scene.get("rir_algorithm") == "v2"
 
 
 def scene_limits() -> dict[str, Any]:
@@ -369,9 +391,17 @@ class DynamicSceneSpec:
 
     @classmethod
     def from_dict(cls, data):
-        """Read a scene; a v1 scene is converted to roles on the way in."""
+        """Migrate v1 roles and retired renderer settings before validation."""
         if data.get("schema_version") == _V1:
             data = _from_v1(data)
+        data, changed = migrate_render_settings(data)
+        if changed:
+            warnings.warn(
+                "surface_scattering was enabled. V2 now uses specular early "
+                "reflections, so rendering this scene may produce different audio.",
+                UserWarning,
+                stacklevel=2,
+            )
         sources = []
         for s in data["sources"]:
             knots = tuple(

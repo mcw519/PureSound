@@ -384,6 +384,7 @@ def still(x, y, z=1.5):
 
 def test_v1_scene_converts_to_roles():
     v1 = world_preset("exchange").to_dict()
+    v1["render_settings"].update(surface_scattering=False, scattering_branches=4)
     v1.pop("reference_rir")
     v1["schema_version"] = "puresound.dynamic_scene.v1"
     v1["fixed_source_id"] = "speaker-b"
@@ -397,6 +398,57 @@ def test_v1_scene_converts_to_roles():
     }
     assert spec.reference_rir == "early"
     assert spec.to_dict()["schema_version"] == "puresound.dynamic_scene.v2"
+    assert "surface_scattering" not in spec.to_dict()["render_settings"]
+
+
+@pytest.mark.parametrize("algorithm", ["legacy", "v2"])
+@pytest.mark.parametrize(
+    "old",
+    [
+        {"surface_scattering": False, "scattering_branches": 4},
+        {"surface_scattering": False},
+        {"scattering_branches": 8},
+    ],
+)
+def test_retired_settings_do_not_change_scene_or_input(algorithm, old):
+    spec = replace(world_preset("turn"), rir_algorithm=algorithm)
+    data = spec.to_dict()
+    data["render_settings"].update(old)
+    before = json.dumps(data)
+    restored = DynamicSceneSpec.from_dict(data)
+    assert restored.to_dict() == spec.to_dict()
+    assert json.dumps(data) == before
+
+
+def test_enabled_scattering_warns_once_when_migrated_to_specular_paths():
+    scene = replace(world_preset("turn"), rir_algorithm="v2").to_dict()
+    scene["render_settings"].update(surface_scattering=True, scattering_branches=1)
+    with pytest.warns(UserWarning, match="specular") as warnings:
+        migrated = DynamicSceneSpec.from_dict(scene).to_dict()
+        assert DynamicSceneSpec.from_dict(migrated).to_dict() == migrated
+    assert len(warnings) == 1
+    assert "surface_scattering" not in migrated["render_settings"]
+    assert "scattering_branches" not in migrated["render_settings"]
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"surface_scattering": 1},
+        {"surface_scattering": "false"},
+        {"scattering_branches": True},
+        {"scattering_branches": 0},
+        {"scattering_branches": 9},
+        {"scattering_branches": 1.5},
+        {"surface_scattering": False, "unexpected_key": 42},
+        {"surface_scattering": False, "fdn_delay_lines": 3},
+    ],
+)
+def test_scattering_migration_preserves_strict_validation(invalid):
+    data = world_preset("turn").to_dict()
+    data["render_settings"].update(invalid)
+    with pytest.raises((TypeError, ValueError)):
+        DynamicSceneSpec.from_dict(data)
 
 
 def test_many_talkers_and_moving_noise_are_valid():

@@ -1332,6 +1332,7 @@
     "Scene JSON keeps the scene and references to its audio. The scene package also carries the audio, the renders and the report; importing it reproduces the render.": "場景 JSON 保存場景與音訊的引用。場景包另外包含音訊、渲染結果與報告；匯入後可重現渲染。",
     "Scene file": "場景檔",
     "Scene imported.": "已匯入場景。",
+    "This scene used surface scattering. New renders use specular early reflections and may sound different.": "此場景曾啟用表面散射。重新渲染時，早期反射會採用鏡面反射，聲音可能與原先不同。",
     "Scene time": "場景時間",
     "Score against": "評分目標",
     "Scoring": "計算分數",

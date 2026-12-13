@@ -2451,10 +2451,15 @@
   }
 
   /* Result ------------------------------------------------------------------- */
+  function warnAboutScattering() {
+    shell().toast(t("This scene used surface scattering. New renders use specular early reflections and may sound different."));
+  }
+
   async function showResult(report, { cell = null, defaults = false, keepEditor = false } = {}) {
     state.staleReport = null;
     $("#world-stale").hidden = true;
     if (!keepEditor) {
+      if (report.scattering_removed) warnAboutScattering();
       stopPreview();
       state.scene = structuredClone(report.scene);
       state.materials += 1;
@@ -2909,7 +2914,7 @@
       if (Object.values(data.assets || {}).some((asset) => asset?.sha256)) throw new Error(t("This scene.json belongs to a scene package; import the .zip to bring its audio along."));
       Object.assign(assets, data.assets || {});
     }
-    const { scene } = await api("/api/world/validate", { method: "POST", body: JSON.stringify({ scene: data.scene ?? data, assets }) });
+    const { scene, scattering_removed } = await api("/api/world/validate", { method: "POST", body: JSON.stringify({ scene: data.scene ?? data, assets }) });
     state.scene = scene;
     state.materials += 1;
     state.assets = assets;
@@ -2919,7 +2924,8 @@
     state.selected = { source: 0, key: 0 };
     applyDefaultPolicy();
     changed({ settings: true, room: true });
-    shell().toast(t("Scene imported."));
+    if (scattering_removed) warnAboutScattering();
+    else shell().toast(t("Scene imported."));
   }
 
   /* A scene package: scene.json plus each source's audio, checked against the
@@ -2987,6 +2993,7 @@
     async open(result) {
       await show();
       if (result.cells) {
+        if (result.scattering_removed || result.request?.scattering_removed) warnAboutScattering();
         state.map = null;
         showMap(result, { running: false });
         setTab("map");

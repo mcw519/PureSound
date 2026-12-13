@@ -1446,7 +1446,9 @@ class WebService:
 
     def validate_world(self, payload):
         try:
-            return {"scene": world.validate_request(payload).to_dict()}
+            editor = world.editor_scene({"scene": payload["scene"]})
+            spec = world.validate_request({**payload, "scene": editor["scene"]})
+            return {**editor, "scene": spec.to_dict()}
         except (ValueError, TypeError, KeyError) as exc:
             raise WebServiceError(str(exc)) from exc
 
