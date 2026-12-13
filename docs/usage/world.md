@@ -24,6 +24,11 @@ open **Editing tips** for gestures. The readout below the preview shows
 the selected source key, orientation and near radius. If several keys share
 one location, select the desired key in the track to see its number on the plan.
 
+Every setting and score has a **?** beside it. Point at it, focus it with the
+keyboard or tap it to read what it does in plain words; the tips beside the
+scores also mark where this render's value falls on its usual range and which
+end is better.
+
 [Failure search and training data](world_regression.md) · [Visual regression](world_visual_regression.md)
 
 ## Build a scene
@@ -124,8 +129,9 @@ Other settings:
 
 - **Length** rescales the keyframe times so each keeps its share of the scene.
 - **Seed** draws the room's materials (for the chosen **Room type**) and its
-  reverberant tail. **Size** and **Microphone** are in metres. **Predicted RT60**
-  under the room type lists the decay time per octave band from 125 Hz to 4 kHz:
+  reverberant tail. **Size** and **Microphone** are in metres.
+  **Reverberation time (RT60)** under the room type lists the decay time per
+  octave band from 125 Hz to 4 kHz:
   a Sabine estimate from the wall, floor and ceiling materials, without obstacles
   or air absorption. After an edit it is dimmed until the server has predicted it
   again.
@@ -282,15 +288,16 @@ with the training pipeline's names; changing it needs a new render:
 | Full · with reverberation | the whole sound at the microphone |
 | Anechoic · dry | the dry clip at the direct sound's arrival, as if there were no room |
 
-The stats give SI-SDR of the output and of the microphone, their change, STOI and
-wideband PESQ (PESQ-WB). **At the microphone** under them lists each source's
+The stats give **Output match · SI-SDR**, **Microphone match · SI-SDR**,
+**Improvement** (the first minus the second), **Intelligibility · STOI** and
+**Sound quality · PESQ-WB**. **Levels at the microphone** under them lists each source's
 level at the microphone (RMS over the whole render, dBFS) and the level of all
 talkers over all noise and of the target talkers over the other talkers. These
 are energy ratios over the whole render, pauses included, not the level while
 talking that the training pipeline mixes by. The deck plays the microphone, the
 model output, what was removed, the references and each source alone; under the
-waveforms, in **Listen** and **Inspect audio** alike, run the SI-SDR change per
-1 s window and each talker's distance, aligned with the audio. Windows without a
+waveforms, in **Listen** and **Inspect audio** alike, run the improvement per
+1 s window (without a model, the microphone's SI-SDR) and each talker's distance, aligned with the audio. Windows without a
 score, because the reference is silent there, are shaded. Playing moves the sources on
 the plan and in the 3-D view. The word check transcribes tracks when you want WER.
 
@@ -300,7 +307,7 @@ server's output.
 
 ## Spatial monitoring and acoustic analysis
 
-Select spatial monitoring in V2 and render again. Switch between headphones,
+Select **Also render headphone and surround tracks** in V2 and render again. Switch between headphones,
 W/Y/Z/X and microphone tracks in the comparison player. The browser uses an
 analytic first-order demonstration decoder without a personal HRTF. Monitoring
 takes extra render time and leaves model inputs and scores unchanged. The ZIP
@@ -341,8 +348,8 @@ sweep. Gain-only cells reuse unit-gain source renders within that sweep job, the
 remix, normalize, infer and score each cell. Other scene changes invalidate the
 corresponding cached acoustics. The bounded cache is released when the job
 succeeds, fails or is cancelled. Cells fill in as they finish. **Output SI-SDR** leads each cell with the
-output's SI-SDR against the chosen reference, shaded from low to high; **Change
-from the microphone** leads with how far that is from the microphone's, green
+output's SI-SDR against the chosen reference, shaded from low to high; **Improvement**
+leads with how far that is from the microphone's, green
 for better and red for worse, as deep as the largest change in the map. Maps made before these
 parameters existed still open and show the old parameter names. Shading only compares cells within
 one map. Open a cell to listen to it; retry a failed or cancelled cell. A map

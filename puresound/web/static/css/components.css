@@ -173,3 +173,76 @@ button.empty-state:hover { color: var(--ink); border-color: var(--accent); backg
 .menu-list > a, .menu-list > button { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 10px; color: var(--ink); background: transparent; border: 0; border-radius: var(--radius-control); font-size: var(--text-ui); text-align: left; text-decoration: none; white-space: nowrap; }
 .menu-list > a:hover, .menu-list > button:hover { background: var(--sunken); }
 .menu-list > [aria-disabled="true"] { color: var(--ink-3); pointer-events: none; }
+
+/* A label with its help tip; a switch with its help tip. */
+.field-head { display: flex; align-items: center; min-width: 0; }
+.field-head > label, .field-head > .field-name { min-width: 0; color: var(--ink-2); font-size: var(--text-small); font-weight: 500; }
+.toggle-line { display: flex; align-items: baseline; min-width: 0; }
+
+/* Help tip: a "?" beside a label.  The bubble explains it in plain words and,
+ * for a score, shows where this value sits on its scale. */
+.help-tip {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 0 0 0 5px;
+  padding: 0;
+  color: var(--ink-3);
+  background: transparent;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  font: 600 10px/1 var(--font-sans);
+  letter-spacing: 0;
+  text-transform: none;
+  vertical-align: 1px;
+  cursor: help;
+}
+.help-tip::before { content: ""; position: absolute; inset: -5px; border-radius: 50%; }
+.help-tip:hover, .help-tip.is-open { color: var(--ink); background: var(--sunken); border-color: var(--ink-3); }
+.help-tip:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.help-tip-glue { white-space: nowrap; }
+.help-bubble {
+  position: fixed;
+  inset: auto;
+  z-index: 60;
+  width: max-content;
+  max-width: min(300px, calc(100vw - 16px));
+  margin: 0;
+  padding: 10px 12px 11px;
+  overflow: visible;
+  color: var(--ink-2);
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+  box-shadow: var(--shadow-overlay);
+  font-size: var(--text-ui);
+  line-height: 1.5;
+  text-align: left;
+  transition: opacity 0.12s ease;
+}
+.help-bubble.has-scale { width: min(300px, calc(100vw - 16px)); }
+.help-bubble:popover-open { opacity: 1; }
+@starting-style { .help-bubble:popover-open { opacity: 0; } }
+.help-bubble::before { content: ""; position: absolute; left: calc(var(--caret, 16px) - 5px); width: 9px; height: 9px; background: var(--canvas); border: solid var(--line); border-width: 1px 0 0 1px; }
+.help-bubble[data-side="below"]::before { top: -6px; transform: rotate(45deg); }
+.help-bubble[data-side="above"]::before { bottom: -6px; transform: rotate(225deg); }
+.help-bubble-title { display: block; margin-bottom: 3px; color: var(--ink); font-size: var(--text-small); font-weight: 600; }
+.help-bubble p { margin: 0; }
+.help-bubble p + p { margin-top: 6px; }
+.help-scale { margin-top: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+.help-scale-track { position: relative; height: 2px; margin: 4px 6px 0; background: var(--line-strong); }
+.help-scale-track i { position: absolute; top: -3px; width: 1px; height: 8px; background: var(--line-strong); }
+.help-scale-mark { position: absolute; top: 50%; width: 11px; height: 11px; background: var(--ink); border-radius: 50%; box-shadow: 0 0 0 2px var(--canvas); transform: translate(-50%, -50%); }
+.help-scale-mark.is-beyond { background: var(--canvas); border: 2px solid var(--ink); }
+.help-scale-ticks { position: relative; height: 14px; margin: 7px 6px 0; color: var(--ink-3); font: 10.5px/1.3 var(--font-mono); }
+.help-scale-ticks.has-notes { height: 28px; }
+.help-scale-ticks span { position: absolute; top: 0; text-align: center; white-space: nowrap; transform: translateX(-50%); }
+.help-scale-ticks span.is-start { text-align: left; transform: none; }
+.help-scale-ticks span.is-end { text-align: right; transform: translateX(-100%); }
+.help-scale-ticks small { display: block; font-family: var(--font-sans); font-size: 10.5px; }
+.help-scale-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; margin: 8px 0 0; font-size: var(--text-small); }
+.help-scale-foot strong { color: var(--ink); font-family: var(--font-mono); font-weight: 500; }
+.help-scale-better { color: var(--good); }

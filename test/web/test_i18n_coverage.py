@@ -14,7 +14,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 STATIC = Path(__file__).resolve().parents[2] / "puresound" / "web" / "static"
-SCRIPTS = ("world.js", "world-analysis.js", "app.js", "shell.js", "pipeline.js", "compare-deck.js", "transcribe.js", "capture.js", "audio-view.js", "annotate.js", "device/device.js")
+SCRIPTS = ("world.js", "world-analysis.js", "help-tip.js", "app.js", "shell.js", "pipeline.js", "compare-deck.js", "transcribe.js", "capture.js", "audio-view.js", "annotate.js", "device/device.js")
 ENTRY = re.compile(r'^\s*("(?:[^"\\]|\\.)*"):\s*("(?:[^"\\]|\\.)*"),?\s*$')
 
 

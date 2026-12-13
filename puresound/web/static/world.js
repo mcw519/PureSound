@@ -57,6 +57,118 @@
     speech: () => t("The scene has no talker, so there is nothing to keep: what counts is how quiet the output is."),
     near: () => t("Nobody is inside the near region, so there is nothing to keep: what counts is how quiet the output is."),
   };
+  // Help tips, in words that need no acoustics: what a control or score is,
+  // what changing it does and what a usual value looks like.
+  const HELP = {
+    preset: () => t("A ready-made scene to begin with: the room, the talkers, the noise and how they move. You can change all of it afterwards."),
+    duration: () => t("How long the scene lasts. Changing it stretches or squeezes every keyframe, so each one keeps its place in the scene."),
+    seed: () => t("A number that picks the random details: the exact materials this room type gets and the fine texture of the reverberation. The same number always gives the same room; the dice button tries another variation."),
+    reference: () => t("What counts as the clean speech when the output is scored. Early, the default and the one training uses, keeps the voice with its first 50 ms of echoes. Direct keeps only the sound that travels straight to the microphone, Full keeps all the reverberation, and Anechoic is the dry recording, as if there were no room. Changing it needs a new render."),
+    roomType: () => t("Gives the walls, floor and ceiling the materials that are typical of this kind of room. Hard surfaces such as glass and concrete reflect sound and make a room echoey; soft ones such as carpet and curtains soak it up."),
+    rt60: () => t("How long a sound keeps ringing after it stops: the seconds it takes to fade by 60 dB, to a millionth of its energy. There is one value per pitch, from low (125 Hz) to high (4 kHz). Under 0.5 s sounds dry, like a furnished living room; 1 s or more sounds clearly echoey. Estimated from the materials alone: obstacles and air are not counted."),
+    micPosition: () => t("Where the microphone stands: X and Y on the floor plan, Z its height above the floor. You can also drag it on the plan."),
+    nearRadius: () => t("Talkers within this distance of the microphone count as near. The Near region score keeps them and treats everyone farther away as interference, which is how voice-isolation models are judged. The dashed circle on the plan shows it."),
+    renderer: () => t("How the sound of the room is calculated. V2 is the detailed model: every path is shaped by the materials it meets at each pitch, and panels that open and close, a moving microphone, microphone electronics, headphone tracks and the acoustic analysis all need it. Legacy is the earlier, simpler model, kept so that older scenes render as before."),
+    quality: () => t("Standard is precise enough for listening and scoring. Reference recalculates more often with longer filters, to check that a result does not depend on the precision; it takes longer. Neither changes the room, its materials or the obstacles."),
+    spatial: () => t("Also renders a stereo headphone mix and a four-channel surround recording (first-order Ambisonics), so you can hear where each sound comes from. The model's input and the scores stay the same; the render takes longer."),
+    model: () => t("The noise-removal or voice-isolation model that cleans up what the microphone picked up. It runs on the server after the room is rendered. With none, you hear and score the microphone itself."),
+    aicoustics: () => t("Runs an ai-coustics model on exactly the same microphone signal, so that its scores sit next to this model's. It needs an SDK key, and its licensing needs network access."),
+    aicModel: () => t("Voice Focus keeps one main speaker and removes everything else. Multi Speaker keeps everyone who speaks."),
+    aicStrength: () => t("How hard ai-coustics cleans the sound, from 0 (off) to 1 (strongest). Stronger removes more noise and may change the voice more."),
+    heights: () => t("Shows each keyframe's height above the floor (Z) and its up-down tilt (pitch) in the tables. Hiding them leaves the heights as they are."),
+    role: () => t("Target talker: a voice the model should keep. Other talker: a voice the model should remove, although the All speech score keeps it too. Noise: everything that is not speech."),
+    audio: () => t("The recording this source plays: one of the samples or your own clip. Speech always plays whole clips, so a clip has to fit in the scene after its start time."),
+    gain: () => t("Makes this source louder or quieter in the mix. +6 dB doubles its amplitude; +10 dB sounds about twice as loud and −10 dB about half."),
+    start: () => t("When this source starts to play, counted from the start of the scene."),
+    trajectory: () => t("How the source travels between keyframes. Linear keeps a steady speed and turns sharply at each keyframe. Smooth start and stop slows down into every keyframe and speeds up out of it, like a person walking; Minimum jerk does the same more gently still. The smoother the motion, the higher its top speed, which counts toward the 2 m/s limit."),
+    repeat: () => t("Plays the clip again after it ends. Speech always plays whole clips: a repeat that would run past the end of the scene is skipped, and the rest of the scene is quiet apart from the fading reverberation."),
+    loop: () => t("Plays the noise over and over until the scene ends; the last pass may stop part-way."),
+    still: () => t("On: the source stays on one spot for the whole scene. Off: it follows its keyframes; switching this off adds a keyframe at the end of the scene, ready to drag."),
+    keyframes: () => t("A keyframe pins where the source is and which way it faces at one moment; between keyframes it moves from one to the next. Drag the numbered points on the plan or type the values in the table. Sources move at most 2 m/s, a brisk walk."),
+    sourceDirectivity: () => t("How the source spreads its sound around it. A person is loudest in front of the mouth and duller behind the head; Omnidirectional sounds the same in every direction, like many machines. The keyframes set which way it faces."),
+    sourceSpl: () => t("Stored with the scene to describe how loud the source is; the render does not use it. To change how loud this source is in the mix, use Gain."),
+    obstacleSpectrum: () => t("Broadband coefficients use one value for every pitch. A material makes the obstacle let low and high sounds through differently, as real panels do."),
+    obstacleHeight: () => t("Heights of the obstacle's lower and upper edges above the floor. Sound can bend under or over it unless it reaches the floor or the ceiling."),
+    absorption: () => t("The share of sound hitting the surface that it soaks up, from 0 (none: everything bounces back) to 1 (all)."),
+    scattering: () => t("The share of reflected sound that bounces off in all directions instead of like a mirror: 0 is a mirror, 1 fully scattered."),
+    transmission: () => t("The share of sound that passes through to the other side: 0 is solid, 1 as if it were not there."),
+    soundSpeed: () => t("Leave it empty to work the speed of sound out from the temperature, humidity and pressure; the faint number in the box is that value. Type a number only to force a particular speed."),
+    air: () => t("Temperature, humidity and air pressure set the speed of sound and how much high pitches fade over long distances. Room conditions suit most scenes."),
+    micDirectivity: () => t("Which directions the microphone hears best. Omnidirectional hears all around equally; cardioid favours the front and rejects the back, and the super- and hypercardioid patterns are narrower still; figure eight hears front and back but not the sides."),
+    micCalibration: () => t("Stored with the scene to describe the microphone; the render does not use it. To change the recording level, use Preamp gain under Microphone electronics."),
+    micYaw: () => t("Turns the microphone left or right. It only matters for a directional microphone."),
+    micPitch: () => t("Tilts the microphone up or down. It only matters for a directional microphone."),
+    devicePreset: () => t("Typical settings for a kind of device: its filters, hiss, gain and automatic volume. They illustrate the kind of device and are not measurements of a particular product. Ideal is a perfect microphone."),
+    agc: () => t("Automatic gain control turns the volume up when the sound gets quiet and down when it gets loud, as phones and video calls do. It also lifts the background noise in pauses, which the model then has to handle. The scores allow for it: the clean reference gets the same volume changes."),
+    low_cut_hz: () => t("Removes sound below this pitch, as most phone and laptop microphones cut out rumble. 0 turns it off."),
+    high_cut_hz: () => t("Removes sound above this pitch. 0 turns it off."),
+    sensitivity_db: () => t("How strongly this microphone turns sound into signal, compared with the ideal one. With the preamp gain, it sets how loud the recording is."),
+    gain_db: () => t("Amplification after the microphone. Too much makes loud passages distort or clip."),
+    self_noise_dbfs: () => t("The steady hiss that the microphone and its electronics add on their own, in dBFS, where 0 is the loudest a recording can hold: −90 is a faint hiss, −50 clearly audible."),
+    saturation_drive_db: () => t("Pushes the signal into soft distortion, like an overdriven amplifier. 0 keeps it clean."),
+    clip_level: () => t("Peaks above this level are cut flat, which sounds harsh. 1 is the loudest a recording can hold; lower values clip sooner."),
+    quantization_bits: () => t("How finely the signal is stored. Fewer bits add a fine grainy noise; 16 bits is CD quality."),
+    agc_target_dbfs: () => t("The level the automatic gain control aims for."),
+    agc_attack_ms: () => t("How fast the automatic gain control turns the volume down when the sound gets louder."),
+    agc_release_ms: () => t("How fast the automatic gain control turns the volume back up when the sound gets quieter."),
+    agc_max_gain_db: () => t("The most the automatic gain control may boost a quiet signal."),
+    surface: () => t("Pick a surface to see and change its material. A patch is part of a surface with its own material, such as a window or a door in a wall."),
+    patchFraction: () => t("How much of the surface the patch covers, from 0 to 0.99."),
+    spectrum: () => t("Which property to edit, one value per pitch band: absorption, scattering or transmission."),
+    reflectionOrder: () => t("How many times sound may bounce off the walls and still be traced as a separate echo; later echoes are left to the reverberant tail. 0 keeps only the direct sound. More is more detailed, and above 2 the render takes much more time and memory."),
+    occlusion: () => t("How obstacles affect the sound that passes them. Fresnel diffraction: behind an obstacle sound gets gradually quieter and duller, and low pitches bend around it. Hard blocking: an obstacle cuts off the paths through it, apart from what passes through it, and nothing bends around it. Object reflections and diffraction: sound also bounces off the obstacles and bends around their edges. Multi-edge prism diffraction: for thick obstacles, sound also finds its way around the block's corners. Ignore path blocking: obstacles have no effect."),
+    geometry_step_ms: () => t("How often positions and travel times are recalculated. Smaller follows fast motion more closely and takes longer."),
+    path_filter_step_ms: () => t("How often the tone of each path (walls, facing, obstacles) is recalculated. Smaller is smoother and slower; it cannot be smaller than the geometry step."),
+    boundary_tail_ms: () => t("How long each wall's reflection filter may ring. Longer keeps a material's effect on low pitches more faithfully; the default suits most rooms."),
+    admittance_reference_hz: () => t("The pitch around which each wall's reflection filter changes from the material's low-pitch to its high-pitch behaviour. Leave it at 1000 Hz unless you are matching another model."),
+    air_filter_taps: () => t("The length of the filter that makes distant high pitches fade in air. Longer is more precise and slower."),
+    prune: () => t("Skips late bounces that the reverberant tail replaces anyway, which saves time. It applies above two reflections with the reverberant tail on; switch it off only for exhaustive checks."),
+    adaptive: () => t("Recalculates more often while things move or pass an obstacle's edge, and less often while they stand still."),
+    airAbsorption: () => t("Air soaks up high pitches over distance, so far sounds are duller. Switch it off to compare with simpler models."),
+    lateReverb: () => t("The reverberant tail: the dense echo that follows every sound and dies away. Without it only the direct sound and the traced reflections remain, which sounds unnaturally dry."),
+    hybridModal: () => t("Below the crossover pitch, uses the room's own resonances, which shift as sources move, instead of the generic tail. The low end of small rooms sounds more realistic, and the render takes longer. It needs the reverberant tail."),
+    modal_crossover_hz: () => t("Below this pitch the room's resonances replace the generic tail."),
+    modal_limit: () => t("The most resonances calculated. More is more accurate at low pitches and slower."),
+    bandEnergy: () => t("When the tail is blended between two positions, keeps the level right in each pitch band rather than only overall."),
+    spatialCorrelation: () => t("Builds the tails from one shared sound field arriving from all directions, so tails at nearby positions resemble each other, as in a real room."),
+    directionalDecay: () => t("Lets the tail fade at different rates in different directions, following how absorbent and scattering the surfaces are on each side. It uses each source's starting position."),
+    mixing_time_ms: () => t("When the tail takes over from the separately traced echoes, counted from the direct sound."),
+    transition_ms: () => t("How long the handover from the traced echoes to the tail takes."),
+    fdn_delay_lines: () => t("The tail comes from a network of echoes feeding back into each other. More lines make it denser and smoother, and slower to render."),
+    fdn_filter_order: () => t("How closely the tail follows each material's decay at every pitch. Higher is closer and slower."),
+    late_field_order: () => t("How many bounces are counted when setting the tail's level. Keep the default unless you are testing it."),
+    late_pose_spacing_m: () => t("For a moving source, a new tail is calculated each time it travels this far, and neighbouring tails are blended. Smaller is more accurate and slower."),
+    late_pose_turn_deg: () => t("Likewise for turning: a new tail is calculated each time the source turns this much."),
+    preview: () => t("Live preview plays the scene at once in this browser, following the motion with distance, direction and obstacles. It leaves out echoes, reverberation, microphone electronics and the model, so use it to check the movement and render to hear the real result. Loop preview repeats it; A · Dry plays the clips as recorded and B · Spatial adds distance, direction and obstacles."),
+    policy: () => t("Which speech counts as wanted when the output is scored. Target talkers: only the voices whose role is Target. All speech: every talker, as noise-removal models are judged. Near region: the talkers inside the near radius, as voice-isolation models are judged. Switching re-scores the same render."),
+    sweep: () => t("Each cell is this scene with one value from its column and one from its row: it is rendered, run through the model and scored once. Output SI-SDR shows how closely each cell's output matches the reference; Improvement shows how much the model improved on the microphone, green where it helped and red where it hurt. Shading compares cells within this map only."),
+    analysisView: () => t("Paths and impulse response: each route the sound takes from the selected source to the microphone at the playhead, and how the sound dies away. Acoustic heatmap: how loud, clear or blocked the source would be across the room, on a grid."),
+    frequency: () => t("The pitch used for the direction outlines and the heatmap. The response curves and the decay figures cover all pitches."),
+    siSdrOutput: () => t("How closely the output matches the clean reference, ignoring overall loudness. At 0 dB, what differs from the reference (noise, other voices, distortion) is as strong as what matches; every 10 dB more makes it ten times weaker."),
+    siSdrMicrophone: () => t("The same match for the microphone signal before the model: the starting point the model has to improve on."),
+    change: () => t("How much the model improved the match: the output's score minus the microphone's. Above 0 the model helped; below 0 it made things worse."),
+    stoi: () => t("Predicts how much of the speech a listener could make out, from 0 to 1. It judges intelligibility, not how pleasant the sound is."),
+    pesq: () => t("Predicts the score listeners would give the sound quality on the usual 1 to 5 opinion scale; this wideband version tops out at 4.64."),
+    outputLevel: () => t("There is no speech to keep against this reference, so what counts is how quiet the output is. 0 dBFS is the loudest a recording can hold; −60 dBFS is very quiet."),
+    levels: () => t("How loud each source arrives at the microphone, averaged over the whole scene, in dBFS (0 is the loudest a recording can hold). Speech to noise compares all talkers with all noise; Target to other talkers compares the target talkers with the rest. Pauses count, so a talker who speaks half the time reads about 3 dB lower than while talking."),
+    rtf: () => t("Real-time factor: processing time divided by the length of the audio. Below 1 is faster than real time: 0.1 means 10 s of audio take 1 s. Setup and downloads are not counted."),
+    sdkDelay: () => t("How far ai-coustics' output lags behind its input. Playback and scoring make up for it."),
+  };
+  // Where a score sits: its range, the ticks to read it by and the better end.
+  const SCALES = {
+    siSdr: () => ({ min: -10, max: 30, ticks: [-10, 0, 10, 20, 30], unit: "dB", digits: 2 }),
+    change: () => ({ min: -20, max: 20, ticks: [-20, -10, 0, 10, 20], unit: "dB", digits: 2, signed: true, better: "higher" }),
+    stoi: () => ({ min: 0, max: 1, ticks: [0, 0.25, 0.5, 0.75, 1], digits: 3, better: "higher" }),
+    pesq: () => ({ min: 1, max: 4.64, ticks: [[1, t("bad")], [2, t("poor")], [3, t("fair")], [4, t("good")], 4.64], digits: 2, better: "higher" }),
+    level: () => ({ min: -90, max: 0, ticks: [-90, -60, -30, 0], unit: "dBFS", digits: 1, better: "lower" }),
+  };
+  // Tips in the page's own markup, and the label each explains.
+  const SLOT_NAMES = {
+    preview: () => t("Live preview"), policy: () => t("Score against"), sweep: () => t("Limit map"),
+    analysisView: () => t("Analysis view"), frequency: () => t("Frequency · Hz"),
+  };
+  const helpTip = (key, name, scale = null, id = key) => window.PureSoundHelpTip.tip(HELP[key](), { name, key: id, scale });
+  const labelled = (label, key, scale = null, id = key) => window.PureSoundHelpTip.labelled(label, HELP[key](), { name: label, key: id, scale });
   const PHASES = {
     preparing: () => t("Preparing"),
     geometry: () => t("Tracing paths"),
@@ -95,6 +207,7 @@
   // Beside a result it is drawn low, so the player fits under it.
   const PLAN = { minWidth: 340, maxWidth: 820, aspect: 0.69, compact: 330, pad: 34, labelWidth: 420 };
   const OBSTACLES = 8;
+  const OBSTACLE_HELP = { z_min: "obstacleHeight", absorption: "absorption", scattering: "scattering", transmission: "transmission" };
   const OPENING_COLOR = "#a78ad7";
 
   const state = {
@@ -184,6 +297,7 @@
       syncHistory();
       applyDefaultPolicy();
       wire();
+      renderHelpSlots();
       renderSettings();
       renderPolicies();
       renderMap();
@@ -524,51 +638,45 @@
     host.innerHTML = `<fieldset class="world-settings-form" id="world-settings-form">
       <section class="inspector-section">
         <p class="eyebrow">${esc(t("Scene"))}</p>
-        <div class="field"><label for="world-preset">${esc(t("Starting point"))}</label>
+        <div class="field">${fieldHead("world-preset", t("Starting point"), "preset")}
           <select class="control" id="world-preset" data-inspector-focus>${presets.join("")}</select>
           <small>${esc(presetText ? presetText[1] : t("Loaded from a file."))}</small></div>
         <div class="world-grid-2">
-          ${numberField("world-duration", t("Length · s"), scene.duration_s, { min: 1, max: limits.duration_s, step: 0.5, attrs: 'data-scene="duration"' })}
-          <label class="field"><span class="field-name">${esc(t("Seed"))}</span><span class="world-seed"><input class="control" id="world-seed" type="number" min="0" max="4294967295" step="1" value="${esc(scene.seed)}" data-scene="seed" /><button class="button button-icon" type="button" data-action="roll-seed" title="${esc(t("Another seed"))}" aria-label="${esc(t("Another seed"))}">⚄</button></span></label>
+          ${numberField("world-duration", t("Length · s"), scene.duration_s, { min: 1, max: limits.duration_s, step: 0.5, attrs: 'data-scene="duration"', help: "duration" })}
+          <div class="field">${fieldHead("world-seed", t("Seed"), "seed")}<span class="world-seed"><input class="control" id="world-seed" type="number" min="0" max="4294967295" step="1" value="${esc(scene.seed)}" data-scene="seed" /><button class="button button-icon" type="button" data-action="roll-seed" title="${esc(t("Another seed"))}" aria-label="${esc(t("Another seed"))}">⚄</button></span></div>
         </div>
-        <small class="field-hint">${esc(t("The seed draws the room's materials and its reverberant tail."))}</small>
-        <div class="field"><label for="world-reference">${esc(t("Reference"))}</label>
+        <div class="field">${fieldHead("world-reference", t("Reference"), "reference")}
           <select class="control" id="world-reference" data-scene="reference">${limits.reference_rir.map((name) => `<option value="${esc(name)}"${name === scene.reference_rir ? " selected" : ""}>${esc(REFERENCES[name]?.()[0] || name)}</option>`).join("")}</select>
           <small>${esc(t("What the scores compare the output with: {description}.", { description: REFERENCES[scene.reference_rir]?.()[1] || scene.reference_rir }))}</small></div>
       </section>
       <section class="inspector-section">
         <p class="eyebrow">${esc(t("Room"))}</p>
-        <div class="field"><label for="world-material">${esc(t("Room type"))}</label>
-          <select class="control" id="world-material" data-scene="material">${state.overview.materials.map((name) => `<option value="${esc(name)}"${name === room.room_type ? " selected" : ""}>${esc(MATERIALS[name]?.() || name)}</option>`).join("")}</select>
-          <small>${esc(t("Wall, floor and ceiling materials typical of this room."))}</small></div>
+        <div class="field">${fieldHead("world-material", t("Room type"), "roomType")}
+          <select class="control" id="world-material" data-scene="material">${state.overview.materials.map((name) => `<option value="${esc(name)}"${name === room.room_type ? " selected" : ""}>${esc(MATERIALS[name]?.() || name)}</option>`).join("")}</select></div>
         <div class="world-rt60" id="world-rt60">${rt60Table()}</div>
         <p class="world-subhead">${esc(t("Size · m"))}</p>
         <div class="world-grid-3">${[t("Width"), t("Depth"), t("Height")].map((name, axis) => numberField(`world-dim-${axis}`, name, dims[axis], { min: 1.5, max: 30, step: 0.1, attrs: `data-scene="dim" data-axis="${axis}"` })).join("")}</div>
-        <p class="world-subhead">${esc(t("Microphone · m"))}</p>
+        <p class="world-subhead">${esc(t("Microphone · m"))}${helpTip("micPosition", t("Microphone · m"))}</p>
         <div class="world-grid-3">${["X", "Y", "Z"].map((name, axis) => numberField(`world-mic-${axis}`, name, mic[axis], { min: 0.05, max: dims[axis] - 0.05, step: 0.1, attrs: `data-scene="mic" data-axis="${axis}"` })).join("")}</div>
         ${receiverPathSettings(open)}
-        ${numberField("world-radius", t("Near radius · m"), scene.near_radius_m, { min: limits.near_radius_m[0], max: limits.near_radius_m[1], step: 0.1, attrs: 'data-scene="radius"', hint: t("Talkers closer than this count for the near-region reference.") })}
+        ${numberField("world-radius", t("Near radius · m"), scene.near_radius_m, { min: limits.near_radius_m[0], max: limits.near_radius_m[1], step: 0.1, attrs: 'data-scene="radius"', help: "nearRadius" })}
       </section>
       <section class="inspector-section">
         <p class="eyebrow">${esc(t("Acoustic simulation"))}</p>
-        ${selectField("world-renderer", t("Room renderer"), scene.rir_algorithm || "legacy", [["legacy", t("Legacy")], ["v2", "V2"]], 'data-scene="renderer"')}
-        ${scene.rir_algorithm === "v2" ? `<small class="field-hint">${esc(t("V2 uses material-aware moving paths and a multiband reverberant tail."))}</small>
-          ${selectField("world-quality", t("Render quality"), qualityName(), [["standard", t("Standard quality")], ["reference", t("Reference quality")], ["custom", t("Custom")]], 'data-scene="quality"')}
-          <small class="field-hint">${esc(t("Reference uses denser sampling and longer filters. Live preview is approximate and never scored."))}</small>
-          <label class="toggle-row"><input type="checkbox" data-scene="spatial-monitor"${state.spatialMonitor ? " checked" : ""} /><span class="toggle-ui"></span><span>${esc(t("Render spatial monitoring tracks"))}</span></label>
-          <small class="field-hint">${esc(t("Adds stereo headphones and four first-order Ambisonics tracks to scene renders. Uses an analytic decoder. Model input and scores stay the same."))}</small>
-          <details class="world-v2-group" data-v2-group="advanced"${open.has("advanced") ? " open" : ""}><summary>${esc(t("Advanced renderer settings"))}</summary><div>${v2Settings(open)}</div></details>` : ""}
+        ${selectField("world-renderer", t("Room renderer"), scene.rir_algorithm || "legacy", [["legacy", t("Legacy")], ["v2", "V2"]], 'data-scene="renderer"', "renderer")}
+        ${scene.rir_algorithm === "v2" ? `${selectField("world-quality", t("Render quality"), qualityName(), [["standard", t("Standard quality")], ["reference", t("Reference quality")], ["custom", t("Custom")]], 'data-scene="quality"', "quality")}
+          ${toggleRow(t("Also render headphone and surround tracks"), 'data-scene="spatial-monitor"', state.spatialMonitor, "spatial")}
+          <details class="world-v2-group" data-v2-group="advanced"${open.has("advanced") ? " open" : ""}><summary>${esc(t("Advanced renderer settings"))}</summary><div><small class="field-hint">${esc(t("The defaults suit most scenes; each setting's ? says what it does."))}</small>${v2Settings(open)}</div></details>` : ""}
       </section>
       <section class="inspector-section">
         <p class="eyebrow">${esc(t("Model"))}</p>
-        <div class="field"><label for="world-model">${esc(t("Enhancement model"))}</label>
-          <select class="control" id="world-model" data-scene="model"><option value="">${esc(t("None · room only"))}</option>${state.models.map((model) => `<option value="${esc(model.id)}"${model.id === state.model ? " selected" : ""}>${esc(model.display_name || model.id)}</option>`).join("")}</select>
-          <small>${esc(t("Runs on the server after the room is rendered. Without one, scores describe the microphone."))}</small></div>
+        <div class="field">${fieldHead("world-model", t("Enhancement model"), "model")}
+          <select class="control" id="world-model" data-scene="model"><option value="">${esc(t("None · room only"))}</option>${state.models.map((model) => `<option value="${esc(model.id)}"${model.id === state.model ? " selected" : ""}>${esc(model.display_name || model.id)}</option>`).join("")}</select></div>
       </section>
       ${aicousticsSettings()}
       <section class="inspector-section">
         <div class="world-section-head"><p class="eyebrow">${esc(t("Sources"))}</p>
-          <label class="world-inline-toggle"><input type="checkbox" data-action="toggle-heights"${state.heights ? " checked" : ""} /> ${esc(t("Height and pitch"))}</label></div>
+          <span class="world-inline-toggle-line"><label class="world-inline-toggle"><input type="checkbox" data-action="toggle-heights"${state.heights ? " checked" : ""} /> ${esc(t("Height and pitch"))}</label>${helpTip("heights", t("Height and pitch"))}</span></div>
         ${scene.sources.map((source, s) => (s === state.selected.source ? sourceFieldset(source, s) : sourceSummary(source, s))).join("")}
         ${addSourceRow()}
       </section>
@@ -604,19 +712,28 @@
   function rt60Table() {
     const bands = Object.entries(state.scene.room.predicted_octave_rt60_s || {}).filter(([hz]) => Number(hz) <= 4000);
     if (!bands.length) return "";
-    return `<table><caption>${esc(t("Predicted RT60 · s"))}</caption>
+    return `<table><caption>${esc(t("Reverberation time (RT60) · s"))}${helpTip("rt60", t("Reverberation time (RT60) · s"))}</caption>
       <thead><tr>${bands.map(([hz]) => `<th scope="col">${Number(hz) >= 1000 ? `${Number(hz) / 1000}k` : esc(hz)}</th>`).join("")}<th scope="col">Hz</th></tr></thead>
-      <tbody><tr>${bands.map(([, seconds]) => `<td>${fixed(seconds)}</td>`).join("")}<td></td></tr></tbody></table>
-      <small class="field-hint">${esc(t("Sabine estimate from the wall, floor and ceiling materials; obstacles and air absorption are not counted."))}</small>`;
+      <tbody><tr>${bands.map(([, seconds]) => `<td>${fixed(seconds)}</td>`).join("")}<td></td></tr></tbody></table>`;
   }
 
-  function numberField(id, label, value, { min, max, step, attrs = "", hint = "" }) {
-    return `<label class="field"><span class="field-name">${esc(label)}</span><input class="control" id="${esc(id)}" type="number" value="${esc(round(value))}" min="${esc(min)}" max="${esc(max)}" step="${esc(step)}" ${attrs} />${hint ? `<small>${esc(hint)}</small>` : ""}</label>`;
+  // A control's label, with a help tip beside it; the tip stays outside the label.
+  function fieldHead(id, label, help = "") {
+    return `<div class="field-head"><label class="field-name" for="${esc(id)}">${esc(label)}</label>${help ? helpTip(help, label) : ""}</div>`;
   }
 
-  function selectField(id, label, current, options, attrs) {
-    return `<label class="field"><span class="field-name">${esc(label)}</span><select class="control" id="${esc(id)}" ${attrs}>${options.map(([value, name]) =>
-      `<option value="${esc(value)}"${String(current) === String(value) ? " selected" : ""}>${esc(name)}</option>`).join("")}</select></label>`;
+  function numberField(id, label, value, { min, max, step, attrs = "", help = "" }) {
+    return `<div class="field">${fieldHead(id, label, help)}<input class="control" id="${esc(id)}" type="number" value="${esc(round(value))}" min="${esc(min)}" max="${esc(max)}" step="${esc(step)}" ${attrs} /></div>`;
+  }
+
+  function selectField(id, label, current, options, attrs, help = "") {
+    return `<div class="field">${fieldHead(id, label, help)}<select class="control" id="${esc(id)}" ${attrs}>${options.map(([value, name]) =>
+      `<option value="${esc(value)}"${String(current) === String(value) ? " selected" : ""}>${esc(name)}</option>`).join("")}</select></div>`;
+  }
+
+  function toggleRow(label, attrs, checked, help = "") {
+    const row = `<label class="toggle-row"><input type="checkbox" ${attrs}${checked ? " checked" : ""} /><span class="toggle-ui"></span><span>${esc(label)}</span></label>`;
+    return help ? `<div class="toggle-line">${row}${helpTip(help, label)}</div>` : row;
   }
 
   const DIRECTIVITY_LABELS = {
@@ -628,7 +745,7 @@
   const calculatedSpeed = (env) => 331.3 + 0.606 * env.temperature_c + 0.0124 * env.relative_humidity_percent;
   const customSpeed = (env) => env.sound_speed_m_s != null && Math.abs(env.sound_speed_m_s - calculatedSpeed(env)) > 1e-6;
 
-  function deviceControls(scene, toggle) {
+  function deviceControls(scene) {
     const presets = state.limits.device_presets;
     if (!presets) return "";
     const device = { ...presets.ideal, ...scene.device };
@@ -649,11 +766,11 @@
     ];
     const names = [["ideal", t("Ideal")], ["smartphone", t("Smartphone")], ["laptop", t("Laptop")], ["headset", t("Headset")], ["conference", t("Conference microphone")]];
     if (!preset) names.unshift(["custom", t("Custom")]);
-    return `${selectField("world-mic-device", t("Device preset"), preset || "custom", names, 'data-electronics="preset"')}
-      <small class="field-hint">${esc(t("Illustrative settings. Zero disables a cutoff. Clear optional fields to disable them."))}</small>
-      ${toggle(t("Automatic gain control"), 'data-electronics="agc"', device.agc)}
+    return `${selectField("world-mic-device", t("Device preset"), preset || "custom", names, 'data-electronics="preset"', "devicePreset")}
+      <small class="field-hint">${esc(t("0 turns a filter off. Leave an optional field empty to leave that stage out."))}</small>
+      ${toggleRow(t("Automatic gain control"), 'data-electronics="agc"', device.agc, "agc")}
       <div class="world-grid-2">${fields.map(([key, label, min, max]) =>
-        `<label class="field"><span class="field-name">${esc(label)}</span><input type="number" class="control" data-electronics="${key}" min="${min}" max="${max}" step="${key === "quantization_bits" ? 1 : "any"}" value="${esc(device[key] ?? "")}" ${presets.ideal[key] == null ? `placeholder="${esc(t("Optional"))}"` : "required"} /></label>`
+        `<div class="field">${fieldHead(`world-device-${key}`, label, key)}<input type="number" class="control" id="world-device-${key}" data-electronics="${key}" min="${min}" max="${max}" step="${key === "quantization_bits" ? 1 : "any"}" value="${esc(device[key] ?? "")}" ${presets.ideal[key] == null ? `placeholder="${esc(t("Optional"))}"` : "required"} /></div>`
       ).join("")}</div>`;
   }
 
@@ -667,50 +784,46 @@
     const group = (id, label, body) => `<details class="world-v2-group" data-v2-group="${id}"${open.has(id) ? " open" : ""}><summary>${esc(label)}</summary><div>${body}</div></details>`;
     const knob = (name, key) => {
       const [min, max, step] = spec.ranges[key];
-      return numberField(`world-v2-${key}`, name, settings[key], { min, max, step, attrs: `data-render-field="${key}"` });
+      return numberField(`world-v2-${key}`, name, settings[key], { min, max, step, attrs: `data-render-field="${key}"`, help: key });
     };
-    const option = (name, key) => selectField(`world-v2-${key}`, name, settings[key], spec.choices[key].map((value) => [value, value]), `data-render-field="${key}"`);
-    const toggle = (label, attrs, checked) => `<label class="toggle-row"><input type="checkbox" ${attrs}${checked ? " checked" : ""} /><span class="toggle-ui"></span><span>${esc(label)}</span></label>`;
-    const envNumber = (name, key, min, max, step) => numberField(`world-env-${key}`, name, env[key], { min, max, step, attrs: `data-world-env="${key}"` });
-    const micField = (name, key, value, min, max) => numberField(`world-mic-${key}`, name, value, { min, max, step: 1, attrs: `data-world-mic="${key}"` });
+    const option = (name, key) => selectField(`world-v2-${key}`, name, settings[key], spec.choices[key].map((value) => [value, value]), `data-render-field="${key}"`, key);
+    const envNumber = (name, key, min, max, step, help = "") => numberField(`world-env-${key}`, name, env[key], { min, max, step, attrs: `data-world-env="${key}"`, help });
+    const micField = (name, key, value, min, max, help) => numberField(`world-mic-${key}`, name, value, { min, max, step: 1, attrs: `data-world-mic="${key}"`, help });
     return `${group("environment", t("Air and microphone"), `
         <div class="world-grid-2">
-          ${envNumber(t("Temperature · °C"), "temperature_c", -50, 60, 0.5)}
+          ${envNumber(t("Temperature · °C"), "temperature_c", -50, 60, 0.5, "air")}
           ${envNumber(t("Relative humidity · %"), "relative_humidity_percent", 0, 100, 1)}
           ${envNumber(t("Air pressure · Pa"), "pressure_pa", 20000, 120000, "any")}
-          <label class="field"><span class="field-name">${esc(t("Sound speed · m/s"))}</span>
+          <div class="field">${fieldHead("world-env-sound_speed_m_s", t("Sound speed · m/s"), "soundSpeed")}
             <input class="control" id="world-env-sound_speed_m_s" data-world-env="sound_speed_m_s" type="number" min="250" max="400" step="any" value="${customSpeed(env) ? esc(round(env.sound_speed_m_s)) : ""}" placeholder="${esc(round(calculatedSpeed(env), 1))}" />
-            <small>${esc(t("Leave blank to derive speed from the air settings."))}</small></label>
-          ${selectField("world-mic-pattern", t("Microphone directivity"), mic.directivity_id, directivityOptions(spec.mic_directivities), 'data-world-mic="directivity_id"')}
-          ${micField(t("Microphone calibration · dB"), "calibration_gain_db", mic.calibration_gain_db, -24, 24)}
-          ${micField(t("Microphone yaw · °"), "yaw", mic.pose.orientation_ypr_deg[0], -180, 180)}
-          ${micField(t("Microphone pitch · °"), "pitch", mic.pose.orientation_ypr_deg[1], -90, 90)}
+          </div>
+          ${selectField("world-mic-pattern", t("Microphone directivity"), mic.directivity_id, directivityOptions(spec.mic_directivities), 'data-world-mic="directivity_id"', "micDirectivity")}
+          ${micField(t("Microphone calibration · dB"), "calibration_gain_db", mic.calibration_gain_db, -24, 24, "micCalibration")}
+          ${micField(t("Microphone yaw · °"), "yaw", mic.pose.orientation_ypr_deg[0], -180, 180, "micYaw")}
+          ${micField(t("Microphone pitch · °"), "pitch", mic.pose.orientation_ypr_deg[1], -90, 90, "micPitch")}
         </div>`)}
-      ${group("electronics", t("Microphone electronics"), deviceControls(scene, toggle))}
+      ${group("electronics", t("Microphone electronics"), deviceControls(scene))}
       ${group("surfaces", t("Surface materials"), surfaceSettings(room))}
       ${group("propagation", t("Propagation and reflections"), `
         <div class="world-grid-2">
-          ${numberField("world-reflection-order", t("Reflection order"), scene.max_order, { min: 0, max: state.limits.reflection_order, step: 1, attrs: 'data-scene="reflection-order"' })}
-          ${selectField("world-occlusion", t("Obstacle acoustics"), settings.occlusion, [["fresnel_kirchhoff", t("Fresnel diffraction")], ["visibility", t("Hard blocking")], ["interactions", t("Object reflections and diffraction")], ["prism", t("Multi-edge prism diffraction")], ["none", t("Ignore path blocking")]], 'data-render-field="occlusion"')}
+          ${numberField("world-reflection-order", t("Reflection order"), scene.max_order, { min: 0, max: state.limits.reflection_order, step: 1, attrs: 'data-scene="reflection-order"', help: "reflectionOrder" })}
+          ${selectField("world-occlusion", t("Obstacle acoustics"), settings.occlusion, [["fresnel_kirchhoff", t("Fresnel diffraction")], ["visibility", t("Hard blocking")], ["interactions", t("Object reflections and diffraction")], ["prism", t("Multi-edge prism diffraction")], ["none", t("Ignore path blocking")]], 'data-render-field="occlusion"', "occlusion")}
           ${knob(t("Geometry step · ms"), "geometry_step_ms")}
           ${knob(t("Path-filter step · ms"), "path_filter_step_ms")}
           ${knob(t("Boundary filter tail · ms"), "boundary_tail_ms")}
           ${knob(t("Admittance reference · Hz"), "admittance_reference_hz")}
           ${option(t("Air filter taps"), "air_filter_taps")}
         </div>
-        ${toggle(t("Prune high-order paths after the early fade"), 'data-render-field="prune_early_paths"', settings.prune_early_paths)}
-        <small class="field-hint">${esc(t("Applies above order two with late reverberation. Higher orders increase CPU and memory use."))}</small>
-        ${toggle(t("Adapt sampling to motion and occlusion"), 'data-render-field="adaptive_sampling"', settings.adaptive_sampling)}
-        ${toggle(t("Apply air absorption"), 'data-render-field="air_absorption"', settings.air_absorption)}`)}
+        ${toggleRow(t("Prune high-order paths after the early fade"), 'data-render-field="prune_early_paths"', settings.prune_early_paths, "prune")}
+        ${toggleRow(t("Adapt sampling to motion and occlusion"), 'data-render-field="adaptive_sampling"', settings.adaptive_sampling, "adaptive")}
+        ${toggleRow(t("Apply air absorption"), 'data-render-field="air_absorption"', settings.air_absorption, "airAbsorption")}`)}
       ${group("tail", t("Reverberant tail"), `
-        ${toggle(t("Render late reverberation"), 'data-scene="late-reverb"', scene.late_reverb)}
-        ${toggle(t("Hybrid RIR with moving low-frequency modes"), 'data-render-field="hybrid_modal"', settings.hybrid_modal)}
-        <small class="field-hint">${esc(t("Requires late reverberation. A higher mode limit increases render time."))}</small>
+        ${toggleRow(t("Render late reverberation"), 'data-scene="late-reverb"', scene.late_reverb, "lateReverb")}
+        ${toggleRow(t("Hybrid RIR with moving low-frequency modes"), 'data-render-field="hybrid_modal"', settings.hybrid_modal, "hybridModal")}
         <div class="world-grid-2">${knob(t("Modal crossover · Hz"), "modal_crossover_hz")}${knob(t("Maximum modes"), "modal_limit")}</div>
-        ${toggle(t("Compensate late energy by frequency band"), 'data-render-field="band_energy_compensation"', settings.band_energy_compensation)}
-        ${toggle(t("Spatially correlated reverberation"), 'data-render-field="spatial_late_correlation"', settings.spatial_late_correlation)}
-        ${toggle(t("Directional decay and wall scattering"), 'data-render-field="directional_decay"', settings.directional_decay)}
-        <small class="field-hint">${esc(t("Directional decay uses each source’s starting position."))}</small>
+        ${toggleRow(t("Compensate late energy by frequency band"), 'data-render-field="band_energy_compensation"', settings.band_energy_compensation, "bandEnergy")}
+        ${toggleRow(t("Spatially correlated reverberation"), 'data-render-field="spatial_late_correlation"', settings.spatial_late_correlation, "spatialCorrelation")}
+        ${toggleRow(t("Directional decay and wall scattering"), 'data-render-field="directional_decay"', settings.directional_decay, "directionalDecay")}
         <div class="world-grid-2">
           ${knob(t("Mixing time · ms"), "mixing_time_ms")}${knob(t("Crossfade · ms"), "transition_ms")}
           ${option(t("FDN delay lines"), "fdn_delay_lines")}${option(t("FDN filter order"), "fdn_filter_order")}
@@ -729,11 +842,11 @@
     const material = room.materials[face.material_id];
     const spectrum = material[state.materialProperty];
     const materials = Object.entries(room.materials).map(([id, item]) => [id, item.name]);
-    return `${selectField("world-surface", t("Wall, floor, ceiling or patch"), state.surfaceChoice, choices, 'data-world-surface="selection"')}
+    return `${selectField("world-surface", t("Wall, floor, ceiling or patch"), state.surfaceChoice, choices, 'data-world-surface="selection"', "surface")}
       ${selectField("world-surface-material", t("Assigned material"), face.material_id, materials, 'data-world-surface="material"')}
       ${patch === undefined ? "" : numberField("world-surface-fraction", t("Patch area fraction"), face.area_fraction,
-        { min: 0, max: 0.99, step: 0.01, attrs: 'data-world-surface="fraction"' })}
-      ${selectField("world-spectrum", t("Material spectrum"), state.materialProperty, acousticProperties(), 'data-world-surface="property"')}
+        { min: 0, max: 0.99, step: 0.01, attrs: 'data-world-surface="fraction"', help: "patchFraction" })}
+      ${selectField("world-spectrum", t("Material spectrum"), state.materialProperty, acousticProperties(), 'data-world-surface="property"', "spectrum")}
       <small class="field-hint">${esc(t("Spectrum changes apply to every surface using this material."))}</small>
       <div class="world-grid-3">${spectrum.values.map((value, band) =>
         numberField(`world-band-${band}`, `${spectrum.center_frequencies_hz[band]} Hz`, value,
@@ -755,10 +868,10 @@
       ...(spectral ? [] : acousticProperties().map(([key, label]) => [key, label, item[key], 1]))];
     return `${selectField("world-obstacle", t("Obstacle"), state.obstacleIndex, room.objects.map((entry, index) => [index, entry.object_id]), 'data-world-obstacle="selection"')}
       ${state.scene.rir_algorithm === "v2" ? selectField("world-screen-material", t("Obstacle material spectrum"),
-        spectral ? item.material_id : "", [["", t("Use broadband coefficients")], ...materials], 'data-world-obstacle="spectrum"') : ""}
-      ${spectral ? `<small class="field-hint">${esc(t("The assigned material controls transmission by frequency. Absorption plus transmission cannot exceed one."))}</small>` : ""}
+        spectral ? item.material_id : "", [["", t("Use broadband coefficients")], ...materials], 'data-world-obstacle="spectrum"', "obstacleSpectrum") : ""}
+      ${spectral ? `<small class="field-hint">${esc(t("The material sets how much sound passes through at each pitch. Its absorption and transmission together can be at most 1."))}</small>` : ""}
       <div class="world-grid-2">${fields.map(([key, label, value, max]) => numberField(`world-obstacle-${key}`, label, value,
-        { min: key === "width" || key === "depth" ? 0.05 : 0, max, step: "any", attrs: `data-world-obstacle="${key}"` })).join("")}</div>${actions}
+        { min: key === "width" || key === "depth" ? 0.05 : 0, max, step: "any", attrs: `data-world-obstacle="${key}"`, help: OBSTACLE_HELP[key] })).join("")}</div>${actions}
       ${openingSettings(state.scene, item.object_id, open)}`;
   }
 
@@ -768,7 +881,7 @@
     if (!keys.length && scene.rir_algorithm !== "v2") return "";
     const time = t("Time · s"), openness = t("Opening · %");
     return `<details class="world-v2-group" data-v2-group="openings"${open.has("openings") ? " open" : ""}><summary id="world-opening-settings">${esc(t("Vertical opening"))}</summary><div>
-      <small class="field-hint">${esc(t("At 0% the panel is closed. At 100% it clears the opening. Between keyframes the bottom edge moves linearly."))}</small>
+      <small class="field-hint">${esc(t("0% is closed and 100% fully open; between keyframes the bottom edge moves steadily."))}</small>
       ${enabled ? "" : `<small class="field-hint">${esc(t("Opening keyframes require V2 with obstacle acoustics enabled."))}</small>`}
       ${keys.length ? `<div class="world-keys-wrap"><table class="world-keys"><thead><tr><th>#</th><th>${esc(time)}</th><th>${esc(openness)}</th><th>${esc(t("Delete"))}</th></tr></thead><tbody>
         ${keys.map((key, k) => `<tr data-opening-row="${k}"><td><button type="button" class="world-key-index" data-action="seek-opening" data-opening-index="${k}" aria-label="${esc(t("Go to opening keyframe {n}", { n: k + 1 }))}">${k + 1}</button></td>
@@ -785,13 +898,12 @@
     const cap = state.overview.aicoustics;
     return `<section class="inspector-section world-aicoustics">
       <p class="eyebrow">ai-coustics</p>
-      <label class="toggle-row"><input type="checkbox" data-aicoustics="enabled"${config.enabled ? " checked" : ""}${cap?.available ? "" : " disabled"} /><span class="toggle-ui"></span><span>${esc(t("Compare with ai-coustics"))}</span></label>
+      ${toggleRow(t("Compare with ai-coustics"), `data-aicoustics="enabled"${cap?.available ? "" : " disabled"}`, config.enabled, "aicoustics")}
       ${cap?.available ? "" : `<small class="field-hint">${esc(t("Install aic-sdk==3.3.0 on the server to enable comparison."))}</small>`}
       <div${config.enabled ? "" : " hidden"}>
         <label class="field"><span>${esc(t("ai-coustics SDK key"))}</span><input class="control" type="password" data-aicoustics="key" value="${esc(config.key)}" autocomplete="off" spellcheck="false" /></label>
-        <label class="field"><span>${esc(t("ai-coustics model"))}</span><select class="control" data-aicoustics="model">${(cap?.models || []).map((model) => `<option value="${esc(model.id)}"${model.id === config.model_id ? " selected" : ""}>${esc(model.label)}</option>`).join("")}</select></label>
-        <small class="field-hint">${esc(t("Voice Focus isolates a primary speaker. Multi Speaker keeps speech from multiple speakers."))}</small>
-        <label class="field"><span>${esc(t("Enhancement strength"))} · <output data-aicoustics-level>${fixed(config.enhancement_level, 2)}</output></span><input class="range" type="range" min="0" max="1" step="0.05" value="${config.enhancement_level}" data-aicoustics="level" /></label>
+        <div class="field">${fieldHead("world-aic-model", t("ai-coustics model"), "aicModel")}<select class="control" id="world-aic-model" data-aicoustics="model">${(cap?.models || []).map((model) => `<option value="${esc(model.id)}"${model.id === config.model_id ? " selected" : ""}>${esc(model.label)}</option>`).join("")}</select></div>
+        <div class="field"><div class="field-head"><label for="world-aic-level">${esc(t("Enhancement strength"))} · <output data-aicoustics-level>${fixed(config.enhancement_level, 2)}</output></label>${helpTip("aicStrength", t("Enhancement strength"))}</div><input class="range" id="world-aic-level" type="range" min="0" max="1" step="0.05" value="${config.enhancement_level}" data-aicoustics="level" /></div>
         <small class="field-hint">${esc(t("Uses the same scene input on this server. SDK licensing and usage reporting require network access. The key stays in this tab and the running job; it is excluded from saved scenes, history and exports."))}</small>
         <button type="button" class="link-button" data-aicoustics="forget">${esc(t("Forget ai-coustics key"))}</button>
       </div></section>`;
@@ -804,7 +916,7 @@
     const keys = M.receiverKeys(scene);
     const fields = KEY_FIELDS.filter(([, , , extra]) => state.heights || !extra);
     return `<details class="world-v2-group" data-v2-group="receiver-path"${open.has("receiver-path") ? " open" : ""}><summary>${esc(t("Microphone path"))}</summary><div>
-      <small class="field-hint">${esc(t("The microphone starts at its room pose and moves linearly between keyframes. The speed limit is 2 m/s."))}</small>
+      <small class="field-hint">${esc(t("The microphone starts where the room settings put it and moves in straight lines between keyframes, at most 2 m/s."))}</small>
       <div class="world-keys-wrap"><table class="world-keys"><thead><tr><th>#</th>${fields.map(([, label]) => `<th>${esc(label())}</th>`).join("")}<th>${esc(t("Delete"))}</th></tr></thead><tbody>
       ${keys.map((key, k) => {
         const values = { time: key.time_s, x: key.position_m[0], y: key.position_m[1], z: key.position_m[2], yaw: key.yaw_deg || 0, pitch: key.pitch_deg || 0 };
@@ -828,29 +940,28 @@
     const top = speeds.length ? Math.max(...speeds) : 0;
     const roles = state.limits.roles.map((role) => `<button type="button" role="radio" aria-checked="${role === source.role}" data-action="set-role" data-source="${s}" data-role="${role}">${esc(ROLE_NAMES[role]())}</button>`).join("");
     const foot = still
-      ? `<span class="field-hint">${esc(t("Stays at one spot; drag it on the plan to move it."))}</span>`
-      : `<button class="button button-secondary button-small" type="button" data-action="add-key" data-source="${s}">${esc(t("Add keyframe at {time} s", { time: fixed(state.time) }))}</button><span class="field-hint">${esc(t("Top speed {speed} m/s", { speed: fixed(top, 1) }))}</span>`;
+      ? `<span class="field-hint">${esc(t("Stays at one spot; drag it on the plan to move it."))}${helpTip("keyframes", t("Keyframes"))}</span>`
+      : `<button class="button button-secondary button-small" type="button" data-action="add-key" data-source="${s}">${esc(t("Add keyframe at {time} s", { time: fixed(state.time) }))}</button><span class="field-hint">${esc(t("Top speed {speed} m/s", { speed: fixed(top, 1) }))}${helpTip("keyframes", t("Keyframes"))}</span>`;
     return `<fieldset class="world-source" style="--role:${roleColor(scene, s)}">
       <legend><i></i>${esc(source.source_id)}</legend>
       <div class="world-source-head">
-        <div class="segmented" role="radiogroup" aria-label="${esc(t("Role of {source}", { source: source.source_id }))}">${roles}</div>
+        <span class="world-role"><span class="segmented" role="radiogroup" aria-label="${esc(t("Role of {source}", { source: source.source_id }))}">${roles}</span>${helpTip("role", t("Role of {source}", { source: source.source_id }))}</span>
         <button class="button button-ghost button-icon button-small" type="button" data-action="remove-source" data-source="${s}" aria-label="${esc(t("Remove {source}", { source: source.source_id }))}" title="${esc(scene.sources.length > 1 ? t("Remove {source}", { source: source.source_id }) : t("A scene keeps at least one source."))}"${scene.sources.length > 1 ? "" : " disabled"}>×</button>
       </div>
-      <div class="field"><label for="world-asset-${s}">${esc(t("Audio"))}</label>
+      <div class="field">${fieldHead(`world-asset-${s}`, t("Audio"), "audio")}
         <select class="control" id="world-asset-${s}" data-source="${s}" data-field="asset">${samples}${uploadOption}</select>
         <label class="pipe-file"><input type="file" accept="audio/*,.wav,.flac" data-source="${s}" data-field="upload" /><span>${esc(t("Upload a clip instead…"))}</span></label></div>
       <div class="world-grid-2">
-        ${numberField(`world-gain-${s}`, t("Gain · dB"), source.gain_db, { min: state.limits.gain_db[0], max: state.limits.gain_db[1], step: 1, attrs: `data-source="${s}" data-field="gain"` })}
-        ${numberField(`world-start-${s}`, t("Starts at · s"), source.start_s, { min: 0, max: scene.duration_s, step: 0.1, attrs: `data-source="${s}" data-field="start"` })}
+        ${numberField(`world-gain-${s}`, t("Gain · dB"), source.gain_db, { min: state.limits.gain_db[0], max: state.limits.gain_db[1], step: 1, attrs: `data-source="${s}" data-field="gain"`, help: "gain" })}
+        ${numberField(`world-start-${s}`, t("Starts at · s"), source.start_s, { min: 0, max: scene.duration_s, step: 0.1, attrs: `data-source="${s}" data-field="start"`, help: "start" })}
       </div>
-      <div class="field"><label for="world-trajectory-${s}">${esc(t("Trajectory"))}</label>
+      <div class="field">${fieldHead(`world-trajectory-${s}`, t("Trajectory"), "trajectory")}
         <select class="control" id="world-trajectory-${s}" data-source="${s}" data-field="trajectory">
           ${[["linear", t("Linear")], ["cubic_hermite", t("Smooth start and stop")], ["minimum_jerk", t("Minimum jerk")]].map(([value, label]) => `<option value="${value}"${(source.trajectory || "linear") === value ? " selected" : ""}>${esc(label)}</option>`).join("")}
-        </select><small class="field-hint">${esc(t("Smooth trajectories stop at every keyframe. Minimum jerk also has zero acceleration there."))}</small></div>
+        </select></div>
       ${scene.rir_algorithm === "v2" ? sourceV2Settings(scene, source, s) : ""}
-      <label class="toggle-row"><input type="checkbox" data-source="${s}" data-field="repeat"${source.repeat ? " checked" : ""} /><span class="toggle-ui"></span><span>${esc(t(source.role === "noise" ? "Loop the clip" : "Repeat complete clips"))}</span></label>
-      ${source.role === "noise" ? "" : `<small class="field-hint">${esc(t("Speech plays whole clips only. Repeats stop before one would overrun the scene; the remaining time is quiet, with reverberation preserved."))}</small>`}
-      <label class="toggle-row"><input type="checkbox" data-source="${s}" data-field="still"${still ? " checked" : ""} /><span class="toggle-ui"></span><span>${esc(t("Stays still"))}</span></label>
+      ${toggleRow(t(source.role === "noise" ? "Loop the clip" : "Repeat complete clips"), `data-source="${s}" data-field="repeat"`, source.repeat, source.role === "noise" ? "loop" : "repeat")}
+      ${toggleRow(t("Stays still"), `data-source="${s}" data-field="still"`, still, "still")}
       <div class="world-keys-wrap"><table class="world-keys"><thead><tr><th scope="col">#</th>${fields.map(([, label]) => `<th scope="col" class="num">${esc(label())}</th>`).join("")}<th scope="col"><span class="visually-hidden">${esc(t("Delete"))}</span></th></tr></thead>
         <tbody>${source.keyframes.map((key, k) => keyRow(source, s, key, k, fields)).join("")}</tbody></table></div>
       <div class="world-key-foot">${foot}</div>
@@ -868,9 +979,9 @@
     const transducer = scene.room.sources.find((item) => item.transducer_id === source.source_id);
     return `<div class="world-grid-2">
       ${selectField(`world-source-pattern-${index}`, t("Source directivity"), transducer.directivity_id,
-        directivityOptions(state.limits.renderer.source_directivities), `data-source="${index}" data-field="directivity"`)}
+        directivityOptions(state.limits.renderer.source_directivities), `data-source="${index}" data-field="directivity"`, "sourceDirectivity")}
       ${numberField(`world-source-spl-${index}`, t("Source level at 1 m · dB SPL"), transducer.power_db_spl_at_1m,
-        { min: 30, max: 110, step: "any", attrs: `data-source="${index}" data-field="spl"` })}
+        { min: 30, max: 110, step: "any", attrs: `data-source="${index}" data-field="spl"`, help: "sourceSpl" })}
     </div>`;
   }
 
@@ -2419,14 +2530,18 @@
       const before = metrics.input?.si_sdr_db;
       const after = metrics.output.si_sdr_db;
       const change = Number.isFinite(after) && Number.isFinite(before) ? after - before : null;
-      stats.push(stat(t("SI-SDR · output"), `${fixed(after)} dB`));
-      if (modelRun) stats.push(stat(t("SI-SDR · microphone"), `${fixed(before)} dB`), stat(t("Change"), `${change > 0 ? "+" : ""}${fixed(change)} dB`, change > 0.5 ? "is-good" : change < -0.5 ? "is-bad" : ""));
-      stats.push(stat("STOI", fixed(metrics.output.stoi, 3)), stat("PESQ-WB", fixed(metrics.output.pesq_wb)));
+      stats.push(stat(t("Output match · SI-SDR"), `${fixed(after)} dB`, "", "siSdrOutput", { ...SCALES.siSdr(), better: "higher", value: after }));
+      if (modelRun) {
+        stats.push(stat(t("Microphone match · SI-SDR"), `${fixed(before)} dB`, "", "siSdrMicrophone", { ...SCALES.siSdr(), value: before }),
+          stat(t("Improvement"), `${change > 0 ? "+" : ""}${fixed(change)} dB`, change > 0.5 ? "is-good" : change < -0.5 ? "is-bad" : "", "change", { ...SCALES.change(), value: change }));
+      }
+      stats.push(stat(t("Intelligibility · STOI"), fixed(metrics.output.stoi, 3), "", "stoi", { ...SCALES.stoi(), value: metrics.output.stoi }),
+        stat(t("Sound quality · PESQ-WB"), fixed(metrics.output.pesq_wb), "", "pesq", { ...SCALES.pesq(), value: metrics.output.pesq_wb }));
     } else {
-      stats.push(stat(t("Reference"), t("silent")), stat(t("Output level"), `${fixed(report.output_rms_dbfs, 1)} dBFS`));
+      stats.push(stat(t("Reference"), t("silent")), stat(t("Output level"), `${fixed(report.output_rms_dbfs, 1)} dBFS`, "", "outputLevel", { ...SCALES.level(), value: report.output_rms_dbfs }));
       notes.push(SILENT[state.policy]());
     }
-    if (state.deviceNote) notes.push(t("This device's output differs from the server's by {difference} dB (energy of the difference against the output), at {rtf}× real time on {threads} threads.", state.deviceNote));
+    if (state.deviceNote) notes.push(t("On this device the output differs from the server's by {difference} dB (how loud the difference is next to the output; more negative is closer), at {rtf}× real time on {threads} threads.", state.deviceNote));
     $("#world-stats").innerHTML = stats.join("");
     $("#world-result-note").textContent = notes.join(" ");
     renderFailures(report, metrics);
@@ -2447,7 +2562,7 @@
     if (!rows.length) return;
     const note = document.createElement("p");
     note.className = "field-hint";
-    note.textContent = t("Review candidates for this reference. Residual sound can include other voices and reverberation.");
+    note.textContent = t("Moments worth a listen, found by comparing the output with the reference. What leaks through may be noise, other voices or reverberation. Select one to play it.");
     host.append(note);
     for (const event of rows) {
       const button = document.createElement("button");
@@ -2478,8 +2593,8 @@
     const sources = scene.sources.map((source, s) => `<span class="world-readout-item"><i style="background:${roleColor(scene, s)}"></i><strong>${esc(source.source_id)}</strong><span>${fixed(levels.sources_dbfs[source.source_id], 1)} dBFS</span></span>`);
     const ratios = [[t("Speech to noise"), levels.speech_to_noise_db], [t("Target to other talkers"), levels.target_to_interferer_db]]
       .filter(([, value]) => Number.isFinite(value)).map(([name, value]) => `<span class="world-readout-item"><strong>${esc(name)}</strong><span>${fixed(value, 1)} dB</span></span>`);
-    host.innerHTML = `<p class="world-policy-label">${esc(t("At the microphone · RMS over the whole render"))}</p><div class="world-readout">${sources.join("")}${ratios.join("")}</div>
-      <small class="field-hint">${esc(t("Pauses count here, so a talker who speaks half the time reads about 3 dB lower than while talking. The training recipes set levels while talking."))}</small>`;
+    const heading = t("Levels at the microphone · whole-scene average");
+    host.innerHTML = `<p class="world-policy-label">${labelled(heading, "levels")}</p><div class="world-readout">${sources.join("")}${ratios.join("")}</div>`;
   }
 
   function renderComparison() {
@@ -2500,13 +2615,20 @@
       const change = Number.isFinite(out?.si_sdr_db) && Number.isFinite(row.metrics?.input?.si_sdr_db) ? out.si_sdr_db - row.metrics.input.si_sdr_db : null;
       return `<tr><th scope="row">${esc(row.label)}</th><td>${fixed(out?.si_sdr_db)}</td><td>${fixed(change)}</td><td>${fixed(out?.stoi, 3)}</td><td>${fixed(out?.pesq_wb)}</td><td>${fixed(row.rtf, 3)}</td><td>${fixed(row.delay, 1)}</td></tr>`;
     }).join("");
-    host.innerHTML = `<p class="eyebrow">${esc(t("Same input · same reference"))}</p><div class="world-comparison-scroll"><table><caption>${esc(t("Score against"))} · ${esc(POLICIES[state.policy]()[0])}</caption><thead><tr><th>${esc(t("Model"))}</th><th>SI-SDR · dB</th><th>Δ · dB</th><th>STOI</th><th>PESQ-WB</th><th>RTF</th><th>${esc(t("SDK delay · ms"))}</th></tr></thead><tbody>${body}</tbody></table></div>
-      <p class="field-hint">${esc(t("SDK delay is compensated in playback and scoring. RTF measures processing calls, excluding setup and download. Silent references have no SI-SDR."))}</p>
+    host.innerHTML = `<p class="eyebrow">${esc(t("Same input · same reference"))}</p><div class="world-comparison-scroll"><table><caption>${esc(t("Score against"))} · ${esc(POLICIES[state.policy]()[0])}</caption><thead><tr><th>${esc(t("Model"))}</th>${[["SI-SDR · dB", "siSdrOutput"], [t("Improvement · dB"), "change"], ["STOI", "stoi"], ["PESQ-WB", "pesq"], ["RTF", "rtf"], [t("SDK delay · ms"), "sdkDelay"]].map(([name, key]) => `<th>${labelled(name, key, null, `comparison-${key}`)}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table></div>
       ${rows[0].metrics?.output ? "" : `<p class="field-hint">${esc(t("Silent reference · output level: PureSound {local} dBFS · ai-coustics {other} dBFS", { local: fixed(state.report.output_rms_dbfs, 1), other: fixed(comparison.output_rms_dbfs, 1) }))}</p>`}`;
   }
 
-  function stat(label, value, tone = "") {
-    return `<div class="stat ${tone}"><span>${esc(label)}</span><strong>${esc(value)}</strong></div>`;
+  function stat(label, value, tone = "", help = "", scale = null) {
+    return `<div class="stat ${tone}"><span>${help ? labelled(label, help, scale) : esc(label)}</span><strong>${esc(value)}</strong></div>`;
+  }
+
+  /* Tips in the page's own markup: filled here, so they follow the language. */
+  function renderHelpSlots() {
+    $$("[data-world-help]").forEach((slot, index) => {
+      const key = slot.dataset.worldHelp;
+      slot.innerHTML = helpTip(key, SLOT_NAMES[key](), null, `${key}-${index}`);
+    });
   }
 
   async function loadDeck() {
@@ -2560,12 +2682,12 @@
     if (metrics?.output) {
       const values = metrics.windows.map((window) => (modelRun ? window.improvement_db : window.input_si_sdr_db) ?? NaN);
       list.push(modelRun
-        ? { label: t("SI-SDR change"), hint: t("per 1 s window, −12 to +12 dB; shaded where the reference is silent"), values, hopSeconds: 0.5, offsetSeconds: 0.5, range: [-12, 12], gaps: true, color: TRACK_COLORS.windows }
-        : { label: t("SI-SDR · microphone"), hint: t("per 1 s window, −20 to +20 dB; shaded where the reference is silent"), values, hopSeconds: 0.5, offsetSeconds: 0.5, range: [-20, 20], gaps: true, color: TRACK_COLORS.windows });
+        ? { label: t("Improvement"), hint: t("per 1 s window, −12 to +12 dB; shaded where the reference is silent"), values, hopSeconds: 0.5, offsetSeconds: 0.5, range: [-12, 12], gaps: true, color: TRACK_COLORS.windows }
+        : { label: t("Microphone match · SI-SDR"), hint: t("per 1 s window, −20 to +20 dB; shaded where the reference is silent"), values, hopSeconds: 0.5, offsetSeconds: 0.5, range: [-20, 20], gaps: true, color: TRACK_COLORS.windows });
     }
     const comparison = report.comparisons?.aicoustics?.metrics?.[state.policy];
     if (comparison?.output) list.push({
-      label: "ai-coustics · SI-SDR change", hint: t("per 1 s window, −12 to +12 dB; shaded where the reference is silent"),
+      label: t("ai-coustics improvement"), hint: t("per 1 s window, −12 to +12 dB; shaded where the reference is silent"),
       values: comparison.windows.map((window) => window.improvement_db ?? NaN),
       hopSeconds: 0.5, offsetSeconds: 0.5, range: [-12, 12], gaps: true, color: TRACK_COLORS.aicoustics,
     });
@@ -2843,6 +2965,7 @@
 
   /* Language and public API ------------------------------------------------------- */
   window.addEventListener("puresound:lang", () => {
+    renderHelpSlots();
     if (!state.scene) return;
     renderSettings();
     renderPolicies();

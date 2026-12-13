@@ -121,7 +121,7 @@
     </figure>`;
   }
 
-  function curveSvg(times, series, name, unit, t) {
+  function curveSvg(times, series, name, unit, t, tip = "") {
     const end = times.at(-1);
     const values = series.filter(Number.isFinite);
     if (!values.length || !Number.isFinite(end) || end <= 0) {
@@ -147,7 +147,7 @@
       return point;
     }).join("");
     return `<figure class="world-analysis-curve">
-      <figcaption>${esc(name)} · ${unit}</figcaption>
+      <figcaption>${esc(name)} · <span class="help-tip-glue">${unit}${tip}</span></figcaption>
       <svg role="img" aria-label="${esc(`${name} · ${unit}`)}" viewBox="0 0 376 140">
         ${yTicks.map(value => `<line class="analysis-grid-line" x1="54" x2="352" y1="${y(value)}" y2="${y(value)}"></line>
           <text x="48" y="${y(value) + 3.5}" text-anchor="end">${yLabel(value)}</text>`).join("")}
@@ -222,6 +222,20 @@
     const audio = $("#world-analysis-audio");
     const request = (body, signal) => api("/api/world/analysis", { method: "POST", body: JSON.stringify(body), signal });
     const analysisRequest = latestRequest(request);
+    // Help tips for this panel, in words that need no acoustics.
+    const HELP = {
+      layer: () => t("Relative level: how loud the selected source would be with the microphone at each spot. Estimated SNR: how much louder it would be there than the other sources playing at that moment. Estimated DRR: how strong its direct sound is next to its echoes and reverberation; higher sounds closer and clearer. Direct-ray obstruction: whether an obstacle blocks the straight line to it. Mode amplitude: how strongly the room's nearest low resonance rings there."),
+      path: () => t("One route the sound takes from the source to the microphone: straight, around an obstacle or off the walls. Pick one to see it on the plan and hear it on its own; below it are its delay, its level and the surfaces it touches."),
+      RT60: () => t("Reverberation time: how many seconds the sound takes to fade by 60 dB, read from this simulated response."),
+      EDT: () => t("Early decay time: the same, judged from the first 10 dB of the fade, which matches how echoey a room sounds more closely."),
+      C50: () => t("Clarity for speech: the sound arriving in the first 50 ms against everything later, in dB. Above 0 dB the early sound dominates and speech is easier to follow."),
+      C80: () => t("The same split at 80 ms, the usual measure for music."),
+      D50: () => t("Definition: the share of all the sound energy that arrives within the first 50 ms. Higher means clearer speech."),
+      RIR: () => t("Impulse response: what the microphone would record if the source made a single sharp click. The first spike is the direct sound; the later ones are echoes."),
+      ETC: () => t("Energy-time curve: the same response in dB, so that weak late echoes show."),
+      EDC: () => t("Energy decay curve: how much sound is still to come at each moment. The steeper it falls, the shorter the reverberation."),
+    };
+    const helpTip = (key, name, text = HELP[key]()) => root.PureSoundHelpTip ? root.PureSoundHelpTip.tip(text, { name, key: `analysis-${key}` }) : "";
     const auditionRequest = latestRequest(request);
 
     let current;
@@ -295,9 +309,9 @@
       const { data, scene: snapshotScene } = result;
       if (result.view === "map") {
         const choices = Object.entries(layers).map(([key, [label]]) => `<option value="${key}"${key === layer ? " selected" : ""}>${esc(t(label))}</option>`).join("");
-        content.innerHTML = `<label class="field world-analysis-layer"><span>${esc(t("Map layer"))}</span><select data-analysis-layer>${choices}</select></label>
-          ${heatmap(data, snapshotScene, layer, mapSelection, t)}
-          <p class="field-hint">${esc(t("Relative to equal dry source power. Uses up to {order} reflection orders and an approximate diffuse tail when enabled. Values are uncalibrated.", { order: data.method.max_order }))}</p>`;
+        const basis = t("Every source counts as equally loud before its gain, and up to {order} reflections are included, plus the reverberant tail when it is on. The values are relative, not calibrated sound levels.", { order: data.method.max_order });
+        content.innerHTML = `<div class="field world-analysis-layer"><div class="field-head"><label for="world-analysis-layer">${esc(t("Map layer"))}</label>${helpTip("layer", t("Map layer"), `${HELP.layer()}\n${basis}`)}</div><select id="world-analysis-layer" data-analysis-layer>${choices}</select></div>
+          ${heatmap(data, snapshotScene, layer, mapSelection, t)}`;
       } else {
         drawSnapshot(data, snapshotScene);
       }
@@ -313,7 +327,7 @@
         return `<option value="${esc(event.event_id)}"${event === path ? " selected" : ""}>${esc(label)} · ${fixed(event.delay_ms, 1)} ms</option>`;
       }).join("");
       const controls = path ? `<div class="world-analysis-path-controls">
-        <label class="field"><span>${esc(t("Propagation path"))}</span><select data-analysis-path>${choices}</select></label>
+        <div class="field"><div class="field-head"><label for="world-analysis-path">${esc(t("Propagation path"))}</label>${helpTip("path", t("Propagation path"))}</div><select id="world-analysis-path" data-analysis-path>${choices}</select></div>
         <button class="button button-secondary button-small" type="button" data-analysis-listen>${esc(t("Listen to path"))}</button>
       </div><p class="field-hint">${fixed(path.delay_ms, 2)} ms · ${fixed(path.level_db, 1)} dB${path.surface_ids.length ? ` · ${esc(path.surface_ids.join(" → "))}` : ""}</p>` :
         `<p class="field-hint">${esc(t("No path reaches the microphone at this instant."))}</p>`;
@@ -325,15 +339,15 @@
       ];
       content.innerHTML = `<div class="world-analysis-columns">
         <div>${controls}${plotPathRoom(data, snapshotScene, path, t)}
-          <p class="field-hint">${esc(t("Top view of computed paths. Directional outlines show horizontal pressure gain. Path levels are relative and uncalibrated."))}</p>
+          <p class="field-hint">${esc(t("Seen from above. The outlines show which directions the source and the microphone favour at the chosen pitch; path levels are relative."))}</p>
         </div>
         <div class="world-analysis-response">
-          <dl class="world-analysis-metrics">${stats.map(([name, value, unit]) => `<div><dt>${name}</dt><dd>${fixed(value)}${Number.isFinite(value) ? ` <span>${unit}</span>` : ""}</dd></div>`).join("")}</dl>
-          <p class="field-hint">${esc(t("Metrics describe the simulated impulse response at this playhead position. Blank values indicate an unavailable estimate."))}</p>
+          <dl class="world-analysis-metrics">${stats.map(([name, value, unit]) => `<div><dt>${name}${helpTip(name, name)}</dt><dd>${fixed(value)}${Number.isFinite(value) ? ` <span>${unit}</span>` : ""}</dd></div>`).join("")}</dl>
+          <p class="field-hint">${esc(t("Measured on the simulated response at the playhead; a dash means there was too little to estimate."))}</p>
           ${metrics.rt60_method ? `<p class="field-hint">${esc(t("RT60 method · {method}", { method: metrics.rt60_method }))}</p>` : ""}
-          ${curveSvg(curves.time_s, curves.rir, "RIR", t("Relative pressure"), t)}
-          ${curveSvg(curves.time_s, curves.etc_db, "ETC", "dB", t)}
-          ${curveSvg(curves.time_s, curves.edc_db, "EDC", "dB", t)}
+          ${curveSvg(curves.time_s, curves.rir, "RIR", t("Relative pressure"), t, helpTip("RIR", "RIR"))}
+          ${curveSvg(curves.time_s, curves.etc_db, "ETC", "dB", t, helpTip("ETC", "ETC"))}
+          ${curveSvg(curves.time_s, curves.edc_db, "EDC", "dB", t, helpTip("EDC", "EDC"))}
         </div>
       </div>`;
     }
