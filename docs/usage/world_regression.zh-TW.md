@@ -24,14 +24,14 @@ python -m tools.search_world run-01 --preset approach --policy target --seed 42 
 - `room/map.svg` 並列顯示各版本。每個位置只渲染一次，模型各自收到相同輸入的副本並補償串流延遲。`room/map.json` 包含各點的輸出 SNR、最低分、失效區間寬度與無效幾何原因。
 - 搜尋從 3×3 網格開始，沿相鄰位置平移整條收音軌跡。優先二分跨越門檻的線段，再處理差異至少 2 dB 的線段。預設細分到 0.25 公尺或耗盡預算。區間表示已取樣端點間的分界，可能漏掉網格之間的小區域。無效位置與無法評分的參考不算失效。
 - `stress/extremes.json` 比較原朝向與反轉 180°，再搭配 0、6、12 dB 的目標衰減與干擾增益。預設保存最差的三個案例。這是有限候選搜尋。
-- 低於門檻的位置與極端案例會存成 `.npz`，包含原始乾聲、場景、模型版本名稱、分數和輸入輸出雜湊。分享前請確認音訊授權。於 `room/map.json` 取出有 `case` 的檔名後重播，例如下列指令會選擇第一個已儲存的極端案例。
+- 低於門檻的位置與極端案例會存成 `.npz`，包含原始乾聲、場景、評分時渲染的輸入與參考、模型版本名稱、分數和雜湊。分享前請確認音訊授權。於 `room/map.json` 取出有 `case` 的檔名後重播，例如下列指令會選擇第一個已儲存的極端案例。
 
 ```sh
 python -m tools.search_world replay.json --replay run-01/stress/stress-000.npz \
   --models noise-suppression-dpcrn-mamba-v2 noise-suppression-dpcrn-mamba-v3
 ```
 
-重播會驗證乾聲和重新渲染的輸入雜湊。比對 `baseline` 與 `current` 時應保留原模型權重，並使用能唯一辨識版本的名稱。自訂場景可用 `tools.build_world_dataset.exported_case` 讀取下載的場景 ZIP，再以 `puresound.evaluation.world_search.search_room` 或 `search_extremes` 傳入名稱對應至函式的字典。函式接收單聲道陣列及取樣率，回傳對齊的等長音訊。
+重播直接用存下的輸入與參考評分，因此不論在哪台機器、哪一版渲染器上，`current` 與 `baseline` 都看到同一段音訊。重播也會重新渲染場景，在 `renderer_drift` 列出目前的渲染器版本，以及每條存下的音軌與新渲染結果相差的位準（相對該音軌的 dB，完全相同時為 `null`）。要改用目前的渲染器評分，請重新儲存案例。比對 `baseline` 與 `current` 時應保留原模型權重，並使用能唯一辨識版本的名稱。自訂場景可用 `tools.build_world_dataset.exported_case` 讀取下載的場景 ZIP，再以 `puresound.evaluation.world_search.search_room` 或 `search_extremes` 傳入名稱對應至函式的字典。函式接收單聲道陣列及取樣率，回傳對齊的等長音訊。
 
 ## 建立隔離資料集
 

@@ -65,7 +65,7 @@ def mine_failures(paths, *, model, policy="target", threshold_db=3.0):
         raise ValueError("invalid mining criteria")
     seen = set()
     for path in sorted(map(Path, paths)):
-        case, report = load_case(path)
+        case, report, _ = load_case(path)
         if model not in report["models"]:
             raise ValueError(f"missing model version {model}")
         scores = report["models"][model]["metrics"][policy]

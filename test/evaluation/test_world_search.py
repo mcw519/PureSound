@@ -109,11 +109,36 @@ def test_shared_audio_copy_and_replay(tmp_path):
     path = tmp_path / "scene.npz"
     save_case(path, data, result)
     assert load_case(path)[0].hashes == data.hashes
-    assert replay(path, models)["current"]["input_sha256"] == result["input_sha256"]
+    again = replay(path, models)
+    assert again["current"]["models"] == result["models"]
+    assert set(again["renderer_drift"]["error_db"].values()) == {None}
     with pytest.raises(FileExistsError):
         save_case(path, data, result)
     with pytest.raises(ValueError):
         evaluate_versions(data, {"bad": lambda x, sr: x[1:]})
+
+
+def test_replay_scores_the_stored_audio_after_the_renderer_changes(tmp_path, monkeypatch):
+    from puresound.evaluation import world_search
+
+    data = case()
+    models = {"pass": lambda x, sr: x}
+    result = evaluate_versions(data, models)
+    path = tmp_path / "scene.npz"
+    save_case(path, data, result)
+    render = world_search.render_dynamic_scene
+
+    def changed(*args, **kwargs):
+        rendered = render(*args, **kwargs)
+        rendered.references["target"] = rendered.references["target"] * 0.5
+        return rendered
+
+    monkeypatch.setattr(world_search, "render_dynamic_scene", changed)
+    again = replay(path, models)
+    assert again["current"]["models"] == result["models"]
+    error = again["renderer_drift"]["error_db"]
+    assert error["input"] is None
+    assert error["reference-target"] == pytest.approx(-6.02, abs=0.01)
 
 
 def test_adaptive_room_and_failure_library(tmp_path):

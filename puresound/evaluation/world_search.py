@@ -8,11 +8,11 @@ from pathlib import Path
 
 import numpy as np
 
-from puresound.audio.rir.render.dynamic import render_dynamic_scene
+from puresound.audio.rir.render.dynamic import DynamicSceneRender, render_dynamic_scene
 from puresound.audio.rir.scene.dynamic import DynamicSceneSpec
 from puresound.evaluation.world import PURPOSES, world_metrics
 
-CASE_VERSION = "puresound.world-regression.v1"
+CASE_VERSION = "puresound.world-regression.v2"
 
 
 def digest(signal):
@@ -44,14 +44,17 @@ class WorldCase:
         }
 
 
-def evaluate_versions(case, models, *, cache=None):
-    """Each named callable receives its own copy of exactly the same aligned mix."""
+def evaluate_versions(case, models, *, cache=None, render=None):
+    """Each named callable receives its own copy of exactly the same aligned mix.
+    ``render`` scores audio rendered earlier, such as a saved case's, instead."""
     if not models or any(not isinstance(k, str) or not k for k in models):
         raise ValueError("provide named model versions")
-    render = render_dynamic_scene(case.scene, case.assets, cache=cache)
+    if render is None:
+        render = render_dynamic_scene(case.scene, case.assets, cache=cache)
     report = {
         "scene": case.scene.to_dict(),
         "input_sha256": digest(render.mixture),
+        "reference_sha256": {k: digest(v) for k, v in render.references.items()},
         "assets": case.hashes,
         "renderer": render.metadata["renderer"],
         "models": {},
@@ -69,10 +72,21 @@ def evaluate_versions(case, models, *, cache=None):
     return report
 
 
+def _matches_scored(report, mixture, references):
+    return digest(mixture) == report["input_sha256"] and {
+        k: digest(v) for k, v in references.items()
+    } == report["reference_sha256"]
+
+
 def save_case(path, case, report):
-    """Store numeric clips and their baseline in a non-pickle replay bundle."""
+    """Store numeric clips, the input and references the baseline scored, and
+    the baseline in a non-pickle replay bundle."""
     if report["assets"] != case.hashes or report["scene"] != case.scene.to_dict():
         raise ValueError("case assets differ from evaluation")
+    # Rendering repeats exactly on one machine; the hashes confirm it.
+    render = render_dynamic_scene(case.scene, case.assets)
+    if not _matches_scored(report, render.mixture, render.references):
+        raise ValueError("render differs from evaluation")
     record = dict(
         version=CASE_VERSION,
         group=case.group,
@@ -80,11 +94,19 @@ def save_case(path, case, report):
         baseline=report,
     )
     clips = {f"clip_{k}": np.asarray(case.assets[k], dtype="<f4") for k in case.hashes}
+    audio = {
+        "input": render.mixture,
+        **{f"reference-{k}": v for k, v in render.references.items()},
+    }
     with Path(path).open("xb") as stream:
-        np.savez_compressed(stream, record=json.dumps(record, allow_nan=False), **clips)
+        np.savez_compressed(
+            stream, record=json.dumps(record, allow_nan=False), **clips, **audio
+        )
 
 
 def load_case(path):
+    """The case, its baseline report and, as a render, the input and
+    references the baseline scored."""
     with np.load(path, allow_pickle=False) as data:
         record = json.loads(data["record"].item())
         if record["version"] != CASE_VERSION:
@@ -98,15 +120,37 @@ def load_case(path):
         )
         if case.hashes != baseline["assets"]:
             raise ValueError("regression asset hash mismatch")
-        return case, baseline
+        mixture = data["input"]
+        references = {k: data[f"reference-{k}"] for k in baseline["reference_sha256"]}
+        if not _matches_scored(baseline, mixture, references):
+            raise ValueError("stored audio differs from baseline")
+        metadata = {"sample_rate": spec.sample_rate, "renderer": baseline["renderer"]}
+        stored = DynamicSceneRender(mixture, {}, {}, references, {}, metadata, {})
+        return case, baseline, stored
+
+
+def _difference_db(stored, current):
+    """Level of ``current - stored`` in dB re ``stored``; None if identical."""
+    size = max(stored.size, current.size)
+    a, b = (np.pad(x.astype(np.float64), (0, size - x.size)) for x in (stored, current))
+    error = float(np.sum((b - a) ** 2))
+    if not error:
+        return None
+    return float(10 * np.log10(error / max(float(np.sum(a * a)), 1e-12)))
 
 
 def replay(path, models):
-    case, baseline = load_case(path)
-    current = evaluate_versions(case, models)
-    if current["input_sha256"] != baseline["input_sha256"]:
-        raise ValueError("input changed since baseline")
-    return {"baseline": baseline, "current": current}
+    """Score ``models`` on the input and references stored with the case, the
+    audio the baseline scored, on any machine and renderer version.
+    ``renderer_drift`` gives the current renderer and how far its render of
+    the scene is from each stored track."""
+    case, baseline, stored = load_case(path)
+    current = evaluate_versions(case, models, render=stored)
+    render = render_dynamic_scene(case.scene, case.assets)
+    fresh = render.audio()
+    error = {k: _difference_db(v, fresh[k]) for k, v in stored.audio().items()}
+    drift = {"renderer": render.metadata["renderer"], "error_db": error}
+    return {"baseline": baseline, "current": current, "renderer_drift": drift}
 
 
 def _translated(case, x, y):

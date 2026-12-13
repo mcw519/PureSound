@@ -24,14 +24,14 @@ python -m tools.search_world run-01 --preset approach --policy target --seed 42 
 - Compare versions in `room/map.svg`. Each position is rendered once and each model receives a separate copy of the same input. Streaming latency is compensated. See `room/map.json` for output SNR, minima, boundary widths and geometry errors.
 - The search translates the entire receiver trajectory over a 3×3 grid. It bisects neighboring segments that cross the threshold first, then segments differing by at least 2 dB, down to 0.25 m by default or until the budget runs out. Brackets describe sampled endpoints. Small pockets may go undetected. Invalid geometry and unscorable references do not count as failures.
 - `stress/extremes.json` compares the original and reversed orientations with 0, 6 and 12 dB of target attenuation and interference gain. The three worst sampled cases are saved by default.
-- Stored `.npz` cases contain dry recordings, scene, model names, scores and input/output hashes. Check audio rights before sharing. Use a `case` path from the room report or replay the first stress case as follows.
+- Stored `.npz` cases contain dry recordings, the scene, the rendered input and references that were scored, model names, scores and hashes. Check audio rights before sharing. Use a `case` path from the room report or replay the first stress case as follows.
 
 ```sh
 python -m tools.search_world replay.json --replay run-01/stress/stress-000.npz \
   --models noise-suppression-dpcrn-mamba-v2 noise-suppression-dpcrn-mamba-v3
 ```
 
-Replay verifies dry audio and the rerendered input against their hashes. Keep the original weights and use unique model names when comparing `baseline` and `current`. For custom scenes, load a Playground ZIP with `tools.build_world_dataset.exported_case`. Pass a mapping of model names to functions to `puresound.evaluation.world_search.search_room` or `search_extremes`. Each function takes a mono array and sample rate and returns aligned audio of equal length.
+Replay scores the models on the stored input and references, so `current` sees the same audio as `baseline` on any machine and renderer version. It also renders the scene again and reports under `renderer_drift` the current renderer and, for each stored track, the level of the difference in dB re that track (`null` where identical). Save the case again to score it with the current renderer. Keep the original weights and use unique model names when comparing `baseline` and `current`. For custom scenes, load a Playground ZIP with `tools.build_world_dataset.exported_case`. Pass a mapping of model names to functions to `puresound.evaluation.world_search.search_room` or `search_extremes`. Each function takes a mono array and sample rate and returns aligned audio of equal length.
 
 ## Build isolated splits
 
