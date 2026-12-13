@@ -23,7 +23,8 @@ python -m tools.search_world run-01 --preset approach --policy target --seed 42 
 
 - Compare versions in `room/map.svg`. Each position is rendered once and each model receives a separate copy of the same input. Streaming latency is compensated. See `room/map.json` for output SNR, minima, boundary widths and geometry errors.
 - The search translates the entire receiver trajectory over a 3×3 grid. It bisects neighboring segments that cross the threshold first, then segments differing by at least 2 dB, down to 0.25 m by default or until the budget runs out. Brackets describe sampled endpoints. Small pockets may go undetected. Invalid geometry and unscorable references do not count as failures.
-- `stress/extremes.json` compares the original and reversed orientations with 0, 6 and 12 dB of target attenuation and interference gain. The three worst sampled cases are saved by default.
+- `stress/extremes.json` compares the original orientation and a 180° turn at 0, 6 and 12 dB of stress. The three worst sampled cases are saved by default. The `target` policy turns and attenuates target talkers, and `speech` does so for all talkers. Other sources gain the same number of dB.
+- With `near`, each talker's weight `w` is the mean of the renderer's near weights over time, weighted by emitted speech energy. It accounts for both talker and microphone motion. Each source has one gain for the entire scene, so the change is `pressure × (1 − 2w)` dB. Nearby speech gets quieter, distant speech and noise get louder, and only talkers with `w > 0.5` turn. Silent talkers stay unchanged. Duplicate candidates caused by gain limits or unchanged orientations are evaluated only once per scene.
 - Stored `.npz` cases contain dry recordings, the scene, the rendered input and references that were scored, model names, scores and hashes. Check audio rights before sharing. Use a `case` path from the room report or replay the first stress case as follows.
 
 ```sh

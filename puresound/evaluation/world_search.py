@@ -8,8 +8,16 @@ from pathlib import Path
 
 import numpy as np
 
-from puresound.audio.rir.render.dynamic import DynamicSceneRender, render_dynamic_scene
-from puresound.audio.rir.scene.dynamic import DynamicSceneSpec, migrate_render_settings
+from puresound.audio.rir.render.dynamic import (
+    DynamicSceneRender,
+    near_speech_shares,
+    render_dynamic_scene,
+)
+from puresound.audio.rir.scene.dynamic import (
+    TALKER_ROLES,
+    DynamicSceneSpec,
+    migrate_render_settings,
+)
 from puresound.evaluation.world import PURPOSES, world_metrics
 
 CASE_VERSION = "puresound.world-regression.v2"
@@ -567,6 +575,46 @@ def search_room(
     return result
 
 
+def _stress_candidates(base, policy):
+    """Yield the original and up to five perturbations, reusing the near baseline."""
+    scene = base.scene
+    if policy == "near":
+        render = render_dynamic_scene(scene, base.assets)
+        shares = near_speech_shares(scene, render)
+        yield base, render
+        del render
+    else:
+        wanted = TALKER_ROLES if policy == "speech" else ("target",)
+        shares = {s.source_id: int(s.role in wanted) for s in scene.sources}
+        yield base, None
+
+    seen = [scene.sources]
+    for turn in (0, 180):
+        for pressure in (0, 6, 12):
+            if not turn and not pressure:
+                continue
+            sources = []
+            for source in scene.sources:
+                # A scene stores one gain per source. Interpolate the two dB
+                # directions for crossing talkers. Noise always gets louder.
+                share = shares.get(source.source_id, 0)
+                gain = source.gain_db + pressure * (1 - 2 * share)
+                keys = source.keyframes
+                if turn and share > 0.5:
+                    keys = tuple(replace(k, yaw_deg=k.yaw_deg + turn) for k in keys)
+                sources.append(
+                    replace(source, keyframes=keys, gain_db=min(24, max(-60, gain)))
+                )
+            candidate = tuple(sources)
+            if policy == "near":
+                # With no predominantly near talker a turn changes nothing.
+                # Gain limits can also collapse two pressures to the same scene.
+                if candidate in seen:
+                    continue
+                seen.append(candidate)
+            yield replace(base, scene=replace(scene, sources=candidate)), None
+
+
 def search_extremes(cases, models, *, policy="target", limit=3, directory):
     """Rank gain and facing stress cases by the worst version's output SNR."""
     if policy not in PURPOSES or type(limit) is not int or limit < 1:
@@ -576,39 +624,20 @@ def search_extremes(cases, models, *, policy="target", limit=3, directory):
     ranked = []
     count = 0
     for base in cases:
-        for turn in (0, 180):
-            for pressure in (0, 6, 12):
-                sources = []
-                for source in base.scene.sources:
-                    wanted = source.role == "target" or (
-                        policy == "speech" and source.role == "interferer"
-                    )
-                    gain = source.gain_db + (-pressure if wanted else pressure)
-                    keys = (
-                        tuple(
-                            replace(k, yaw_deg=k.yaw_deg + turn)
-                            for k in source.keyframes
-                        )
-                        if wanted
-                        else source.keyframes
-                    )
-                    sources.append(
-                        replace(source, keyframes=keys, gain_db=min(24, max(-60, gain)))
-                    )
-                case = replace(base, scene=replace(base.scene, sources=tuple(sources)))
-                report = evaluate_versions(case, models)
-                count += 1
-                scores = []
-                for name, model in report["models"].items():
-                    result = model["metrics"][policy]
-                    score = (result["output"] or {}).get("snr_db")
-                    if score is None:
-                        continue
-                    scores.append((score, name))
-                if scores:
-                    ranked.append((*min(scores), case, report))
-                ranked.sort(key=lambda row: row[0])
-                ranked = ranked[:limit]
+        for case, render in _stress_candidates(base, policy):
+            report = evaluate_versions(case, models, render=render)
+            count += 1
+            scores = []
+            for name, model in report["models"].items():
+                result = model["metrics"][policy]
+                score = (result["output"] or {}).get("snr_db")
+                if score is None:
+                    continue
+                scores.append((score, name))
+            if scores:
+                ranked.append((*min(scores), case, report))
+            ranked.sort(key=lambda row: row[0])
+            ranked = ranked[:limit]
     selected = []
     for i, (score, name, case, report) in enumerate(ranked):
         filename = f"stress-{i:03}.npz"

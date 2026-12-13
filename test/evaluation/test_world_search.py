@@ -11,6 +11,7 @@ import pytest
 
 from puresound.audio.rir.render.dynamic import DynamicRenderCache, render_dynamic_scene
 from puresound.audio.rir.scene.device import DEVICE_PRESETS
+from puresound.audio.rir.scene.world_presets import world_preset
 from puresound.evaluation import world_search
 from puresound.evaluation.reference import reference_metrics
 from puresound.evaluation.world import _window_evidence, failure_intervals, si_sdr, world_metrics
@@ -620,6 +621,119 @@ def test_extremes(tmp_path):
     assert len(result["worst"]) == 2
     for row in result["worst"]:
         assert load_case(tmp_path / "stress" / row["case"])[0].group == "family1"
+
+
+def _near_case():
+    spec = world_preset("turn", duration_s=0.5)
+    sources = tuple(
+        replace(s, role=role, keyframes=s.keyframes[:1], gain_db=gain)
+        for s, role, gain in zip(
+            spec.sources, ("interferer", "target", "noise"), (0, 0, -60)
+        )
+    )
+    spec = replace(
+        spec, sources=sources, rir_algorithm="v2", max_order=0, late_reverb=False
+    )
+    assets = {
+        s.asset_id: np.random.default_rng(i).normal(0, 0.02, 8000).astype("float32")
+        for i, s in enumerate(sources)
+    }
+    return WorldCase(spec, assets, "two-talkers")
+
+
+def test_near_stress_follows_distance_and_replays_after_role_swap(tmp_path):
+    base = _near_case()
+    a, b, noise = base.scene.sources
+    swapped = (replace(a, role=b.role), replace(b, role=a.role), noise)
+    models = {"pass": lambda x, sr: x}
+    scores = []
+    for index, sources in enumerate((base.scene.sources, swapped)):
+        directory = tmp_path / str(index)
+        candidate = replace(base, scene=replace(base.scene, sources=sources))
+        with patch.object(
+            world_search, "render_dynamic_scene", wraps=render_dynamic_scene
+        ) as render:
+            result = search_extremes(
+                [candidate], models, policy="near", limit=6, directory=directory
+            )
+            assert result["evaluated"] == render.call_count == 6
+        scores.append([row["snr_db"] for row in result["worst"]])
+        assert len(scores[-1]) == 6
+        original = []
+        for row in result["worst"]:
+            saved, report, _ = load_case(directory / row["case"])
+            near, far, fan = saved.scene.sources
+            assert far.gain_db in (0, 6, 12)
+            assert near.gain_db == -far.gain_db
+            assert fan.gain_db == -60 + far.gain_db
+            assert far.keyframes == b.keyframes
+            if near.keyframes == a.keyframes and near.gain_db == 0:
+                original.append(row["snr_db"])
+            metrics = report["models"]["pass"]["metrics"]["near"]
+            assert metrics["output"]["snr_db"] == row["snr_db"]
+        assert len(original) == 1 and scores[-1][0] < original[0] - 20
+        replay(directory / result["worst"][0]["case"], models, mode="strict")
+    assert scores[0] == scores[1]
+
+
+@pytest.mark.parametrize("moving_mic", [False, True])
+def test_near_stress_uses_emission_time_not_silent_trajectory(moving_mic):
+    base = _near_case()
+    speaker, other, noise = base.scene.sources
+    first = speaker.keyframes[0]
+    if moving_mic:
+        receiver = (replace(first, time_s=0.5, position_m=(0.4, 2.5, 1.4)),)
+    else:
+        receiver = ()
+        last = replace(first, time_s=0.5, position_m=(2.4, 2.5, 1.5))
+        speaker = replace(speaker, keyframes=(first, last))
+    assets = {**base.assets, speaker.asset_id: np.ones(800, dtype="float32")}
+    for start, expected in [(0.0, -12), (0.4, 12)]:
+        spec = replace(
+            base.scene, receiver_keyframes=receiver,
+            sources=(replace(speaker, start_s=start, repeat=False), other, noise),
+        )
+        case_ = replace(base, scene=spec, assets=assets)
+        candidates = list(world_search._stress_candidates(case_, "near"))
+        assert candidates[2][0].scene.sources[0].gain_db == pytest.approx(expected)
+
+
+def test_near_stress_uses_soft_boundary_and_preserves_other_policies():
+    base = _near_case()
+    speaker = base.scene.sources[0]
+    distance = np.linalg.norm(
+        np.subtract(speaker.keyframes[0].position_m, base.scene.room.mic_pos)
+    )
+    for offset, gain in [(0, 0), (0.05, -12 / np.sqrt(2))]:
+        spec = replace(base.scene, near_radius_m=float(distance + offset))
+        candidate = replace(base, scene=spec)
+        variants = list(world_search._stress_candidates(candidate, "near"))
+        turned = variants[-1][0].scene.sources[0]
+        assert turned.gain_db == pytest.approx(gain)
+        assert turned.keyframes[0].yaw_deg == (360 if offset else 180)
+    for policy, gains in [("target", [12, -12, -48]), ("speech", [-12, -12, -48])]:
+        variants = list(world_search._stress_candidates(base, policy))
+        assert [s.gain_db for s in variants[-1][0].scene.sources] == gains
+
+
+def test_near_stress_skips_duplicate_turns_and_clamped_gains():
+    base = _near_case()
+    speaker, other, noise = base.scene.sources
+    start = speaker.keyframes[0]
+    end = replace(start, time_s=0.5, position_m=(2.4, 2.5, 1.5))
+    speaker = replace(speaker, repeat=False, keyframes=(start, end))
+    # One near pulse and one distant pulse with four times the energy.
+    clip = np.zeros(8000, dtype="float32")
+    clip[200:600], clip[7400:7800] = 0.125, 0.25
+    candidate = replace(
+        base, scene=replace(base.scene, sources=(speaker, other, noise)),
+        assets={**base.assets, speaker.asset_id: clip},
+    )
+    cases = list(world_search._stress_candidates(candidate, "near"))
+    assert [c.scene.sources[0].gain_db for c, _ in cases] == pytest.approx([0, 3.6, 7.2])
+    capped = tuple(replace(s, gain_db=24) for s in candidate.scene.sources)
+    candidate = replace(candidate, scene=replace(candidate.scene, sources=capped))
+    assert len(list(world_search._stress_candidates(candidate, "near"))) == 1
 
 
 def test_invalid_geometry_does_not_create_failures(tmp_path):

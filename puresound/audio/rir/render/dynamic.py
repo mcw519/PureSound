@@ -582,6 +582,29 @@ class _RenderContext:
         return np.cos(0.5 * np.pi * phase)
 
 
+def near_speech_shares(spec, render):
+    """Mean near weight per talker, weighted by emitted sample energy.
+
+    Reuse the renderer's actual grid (including moving receivers), clip timing
+    and loop fades. A silent talker has no preferred stress direction.
+    """
+    n = int(round(spec.duration_s * spec.sample_rate))
+    times = np.arange(n) / spec.sample_rate
+    grid = render.timeline["times_s"]
+    shares = {}
+    for source in spec.sources:
+        if source.role not in TALKER_ROLES:
+            continue
+        raw = render.source_audio[source.asset_id].astype(np.float64)
+        power = np.square(_emission(spec, source, raw, n))
+        total = power.sum()
+        weights = render.timeline["sources"][source.source_id]["near_weight"]
+        share = (power * np.interp(times, grid, weights)).sum() / total if total else 0.5
+        # Roundoff at the cosine midpoint must not flip a talker by 180°.
+        shares[source.source_id] = 0.5 if abs(share - 0.5) < 1e-12 else float(share)
+    return shares
+
+
 def _emission(spec, source, raw, n):
     """Place complete speech clips; noise may fill a partial final cycle.
 
