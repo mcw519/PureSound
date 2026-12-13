@@ -143,7 +143,8 @@ def search_room(
     """Adaptive receiver map, using output SNR to retain sensitivity to muting.
 
     Sample a 3x3 grid first. Prioritize intervals bracketing the threshold,
-    then steep changes. Invalid geometry never counts as a model failure.
+    then steep changes. Intervals are bisected, so every sample lies on a line
+    of that grid. Invalid geometry never counts as a model failure.
     The reported boundary segments bracket sampled changes, not guarantees
     about regions between samples.
     """
@@ -230,6 +231,10 @@ def search_room(
         if mid == a or mid == b:
             continue
         sample(mid)
+        # An unscored midpoint cannot narrow the bracket, which stays a boundary.
+        unscored = [n for n in crossings if points[mid]["scores"].get(n) is None]
+        if unscored:
+            edges.append(dict(a=a, b=b, models=unscored, width_m=-neg_distance))
         inspect(a, mid)
         inspect(mid, b)
     worst = {}

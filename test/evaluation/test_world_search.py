@@ -158,3 +158,27 @@ def test_invalid_geometry_does_not_create_failures(tmp_path):
     center = result["points"][4]
     assert "invalid" in center and center["scores"] == {}
     assert "case" not in center
+
+
+def test_boundary_survives_an_invalid_midpoint(monkeypatch):
+    from puresound.evaluation import world_search
+
+    data = case()
+    width = data.scene.room.dimensions_m[0]
+
+    def translated(case, x, y):
+        if x == pytest.approx(0.3 * width):
+            raise ValueError("inside an obstacle")
+        return x
+
+    def evaluated(x, models):
+        score = {"output": {"snr_db": 0.0 if x < 0.3 * width else 10.0}}
+        return {"input_sha256": "", "models": {"m": {"metrics": {"target": score}}}}
+
+    monkeypatch.setattr(world_search, "_translated", translated)
+    monkeypatch.setattr(world_search, "evaluate_versions", evaluated)
+    result = search_room(data, {"m": None}, budget=18)
+    # Failing at 0.1 W and passing at 0.5 W, with nothing scored in between.
+    assert [edge["width_m"] for edge in result["boundaries"]] == [
+        pytest.approx(0.4 * width)
+    ] * 3
