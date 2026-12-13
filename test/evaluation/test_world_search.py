@@ -90,6 +90,35 @@ def test_silent_output_never_scores_as_sisdr_improvement(output_value):
     assert not scores["windows"][0]["speech_collapse"]
 
 
+@pytest.mark.parametrize("padding", [0, 16000])
+def test_short_active_speech_has_no_stoi_even_with_silence(padding):
+    from puresound.evaluation.pipeline_report import score_pair
+
+    clip = np.random.default_rng(42).normal(0, 0.02, 3200).astype("float32")
+    signal = np.pad(clip, (padding, padding))
+    rendered = SimpleNamespace(
+        metadata={"sample_rate": 16000}, mixture=signal, references={"near": signal}
+    )
+    with patch("pesq.pesq", return_value=4.5):
+        scores = world_metrics(rendered, signal)["near"]
+        pair = score_pair(signal, signal, 16000)
+    assert scores["input"]["stoi"] is scores["output"]["stoi"] is pair["stoi"] is None
+    assert scores["unavailable"] == {"stoi": "insufficient_frames"}
+    assert scores["output"]["pesq_wb"] == pair["pesq_wb"] == 4.5
+    assert scores["output"]["correlation"] == pytest.approx(1)
+    assert json.loads(json.dumps(scores, allow_nan=False))["output"]["stoi"] is None
+
+
+def test_stoi_preserves_valid_low_scores_and_does_not_block_pesq():
+    speech = np.random.default_rng(7).normal(0, 0.02, 16000)
+    assert reference_metrics(speech, speech, 16000)["stoi"] == pytest.approx(1)
+    with patch("pystoi.stoi.stoi", return_value=1e-5):
+        assert reference_metrics(speech, speech, 16000)["stoi"] == 1e-5
+    with patch("pystoi.stoi.stoi", side_effect=ValueError), patch("pesq.pesq", return_value=4.5):
+        scores = reference_metrics(speech, speech, 16000)
+        assert scores["stoi"] is None and scores["pesq_wb"] == 4.5
+
+
 def test_sisdr_does_not_depend_on_candidate_or_reference_gain():
     target = np.array([-1., 1., -1., 1.])
     noise = np.array([-2., -2., 2., 2.])

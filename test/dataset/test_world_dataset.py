@@ -318,6 +318,13 @@ def test_held_out_silence_excluded_from_improvement(tmp_path):
         "after_unscored": 1,
         "mean_change": None,
     }
+    # The 0.375 s speech clip is too short even with the propagation tail.
+    assert report["changes"]["stoi"] == {
+        "count": 0,
+        "before_unscored": 1,
+        "after_unscored": 1,
+        "mean_change": None,
+    }
 
 
 def test_held_out_silent_reference_is_unscored(tmp_path, monkeypatch):

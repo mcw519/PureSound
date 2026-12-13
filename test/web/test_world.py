@@ -71,6 +71,34 @@ def test_world_job_package_replays_and_exports(tmp_path):
     assert restored["result"]["metadata"]["renderer"] == report["metadata"]["renderer"]
 
 
+def test_short_speech_stoi_is_unavailable_in_job_history_and_exports(tmp_path):
+    service = WebService(history_dir=tmp_path)
+    base = world_preset("turn", duration_s=0.4)
+    scene = replace(
+        base, max_order=0, late_reverb=False,
+        sources=tuple(replace(s, repeat=False) for s in base.sources),
+    )
+    samples = np.random.default_rng(4).normal(0, 0.02, 3200)
+    upload = service.uploads.put(_float_wav(samples, 16000), "short.wav")
+    assets = {s.asset_id: {"upload_id": upload["upload_id"]} for s in scene.sources}
+    payload = {"scene": scene.to_dict(), "assets": assets}
+    job = wait(service, service.submit_world(payload))
+    assert job["status"] == "succeeded", job["error"]
+    result = job["result"]
+    saved = WebService(history_dir=tmp_path).jobs.snapshot(job["job_id"])["result"]
+    package = service.run_output(result["run_id"], "scene-package").data
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        exported = json.loads(archive.read("report.json"))
+    for report in (result, saved, exported):
+        scores = report["metrics"]["target"]
+        assert scores["input"]["stoi"] is scores["output"]["stoi"] is None
+        assert scores["unavailable"]["stoi"] == "insufficient_frames"
+        assert scores["output"]["si_sdr_db"] is not None
+    page, _, _ = service.job_export(job["job_id"], "report")
+    assert b"STOI needs more speech" in page
+    assert b"<td>0.000</td>" not in page
+
+
 def test_device_reference_tracks_are_available_in_history_and_exports(tmp_path):
     service = WebService(history_dir=tmp_path)
     scene = replace(

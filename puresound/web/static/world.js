@@ -2542,6 +2542,9 @@
       }
       stats.push(stat(t("Intelligibility · STOI"), fixed(metrics.output.stoi, 3), "", "stoi", { ...SCALES.stoi(), value: metrics.output.stoi }),
         stat(t("Sound quality · PESQ-WB"), fixed(metrics.output.pesq_wb), "", "pesq", { ...SCALES.pesq(), value: metrics.output.pesq_wb }));
+      if (metrics.unavailable?.stoi === "insufficient_frames") {
+        notes.push(t("STOI needs more speech in the reference after silence is removed."));
+      }
     } else {
       stats.push(stat(t("Reference"), t("silent")), stat(t("Output level"), `${fixed(report.output_rms_dbfs, 1)} dBFS`, "", "outputLevel", { ...SCALES.level(), value: report.output_rms_dbfs }));
       notes.push(SILENT[state.policy]());

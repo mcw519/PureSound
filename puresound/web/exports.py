@@ -253,6 +253,13 @@ def _world_section(
             f"<tr><td>{html.escape(policy)}</td><td>{html.escape(scores.get('purpose', ''))}</td><td>{_number(metric.get('si_sdr_db'), 2, ' dB')}</td><td>{_number(metric.get('stoi'), 3)}</td><td>{_number(metric.get('pesq_wb'), 2)}</td></tr>"
         )
     comparison_notes = []
+    if any(
+        scores.get("unavailable", {}).get("stoi") == "insufficient_frames"
+        for scores in (result.get("metrics") or {}).values()
+    ):
+        comparison_notes.append(
+            "STOI needs more speech in the reference after silence is removed."
+        )
     for provider, comparison in (result.get("comparisons") or {}).items():
         label = f"{provider} · {comparison.get('display_name') or comparison.get('model_id') or ''}".rstrip(" ·")
         if comparison.get("status") != "succeeded":

@@ -1535,6 +1535,7 @@
     "Improvement": "改善量",
     "Impulse response: what the microphone would record if the source made a single sharp click. The first spike is the direct sound; the later ones are echoes.": "脈衝響應：音源發出一聲短促的「喀」時，麥克風會錄到的聲音。第一個尖峰是直達聲，後面的是回音。",
     "Intelligibility · STOI": "可懂度 · STOI",
+    "STOI needs more speech in the reference after silence is removed.": "參考音移除靜音後，剩餘的語音太短，無法計算 STOI。",
     "Keyframes": "關鍵影格",
     "Lets the tail fade at different rates in different directions, following how absorbent and scattering the surfaces are on each side. It uses each source's starting position.": "讓殘響在不同方向以不同速度衰減，依據各方向表面的吸音與散射程度。使用每個音源的起始位置。",
     "Levels at the microphone · whole-scene average": "麥克風收到的音量 · 整段平均",

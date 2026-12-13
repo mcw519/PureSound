@@ -310,6 +310,11 @@ waveforms, in **Listen** and **Inspect audio** alike, run the improvement per
 score, because the reference is silent there, are shaded. Playing moves the sources on
 the plan and in the 3-D view. The word check transcribes tracks when you want WER.
 
+When too little speech remains in the reference after removing silence, STOI
+shows **—**. The report records `null` and flags `unavailable.stoi` as
+`insufficient_frames` for that policy. Paired STOI comparisons skip that clip.
+Other metrics are evaluated independently.
+
 **Run on this device** runs the same model in the browser (see
 [On this device](web.md#on-this-device)) and adds it as a track, with its difference from the
 server's output.

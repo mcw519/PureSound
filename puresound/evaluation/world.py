@@ -153,6 +153,7 @@ def world_metrics(rendered, enhanced):
                 }
             )
         active = np.var(reference.astype(float)) > 1e-12
+        unavailable = {}
         result[policy] = {
             "windows": windows,
             "failure_intervals": failure_intervals(windows),
@@ -160,7 +161,11 @@ def world_metrics(rendered, enhanced):
             "input": reference_metrics(reference, rendered.mixture, sr)
             if active
             else None,
-            "output": reference_metrics(reference, enhanced, sr) if active else None,
+            "output": reference_metrics(reference, enhanced, sr, unavailable=unavailable)
+            if active
+            else None,
             "purpose": PURPOSES[policy],
         }
+        if unavailable:
+            result[policy]["unavailable"] = unavailable
     return result

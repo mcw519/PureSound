@@ -22,6 +22,8 @@ from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
+from puresound.evaluation.reference import stoi_score
+
 #: Frame length of the per-frame effective-SNR lane; the deck's level lane uses 20 ms too.
 FRAME_SECONDS = 0.02
 #: Frames whose target is below this are silence; a ratio against them means nothing.
@@ -169,12 +171,7 @@ def score_pair(target, estimate, sample_rate: int) -> dict[str, Optional[float]]
     if result["si_sdr_db"] is None:
         return result
     clean, guess = (part.astype(np.float32) for part in _trimmed(target, estimate))
-    try:
-        from pystoi import stoi
-
-        result["stoi"] = float(stoi(clean, guess, sample_rate))
-    except Exception:
-        pass
+    result["stoi"] = stoi_score(clean, guess, sample_rate)
     if sample_rate == 16000:
         try:
             from pesq import pesq
