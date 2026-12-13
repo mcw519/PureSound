@@ -352,7 +352,7 @@
       message = "";
       refreshStatus();
       analysisRequest.load({
-        scene: snapshotScene, time_s: time, source_id: sourceId,
+        scene: snapshotScene, time_s: time, source_id: sourceId, assets: assets(),
         frequency_hz: selectedFrequency, view: selectedView,
       }, {
         done(data) {

@@ -48,6 +48,20 @@ def test_path_and_solo(tmp_path):
     token, name = url.split("/")[-2:]
     audio, rate = sf.read(io.BytesIO(service.run_output(token, name).data))
     assert rate == 16000 and np.max(abs(audio)) == pytest.approx(0.8)
+    # An audition is a throwaway clip: it takes no place in the run history.
+    assert service.runs.get(token, name) is None
+    assert not list((tmp_path / "runs").glob("*"))
+    upload = service.uploads.put(b"not audio", "clip.wav")["upload_id"]
+    asset = payload["scene"]["sources"][0]["asset_id"]
+    with pytest.raises(WebServiceError, match="not readable audio"):
+        service.analyze_world(
+            dict(
+                payload,
+                view="path",
+                event_id=reflection["event_id"],
+                assets={asset: {"upload_id": upload}},
+            )
+        )
     moved = service.analyze_world(dict(payload, time_s=4.0))
     assert moved["paths"][0]["delay_ms"] < report["paths"][0]["delay_ms"]
     with pytest.raises(WebServiceError):

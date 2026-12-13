@@ -96,6 +96,7 @@ test('the 3D receiver updates its marker, stand, direction and path endpoints', 
   assert.equal(sourceDrop.geometry.points, undefined);
   assert(Math.abs(view.micArrow.direction.x) < 1e-12);
   assert.equal(view.micArrow.direction.z, -1);
+  assert.equal(view.micArrow.visible, true);
   assert(view.requested);
 });
 

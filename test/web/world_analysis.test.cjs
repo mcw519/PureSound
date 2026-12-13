@@ -59,3 +59,31 @@ test("the heatmap separates missing values from the color scale and exposes cell
   assert.match(map, /data-analysis-map-value role="status">X 3\.00 m · Y 1\.00 m · Unavailable grid value/);
   assert.match(map, /<span>-10\.0 dB<\/span><span>-5\.0 dB<\/span><span>0\.0 dB<\/span>/);
 });
+
+test("snapshot and map requests carry the asset references of added sources", () => {
+  const listeners = {};
+  const parts = {};
+  const element = id => ({
+    value: "", hidden: false, textContent: "", innerHTML: "",
+    addEventListener(type, handler) { listeners[`${id}:${type}`] = handler; },
+    querySelector: () => null, hasAttribute: () => false, pause() {},
+  });
+  const panel = { ...element("panel"), open: true, querySelector: id => (parts[id] ??= element(id)) };
+  const bodies = [];
+  // "+ Talker" and "Duplicate" give IDs that are not sample names; only this map resolves them.
+  const assets = { "copy-1": { sample: "speaker-a" } };
+  const scene = { rir_algorithm: "v2", duration_s: 5 };
+  const analysis = A.create(panel, {
+    api: (url, options) => { bodies.push(JSON.parse(options.body)); return new Promise(() => {}); },
+    t: text => text, scene: () => scene, assets: () => assets, pauseScene() {},
+  });
+  parts["#world-analysis-view"].value = "snapshot";
+  parts["#world-analysis-frequency"].value = "1000";
+  analysis.update({ scene, revision: 1, sourceId: "copy-1", time: 0, playing: false, editing: false, active: true });
+  listeners["#world-analysis-update:click"]();
+  parts["#world-analysis-view"].value = "map";
+  listeners["#world-analysis-view:change"]();
+  listeners["#world-analysis-update:click"]();
+  assert.deepEqual(bodies.map(body => body.view), ["snapshot", "map"]);
+  for (const body of bodies) assert.deepEqual(body.assets, assets);
+});

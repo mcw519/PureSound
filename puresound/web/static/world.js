@@ -801,7 +801,8 @@
 
   function receiverPathSettings(open) {
     const scene = state.scene;
-    if (scene.rir_algorithm !== "v2") return "";
+    // Legacy still lists a path made in V2, so that its points can be removed there.
+    if (scene.rir_algorithm !== "v2" && !scene.receiver_keyframes?.length) return "";
     const keys = M.receiverKeys(scene);
     const fields = KEY_FIELDS.filter(([, , , extra]) => state.heights || !extra);
     return `<details class="world-v2-group" data-v2-group="receiver-path"${open.has("receiver-path") ? " open" : ""}><summary>${esc(t("Microphone path"))}</summary><div>
@@ -811,7 +812,7 @@
         const values = { time: key.time_s, x: key.position_m[0], y: key.position_m[1], z: key.position_m[2], yaw: key.yaw_deg || 0, pitch: key.pitch_deg || 0 };
         return `<tr data-receiver-row="${k}"><td><button type="button" class="world-key-index" data-action="seek-receiver" data-receiver-key="${k}">${k + 1}</button></td>${fields.map(([field, label, step]) => `<td><input class="control world-cell-input" type="number" step="${step}" value="${esc(round(values[field]))}" data-receiver-key="${k}" data-field="${field}" aria-label="${esc(t("Microphone keyframe {n}, {field}", { n: k + 1, field: label() }))}"${k === 0 ? " readonly" : ""}/></td>`).join("")}<td><button class="button button-ghost button-icon button-small" type="button" data-action="delete-receiver" data-receiver-key="${k}" aria-label="${esc(t("Delete keyframe {n}", { n: k + 1 }))}"${k === 0 ? " disabled" : ""}>×</button></td></tr>`;
       }).join("")}</tbody></table></div>
-      <button class="button button-secondary button-small" type="button" data-action="add-receiver"${keys.length >= 64 ? " disabled" : ""}>${esc(t("Add microphone keyframe"))}</button>
+      <button class="button button-secondary button-small" type="button" data-action="add-receiver"${keys.length >= 64 || scene.rir_algorithm !== "v2" ? " disabled" : ""}>${esc(t("Add microphone keyframe"))}</button>
       <small class="field-hint">${esc(t("Adds a point at the timeline position, or at the end when the timeline is at zero. The first row follows the microphone settings above."))}</small>
     </div></details>`;
   }

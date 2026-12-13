@@ -187,6 +187,8 @@ class RoomView {
     this.micBall = mic;
     this.micStand = this.stand(receiver, MIC);
     this.micArrow = new THREE.ArrowHelper(new THREE.Vector3(1, 0, 0), receiver, 0.28, MIC, 0.07, 0.045);
+    // A pipeline room gives no microphone orientation; the arrow appears once one is set.
+    this.micArrow.visible = false;
     this.room.add(mic, this.micStand, this.micArrow);
     const micLabel = label("mic", "#6fd3db", 0.2);
     micLabel.position.copy(receiver).add(new THREE.Vector3(0, 0.3, 0));
@@ -305,6 +307,7 @@ class RoomView {
     ring.position.set(next.x, 0.004, next.z);
     const yaw = (orientation.yaw_deg || 0) * Math.PI / 180;
     const pitch = (orientation.pitch_deg || 0) * Math.PI / 180;
+    this.micArrow.visible = true;
     this.micArrow.position.copy(next);
     this.micArrow.setDirection(new THREE.Vector3(Math.cos(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.sin(yaw) * Math.cos(pitch)));
     for (const entry of this.sources) {

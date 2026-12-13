@@ -942,6 +942,8 @@ class WebService:
         # the playground history: neither may push the other out.
         self.pipeline_jobs = InferenceJobStore(max_jobs=16)
         self.pipeline_runs = RunStore(max_runs=_PIPELINE_RUNS)
+        # Path auditions are throwaway clips and stay out of the run history too.
+        self.path_clips = RunStore(max_runs=4)
         #: The tracing function; None loads puresound.evaluation.pipeline_trace
         #: on first use. Tests substitute their own.
         self.trace_row: Callable[..., dict[str, Any]] | None = None
@@ -1475,7 +1477,7 @@ class WebService:
                 raise ValueError("unknown source")
             assets = world.load_assets(spec, payload.get("assets", {}), self.static_dir, self._upload_path)
             clip = acoustic_snapshot(*args, event_id=payload["event_id"], dry=assets[source.asset_id])
-            token = self.runs.put({"path": StoredOutput(
+            token = self.path_clips.put({"path": StoredOutput(
                 _float_wav(clip, spec.sample_rate), "audio/wav", "path.wav", 0.0,
             )})
             return {"audio_url": f"/api/runs/{token}/path"}
@@ -1575,7 +1577,11 @@ class WebService:
     # Pipeline inspector -----------------------------------------------------------
     def run_output(self, token: str, output_name: str) -> StoredOutput | None:
         """A stored output of a playground run or of a pipeline trace."""
-        return self.runs.get(token, output_name) or self.pipeline_runs.get(token, output_name)
+        return (
+            self.runs.get(token, output_name)
+            or self.pipeline_runs.get(token, output_name)
+            or self.path_clips.get(token, output_name)
+        )
 
     def pipeline_overview(self) -> dict[str, Any]:
         return {**self.pipeline.status(), "recipes": self.pipeline.recipes(), "samples": self.pipeline.samples()}

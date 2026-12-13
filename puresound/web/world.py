@@ -143,12 +143,15 @@ def load_assets(spec, refs, static_dir, upload_path):
 
 def load_world_clip(path, sample_rate):
     """Use identical asset validation and downmix for uploads and renders."""
-    info = sf.info(path)
-    if info.duration > 120 or info.channels > 2 or info.frames < 1:
-        raise ValueError(
-            "assets must be nonempty mono/stereo audio under two minutes"
-        )
-    audio, rate = sf.read(path, dtype="float32", always_2d=True)
+    try:
+        info = sf.info(path)
+        if info.duration > 120 or info.channels > 2 or info.frames < 1:
+            raise ValueError(
+                "assets must be nonempty mono/stereo audio under two minutes"
+            )
+        audio, rate = sf.read(path, dtype="float32", always_2d=True)
+    except sf.LibsndfileError as exc:  # uploads are stored without being decoded
+        raise ValueError("asset is not readable audio") from exc
     audio = audio.mean(axis=1)
     if rate != sample_rate:
         divisor = np.gcd(rate, sample_rate)
