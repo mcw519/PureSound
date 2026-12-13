@@ -31,7 +31,7 @@ python -m tools.search_world replay.json --replay run-01/stress/stress-000.npz \
   --models noise-suppression-dpcrn-mamba-v2 noise-suppression-dpcrn-mamba-v3
 ```
 
-重播一律以存檔的輸入與三條參考音軌評分。比對 `baseline` 與 `current` 時，請保留原模型權重，並使用能唯一辨識版本的名稱。用 `--replay-mode` 或 Python 的 `replay(path, models, mode=...)` 選擇重建方式。
+v2 案例以存檔的輸入與三條參考音軌評分。比對 `baseline` 與 `current` 時，請保留原模型權重，並使用能唯一辨識版本的名稱。用 `--replay-mode` 或 Python 的 `replay(path, models, mode=...)` 選擇重建方式。
 
 | 模式 | 重建方式與結果 |
 | --- | --- |
@@ -52,6 +52,30 @@ python -m tools.search_world replay.json --replay run-01/stress/stress-000.npz \
 新報告的 `reference_domain` 標明實際評分使用的聲學（`acoustic`）或裝置（`device`）參考。
 兩者的 `reference_window_domain` 都是 `acoustic`。回歸案例只保存評分用的三條參考，
 若要比對裝置處理前後的訊號，請使用完整的場景 ZIP 或資料集。
+
+### 重播或升級 v1 案例
+
+回歸案例和場景各自管理版本。v1 案例保存乾聲、歷史評分與輸入 SHA256，沒有原始混音
+或參考音軌雜湊。`load_case(path)` 驗證場景與乾聲後回傳 `(case, historical_report, None)`。
+
+使用預設的 `compare` 模式會重建一次混音，在模型推論前驗證輸入。成功時
+`renderer_drift.status` 為 `input_verified`。由於無法驗證當時的參考音軌，即使模型
+輸出相同，評分仍可能不同。`stored` 與 `strict` 需要 v2 保存的音訊。
+
+```sh
+python -m tools.search_world replay-v1.json --replay old/stress-000.npz \
+  --models noise-suppression-dpcrn-mamba-v2
+python -m tools.search_world upgraded.npz --upgrade old/stress-000.npz \
+  --models noise-suppression-dpcrn-mamba-v2
+```
+
+`upgrade_case(source, destination, models)` 與 `--upgrade` 會把驗證過的輸入、目前的
+參考音軌，以及指定模型重新計算的分數另存為 v2。原始報告保留在
+`baseline.migration.original_baseline`，既有檔案不會被覆寫。若輸入雜湊不符，重播
+與升級會在評分前停止。請核對原渲染器、設定與增益。
+
+失效搜尋可混用 v1 和 v2 案例，依歷史分數篩選。建立資料集時會在渲染階段核對入選的
+v1 原始混音雜湊，全部通過後才發布資料集。增強變體會刻意改變輸入，不沿用原始雜湊。
 
 ## 建立隔離資料集
 

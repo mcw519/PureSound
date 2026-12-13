@@ -9,10 +9,11 @@ from pathlib import Path
 import numpy as np
 
 from puresound.audio.rir.render.dynamic import DynamicSceneRender, render_dynamic_scene
-from puresound.audio.rir.scene.dynamic import DynamicSceneSpec
+from puresound.audio.rir.scene.dynamic import DynamicSceneSpec, migrate_render_settings
 from puresound.evaluation.world import PURPOSES, world_metrics
 
 CASE_VERSION = "puresound.world-regression.v2"
+LEGACY_CASE_VERSION = "puresound.world-regression.v1"
 REPLAY_MODES = ("stored", "compare", "strict")
 
 
@@ -47,6 +48,14 @@ def _render_info(metadata):
 
 
 def _same_scene(a, b):
+    if a == b:
+        return True
+    # Disabled historical settings carry no acoustic information. Keep the
+    # original record intact, and never equate active scattering with its removal.
+    a, changed_a = migrate_render_settings(a)
+    b, changed_b = migrate_render_settings(b)
+    if changed_a or changed_b:
+        return False
     # JSON turns tuples into lists and the parser normalizes 65 to 65.0.
     return a == b or json.loads(json.dumps(a)) == json.loads(json.dumps(b))
 
@@ -61,6 +70,9 @@ class WorldCase:
     scene: DynamicSceneSpec
     assets: dict
     group: str
+    # A mined v1 failure has no stored audio. Verify its original input at
+    # dataset render time, without re-rendering every candidate during mining.
+    legacy_input_sha256: str | None = None
 
     def __post_init__(self):
         _check_group(self.group)
@@ -170,6 +182,10 @@ def save_case(path, case, report, *, render=None):
     supply its original render explicitly."""
     scene = case.scene.to_dict()
     hashes = case.hashes
+    if "reference_sha256" not in report:
+        raise ValueError(
+            "v1 has no scored recordings. Use upgrade_case to re-score it."
+        )
     if report["assets"] != hashes or not _same_scene(report["scene"], scene):
         raise ValueError("case assets differ from evaluation")
     if render is None:
@@ -182,7 +198,7 @@ def save_case(path, case, report, *, render=None):
     record = dict(
         version=CASE_VERSION,
         group=case.group,
-        scene=scene,
+        scene=report["scene"],
         baseline=report,
     )
     clips = {f"clip_{k}": np.asarray(case.assets[k], dtype="<f4") for k in hashes}
@@ -200,7 +216,7 @@ def _load_bundle(path):
     """Check the recording independently of the installed scene parser."""
     with np.load(path, allow_pickle=False) as data:
         record = json.loads(data["record"].item())
-        if record["version"] != CASE_VERSION:
+        if record["version"] not in (CASE_VERSION, LEGACY_CASE_VERSION):
             raise ValueError("unsupported regression version")
         _check_group(record["group"])
         baseline = record["baseline"]
@@ -209,7 +225,17 @@ def _load_bundle(path):
         scene = record["scene"]
         if scene["sample_rate"] != 16000:
             raise ValueError("expected 16 kHz regression audio")
-        assets = {k: data[f"clip_{k}"] for k in baseline["assets"]}
+        checksum = baseline.get("input_sha256")
+        if (
+            not isinstance(checksum, str)
+            or len(checksum) != 64
+            or any(c not in "0123456789abcdef" for c in checksum)
+        ):
+            raise ValueError("invalid regression input hash")
+        try:
+            assets = {k: data[f"clip_{k}"] for k in baseline["assets"]}
+        except KeyError as exc:
+            raise ValueError("missing regression asset") from exc
         if {s["asset_id"] for s in scene["sources"]} != set(assets) or any(
             x.ndim != 1
             or not x.size
@@ -218,8 +244,23 @@ def _load_bundle(path):
             for k, x in assets.items()
         ):
             raise ValueError("regression asset hash mismatch")
-        mixture = data["input"]
-        references = {k: data[f"reference-{k}"] for k in baseline["reference_sha256"]}
+        if record["version"] == LEGACY_CASE_VERSION:
+            # v1 stored dry assets and scores only. Never classify a fresh
+            # reconstruction as the audio the original models actually saw.
+            if "reference_sha256" in baseline or any(
+                k == "input" or k.startswith("reference-") for k in data.files
+            ):
+                raise ValueError("inconsistent v1 regression bundle")
+            return record, assets, None
+        try:
+            mixture = data["input"]
+            references = {
+                k: data[f"reference-{k}"] for k in baseline["reference_sha256"]
+            }
+        except KeyError as exc:
+            raise ValueError(
+                "missing stored regression audio or reference hashes"
+            ) from exc
         _check_audio(mixture, references)
         if not _matches_scored(baseline, mixture, references):
             raise ValueError("stored audio differs from baseline")
@@ -251,10 +292,47 @@ def _parse_case(record, assets):
 
 
 def load_case(path):
-    """Return the typed scene, baseline report and the scored audio."""
+    """Return the scene, historical baseline and scored audio (None for v1).
+
+    Loading validates the dry clips without requiring a render. Replay and
+    upgrade verify the v1 input checksum before running any model.
+    """
     record, assets, stored = _load_bundle(path)
-    baseline = EvaluationReport(stored, **record["baseline"])
+    baseline = record["baseline"]
+    if stored is not None:
+        baseline = EvaluationReport(stored, **baseline)
     return _parse_case(record, assets), baseline, stored
+
+
+def _score_legacy(case, baseline, models):
+    render = render_dynamic_scene(case.scene, case.assets)
+    _check_audio(render.mixture, render.references)
+    actual = digest(render.mixture)
+    if actual != baseline["input_sha256"]:
+        raise ValueError(
+            f"v1 input hash mismatch: expected {baseline['input_sha256']}, got {actual}. "
+            "Reconstruct with the original renderer and settings."
+        )
+    return _score(case.scene.to_dict(), case.hashes, render, models)
+
+
+def upgrade_case(source, destination, models):
+    """Create a new v2 baseline from a verified v1 input and fresh scores."""
+    _check_models(models)
+    case, baseline, stored = load_case(source)
+    if stored is not None:
+        raise ValueError("upgrade requires a v1 regression case")
+    if Path(destination).exists():
+        raise FileExistsError(f"destination already exists: {destination}")
+    report = _score_legacy(case, baseline, models)
+    report["migration"] = {
+        "source_version": LEGACY_CASE_VERSION,
+        "input_sha256_verified": True,
+        "original_references_verified": False,
+        "original_baseline": baseline,
+    }
+    save_case(destination, case, report)
+    return report
 
 
 def _difference_db(stored, current):
@@ -300,12 +378,30 @@ def _renderer_drift(case, stored):
 
 
 def replay(path, models, *, mode="compare"):
-    """Score stored audio first. Optionally compare or require exact reconstruction."""
+    """Score stored v2 audio or reconstruct the verified v1 input in compare mode."""
     if mode not in REPLAY_MODES:
         raise ValueError(f"unsupported replay mode: {mode}")
     _check_models(models)
     record, assets, stored = _load_bundle(path)
     baseline = record["baseline"]
+    if stored is None:
+        if mode != "compare":
+            raise ValueError(
+                f"{mode} requires v2 recordings. Use compare or upgrade the v1 case first."
+            )
+        case = _parse_case(record, assets)
+        current = _score_legacy(case, baseline, models)
+        return {
+            "baseline": baseline,
+            "current": current,
+            "renderer_drift": {
+                "status": "input_verified",
+                "source_version": LEGACY_CASE_VERSION,
+                "input_sha256_verified": True,
+                "original_references_verified": False,
+                **_render_info(current),
+            },
+        }
     current = _score(record["scene"], baseline["assets"], stored, models)
     drift = {"status": "skipped"}
     if mode != "stored":

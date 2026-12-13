@@ -16,6 +16,7 @@ from puresound.evaluation.world_search import (
     replay,
     search_extremes,
     search_room,
+    upgrade_case,
 )
 from puresound.inference import load_model
 from puresound.web.measurements import align_streaming_output
@@ -99,7 +100,16 @@ def main():
     parser.add_argument("--budget", type=int, default=21)
     parser.add_argument("--threshold", type=float, default=3)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--replay", type=Path)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument(
+        "--replay", type=Path, help="score a v2 recording or verify and reconstruct v1"
+    )
+    action.add_argument(
+        "--upgrade",
+        type=Path,
+        metavar="V1_CASE",
+        help="verify a v1 input and save a new v2 baseline with the selected models",
+    )
     parser.add_argument(
         "--replay-mode",
         choices=REPLAY_MODES,
@@ -109,6 +119,12 @@ def main():
     if args.replay_mode and not args.replay:
         parser.error("--replay-mode requires --replay")
     models = {v: catalog_model(v) for v in args.models}
+    if args.upgrade:
+        try:
+            upgrade_case(args.upgrade, args.output, models)
+        except (ValueError, FileExistsError) as exc:
+            parser.exit(1, f"Upgrade failed: {exc}\n")
+        return
     if args.replay:
         failure = None
         try:
@@ -116,6 +132,8 @@ def main():
         except RendererDriftError as exc:
             failure = str(exc)
             result = exc.report
+        except ValueError as exc:
+            parser.exit(1, f"Replay failed: {exc}\n")
         with args.output.open("x") as f:
             json.dump(result, f, allow_nan=False, indent=2)
         if failure:

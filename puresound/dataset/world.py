@@ -56,6 +56,7 @@ def variants(case: WorldCase, count, seed):
         yield replace(
             case,
             scene=replace(scene, seed=render_seed, room=room, sources=tuple(sources)),
+            legacy_input_sha256=None,
         )
 
 
@@ -65,7 +66,7 @@ def mine_failures(paths, *, model, policy="target", threshold_db=3.0):
         raise ValueError("invalid mining criteria")
     seen = set()
     for path in sorted(map(Path, paths)):
-        case, report, _ = load_case(path)
+        case, report, stored = load_case(path)
         if model not in report["models"]:
             raise ValueError(f"missing model version {model}")
         scores = report["models"][model]["metrics"][policy]
@@ -76,6 +77,8 @@ def mine_failures(paths, *, model, policy="target", threshold_db=3.0):
         ):
             continue
         seen.add(key)
+        if stored is None:
+            case = replace(case, legacy_input_sha256=report["input_sha256"])
         yield case
 
 
@@ -109,10 +112,16 @@ def _write_item(job):
     for name, wave in tracks.items():
         if not np.isfinite(wave).all():
             raise ValueError("nonfinite training signal")
+        hashes[name] = digest(wave)
+        if (
+            name == "input"
+            and case.legacy_input_sha256 is not None
+            and hashes[name] != case.legacy_input_sha256
+        ):
+            raise ValueError(f"v1 input hash mismatch for mined case {row['id']}")
         file = target / f"{name}.wav"
         sf.write(file, wave, case.scene.sample_rate, subtype="FLOAT")
         paths[name] = file.relative_to(root).as_posix()
-        hashes[name] = digest(wave)
     metadata = target / "metadata.json"
     metadata.write_text(
         json.dumps(rendered.metadata, allow_nan=False, sort_keys=True, indent=2) + "\n"

@@ -23,6 +23,7 @@ from puresound.evaluation.world_search import (
     save_case,
     search_room,
     search_extremes,
+    upgrade_case,
 )
 from tools.benchmark_world import fixture
 
@@ -232,6 +233,212 @@ def recording(tmp_path):
     path = tmp_path / "recording.npz"
     save_case(path, data, evaluate_versions(data, models))
     return path, models
+
+
+@pytest.fixture
+def legacy_recording(tmp_path):
+    # Match the original v1 writer. It had neither reference hashes nor recordings.
+    data = case()
+    scene = data.scene.to_dict()
+    scene["render_settings"].update(surface_scattering=False, scattering_branches=4)
+    result = evaluate_versions(data, {"old": lambda x, sr: x * 0})
+    baseline = {
+        "scene": scene,
+        "renderer": "puresound.dynamic_geometric_fdn.v2.3",
+        "assets": data.hashes,
+        "input_sha256": result["input_sha256"],
+        "models": result["models"],
+    }
+    record = dict(
+        version="puresound.world-regression.v1",
+        scene=scene,
+        baseline=baseline,
+        group=data.group,
+    )
+    path = tmp_path / "v1.npz"
+    np.savez_compressed(
+        path,
+        record=json.dumps(record),
+        **{f"clip_{k}": data.assets[k].astype("<f4") for k in data.hashes},
+    )
+    return path
+
+
+def test_v1_read_and_replay_verify_only_the_available_evidence(legacy_recording):
+    path = legacy_recording
+    models = {"new": lambda x, sr: x}
+    with patch.object(
+        world_search, "render_dynamic_scene", wraps=render_dynamic_scene
+    ) as render:
+        data, old, stored = load_case(path)
+        assert stored is None
+        assert "surface_scattering" in old["scene"]["render_settings"]
+        assert "surface_scattering" not in data.scene.to_dict()["render_settings"]
+        assert "reference_sha256" not in old
+        with pytest.raises(ValueError, match="upgrade_case"):
+            save_case(path.with_name("wrong.npz"), data, old)
+        for mode in ("stored", "strict"):
+            with pytest.raises(ValueError, match="requires v2"):
+                replay(path, models, mode=mode)
+        render.assert_not_called()
+        report = replay(path, models)
+        render.assert_called_once()
+    assert report["baseline"] == old
+    assert report["current"]["input_sha256"] == old["input_sha256"]
+    assert report["current"]["models"]["new"]["output_sha256"] == old["input_sha256"]
+    drift = report["renderer_drift"]
+    assert drift["status"] == "input_verified"
+    assert drift["original_references_verified"] is False
+    assert "error_db" not in drift
+
+
+def test_v1_upgrade_preserves_original_and_rescores_once(legacy_recording):
+    path = legacy_recording
+    original = path.read_bytes()
+    dest = path.with_name("v2.npz")
+    models = {"new": lambda x, sr: x}
+    with patch.object(
+        world_search, "render_dynamic_scene", wraps=render_dynamic_scene
+    ) as render:
+        upgrade_case(path, dest, models)
+        render.assert_called_once()
+        data, baseline, stored = load_case(dest)
+        assert data.group == "family1"
+        assert set(stored.references) == {"target", "speech", "near"}
+        assert set(baseline["models"]) == {"new"}
+        assert baseline["migration"]["original_baseline"] == load_case(path)[1]
+        assert baseline["migration"]["original_references_verified"] is False
+        assert (
+            replay(dest, models, mode="stored")["current"]["models"]
+            == baseline["models"]
+        )
+        render.assert_called_once()
+    assert (
+        replay(dest, models, mode="strict")["renderer_drift"]["status"] == "identical"
+    )
+    with pytest.raises(FileExistsError):
+        upgrade_case(path, path, models)
+    with pytest.raises(ValueError, match="requires a v1"):
+        upgrade_case(dest, path, models)
+    assert path.read_bytes() == original
+
+
+def test_v2_recording_with_retired_settings_can_be_reused(recording):
+    path, models = recording
+    with np.load(path, allow_pickle=False) as data:
+        tracks = dict(data)
+    record = json.loads(tracks["record"].item())
+    for scene in (record["scene"], record["baseline"]["scene"]):
+        scene["render_settings"].update(surface_scattering=False, scattering_branches=4)
+    tracks["record"] = json.dumps(record)
+    np.savez(path, **tracks)
+    data, original, stored = load_case(path)
+    assert (
+        evaluate_versions(data, models, render=stored)["models"] == original["models"]
+    )
+    copy = path.with_name("resaved.npz")
+    save_case(copy, data, original)
+    result = replay(copy, models, mode="strict")
+    assert result["renderer_drift"]["status"] == "identical"
+    assert result["baseline"] == record["baseline"]
+
+
+def test_v1_device_upgrade_separates_old_acoustic_scores_from_new_device_scores(
+    tmp_path,
+):
+    data = case(samples=10000)
+    scene = replace(data.scene, device=DEVICE_PRESETS["smartphone"])
+    render = render_dynamic_scene(scene, data.assets)
+    old = replace(render, references=render.acoustic_references)
+    models = {"pass": lambda x, sr: x}
+    historical = evaluate_versions(replace(data, scene=scene), models, render=old)
+    baseline = {
+        "scene": scene.to_dict(),
+        "assets": data.hashes,
+        "renderer": "old",
+        "input_sha256": historical["input_sha256"],
+        "models": historical["models"],
+    }
+    source = tmp_path / "device-v1.npz"
+    record = dict(
+        version="puresound.world-regression.v1",
+        scene=scene.to_dict(),
+        baseline=baseline,
+        group=data.group,
+    )
+    np.savez(
+        source,
+        record=json.dumps(record),
+        **{f"clip_{k}": data.assets[k].astype("<f4") for k in data.hashes},
+    )
+    dest = tmp_path / "device-v2.npz"
+    upgrade_case(source, dest, models)
+    _, report, stored = load_case(dest)
+    assert report["reference_domain"] == "device"
+    assert report["models"] != historical["models"]
+    assert report["migration"]["original_baseline"]["models"] == historical["models"]
+    np.testing.assert_array_equal(
+        stored.references["target"], render.device_references["target"]
+    )
+
+
+@pytest.mark.parametrize(
+    "problem,match",
+    [
+        ("input", "v1 input hash mismatch"),
+        ("clip", "asset hash mismatch"),
+        ("missing", "missing regression asset"),
+        ("scene", "scene differs"),
+        ("version", "unsupported regression version"),
+        ("mixed", "inconsistent v1"),
+        ("hash", "invalid regression input hash"),
+    ],
+)
+def test_bad_v1_never_scores_or_writes(legacy_recording, problem, match):
+    path = legacy_recording
+    with np.load(path, allow_pickle=False) as data:
+        tracks = dict(data)
+    record = json.loads(tracks["record"].item())
+    if problem == "input":
+        record["baseline"]["input_sha256"] = "0" * 64
+    elif problem == "hash":
+        del record["baseline"]["input_sha256"]
+    elif problem == "clip":
+        tracks["clip_speaker-a"][0] += 1
+    elif problem == "missing":
+        del tracks["clip_speaker-a"]
+    elif problem == "scene":
+        del record["scene"]["render_settings"]["surface_scattering"]
+    elif problem == "mixed":
+        tracks["input"] = np.zeros(5)
+    else:
+        record["version"] = "puresound.world-regression.v3"
+    tracks["record"] = json.dumps(record)
+    np.savez(path, **tracks)
+    models = {"never": lambda x, sr: pytest.fail("model ran")}
+    dest = path.with_name("v2.npz")
+    with pytest.raises(ValueError, match=match):
+        replay(path, models)
+    with pytest.raises(ValueError, match=match):
+        upgrade_case(path, dest, models)
+    assert not dest.exists()
+
+
+def test_cli_upgrade_v1(legacy_recording, monkeypatch):
+    from tools import search_world
+
+    path = legacy_recording
+    dest = path.with_name("v2.npz")
+    monkeypatch.setattr(search_world, "catalog_model", lambda name: lambda x, sr: x)
+    args = ["search_world", str(dest), "--models", "new", "--upgrade", str(path)]
+    monkeypatch.setattr(sys, "argv", args)
+    search_world.main()
+    assert load_case(dest)[1]["migration"]["input_sha256_verified"]
+    for extra in (["--replay", str(path)], ["--replay-mode", "stored"]):
+        monkeypatch.setattr(sys, "argv", [*args, *extra])
+        with pytest.raises(SystemExit) as failure:
+            search_world.main()
+        assert failure.value.code == 2
 
 
 @pytest.mark.parametrize("stage", ["_parse_case", "render_dynamic_scene"])

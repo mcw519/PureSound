@@ -31,7 +31,7 @@ python -m tools.search_world replay.json --replay run-01/stress/stress-000.npz \
   --models noise-suppression-dpcrn-mamba-v2 noise-suppression-dpcrn-mamba-v3
 ```
 
-Replay always scores models against the saved input and three references. Keep the original weights and use distinct model names when comparing `baseline` and `current`. Select a reconstruction check with `--replay-mode` or Python's `replay(path, models, mode=...)`.
+For v2 cases, replay scores models against the saved input and three references. Keep the original weights and use distinct model names when comparing `baseline` and `current`. Select a reconstruction check with `--replay-mode` or Python's `replay(path, models, mode=...)`.
 
 | Mode | Reconstruction and result |
 | --- | --- |
@@ -53,6 +53,36 @@ New reports identify the scoring stage in `reference_domain` (`acoustic` or
 `device`). Both use `acoustic` for `reference_window_domain`. Regression
 bundles store only the three scored references. Use a complete scene ZIP or
 dataset to compare the signals before and after microphone processing.
+
+### Replay or upgrade a v1 case
+
+The regression case version is independent of the scene version. A v1 case
+contains dry clips, historical scores and the input SHA256. It lacks an input
+recording and reference hashes. `load_case(path)` returns
+`(case, historical_report, None)` after validating the scene and dry clips.
+
+Use the default `compare` mode to reconstruct once and verify the input
+before inference. The report marks `renderer_drift.status` as `input_verified`.
+The original references cannot be verified, so scores can differ even with
+identical model output. Both `stored` and `strict` require v2 audio.
+
+```sh
+python -m tools.search_world replay-v1.json --replay old/stress-000.npz \
+  --models noise-suppression-dpcrn-mamba-v2
+python -m tools.search_world upgraded.npz --upgrade old/stress-000.npz \
+  --models noise-suppression-dpcrn-mamba-v2
+```
+
+`upgrade_case(source, destination, models)` and `--upgrade` create a new v2
+file with the verified input, current references and fresh scores from the
+selected models. `baseline.migration.original_baseline` preserves the original
+report. Existing files are never overwritten. A mismatched input stops replay
+or upgrade before scoring. Check the original renderer, settings and gains.
+
+Failure mining can use v1 and v2 files together. It selects by historical
+scores. The builder checks each selected v1 input hash during rendering,
+before publishing the dataset. Augmented variants have intentionally different
+inputs and do not inherit the original checksum.
 
 ## Build isolated splits
 

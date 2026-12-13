@@ -102,6 +102,42 @@ def test_reproducible_augmentation_and_mining(tmp_path):
         list(mine_failures([path], model="missing"))
 
 
+def test_v1_mining_verifies_original_at_build_and_allows_variants(tmp_path):
+    case = family(0)
+    report = evaluate_versions(case, {"old": lambda x, sr: x * 0})
+    scene = case.scene.to_dict()
+    scene["render_settings"].update(surface_scattering=False, scattering_branches=4)
+    baseline = dict(
+        scene=scene,
+        assets=case.hashes,
+        renderer="old",
+        input_sha256=report["input_sha256"],
+        models=report["models"],
+    )
+    path = tmp_path / "v1.npz"
+    record = dict(
+        version="puresound.world-regression.v1",
+        scene=scene,
+        baseline=baseline,
+        group=case.group,
+    )
+    np.savez(
+        path,
+        record=json.dumps(record),
+        **{f"clip_{k}": case.assets[k].astype("<f4") for k in case.hashes},
+    )
+    (mined,) = mine_failures([path, path], model="old")
+    (variant,) = variants(mined, 1, 42)
+    assert variant.legacy_input_sha256 is None
+    output = build_dataset(tmp_path / "paired", {"train": [mined, variant]})
+    assert output["items"][0]["input_sha256"] == baseline["input_sha256"]
+    assert len(WorldDataset(tmp_path / "paired", "train")) == 2
+    changed = replace(mined, legacy_input_sha256="0" * 64)
+    with pytest.raises(ValueError, match="v1 input hash mismatch"):
+        build_dataset(tmp_path / "changed", {"train": [changed]})
+    assert not (tmp_path / "changed").exists()
+
+
 @pytest.mark.parametrize("architecture", ["gain", "dpcrn_mamba"])
 def test_lightning_retraining_and_held_out_regression(tmp_path, monkeypatch, architecture):
     import torch
