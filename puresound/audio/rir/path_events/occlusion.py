@@ -39,7 +39,7 @@ from scipy.special import fresnel
 
 from puresound.audio.rir.path_events.geometry import _path_event_vertices
 from puresound.audio.rir.path_events.schema import PathBandGain, PathEventSet
-from puresound.audio.rir.scene.schema import RoomSceneV2, SceneObject
+from puresound.audio.rir.scene.schema import RoomSceneV2, SceneObject, SurfaceMaterial
 
 FRESNEL_KIRCHHOFF_OCCLUSION_POLICY = "puresound.fresnel_kirchhoff_screen.v1"
 #: Third-octave centres; the insertion loss is smooth on this grid.
@@ -59,6 +59,7 @@ def screen_insertion_gain(
     scene_object: SceneObject,
     *,
     room_height_m: float,
+    material: SurfaceMaterial | None = None,
     sound_speed_m_s: float,
     frequencies_hz: tuple[float, ...] = OCCLUSION_BANDS_HZ,
 ) -> np.ndarray:
@@ -70,6 +71,7 @@ def screen_insertion_gain(
         room_height_m,
         sound_speed_m_s,
         np.asarray(frequencies_hz, dtype=np.float64),
+        material,
     )[0]
 
 
@@ -78,6 +80,7 @@ def apply_fresnel_kirchhoff_occlusion(
     scene: RoomSceneV2,
     *,
     frequencies_hz: tuple[float, ...] = OCCLUSION_BANDS_HZ,
+    panel_openings: tuple = (),
 ) -> PathEventSet:
     """Replace hard object visibility with a band insertion loss per path.
 
@@ -99,6 +102,7 @@ def apply_fresnel_kirchhoff_occlusion(
         stops.extend(vertices[1:])
     starts, stops = np.asarray(starts), np.asarray(stops)
     power = np.ones((len(starts), fine.size))
+    openings = dict(panel_openings)
     for scene_object in objects:
         power *= np.abs(
             _screen_field(
@@ -108,6 +112,8 @@ def apply_fresnel_kirchhoff_occlusion(
                 float(scene.dimensions_m[2]),
                 float(scene.environment.sound_speed_m_s),
                 fine,
+                scene.materials[scene_object.material_id] if scene_object.use_material_spectrum else None,
+                openings.get(scene_object.object_id, 0.0),
             )
         ) ** 2
     per_event = np.multiply.reduceat(power, first_leg, axis=0)
@@ -131,7 +137,7 @@ def apply_fresnel_kirchhoff_occlusion(
     return replace(event_set, events=events, metadata=metadata)
 
 
-def _screen_field(starts, stops, scene_object, room_height_m, sound_speed, frequencies):
+def _screen_field(starts, stops, scene_object, room_height_m, sound_speed, frequencies, material=None, openness=0.0):
     """``U / U0`` of ``(legs, frequencies)`` for legs ``starts -> stops``."""
     legs = stops - starts
     length = np.linalg.norm(legs, axis=1)
@@ -174,7 +180,20 @@ def _screen_field(starts, stops, scene_object, room_height_m, sound_speed, frequ
         high[upright, :, 1] = np.inf
     span = _fresnel_integral(high) - _fresnel_integral(low)
     aperture = span[..., 0] * span[..., 1] / 2j
-    transmission = np.sqrt(float(scene_object.transmission))
+    if openness and scene_object.z_max >= room_height_m - _SURFACE_TOLERANCE_M:
+        # A ceiling extension must vanish as a retractable panel disappears.
+        # Fade it over the final tenth of travel with zero endpoint slopes.
+        remaining = min(1.0, (1.0 - openness) * 10)
+        aperture *= remaining**2 * (3.0 - 2.0 * remaining)
+    if scene_object.use_material_spectrum:
+        if material is None or material.material_id != scene_object.material_id:
+            raise ValueError("spectral screen requires its assigned material")
+        spectrum = material.transmission
+        transmission = np.sqrt(np.interp(
+            np.log2(frequencies), np.log2(spectrum.center_frequencies_hz), spectrum.values
+        ))
+    else:
+        transmission = np.sqrt(float(scene_object.transmission))
     field[near] = 1.0 - (1.0 - transmission) * aperture
     return field
 

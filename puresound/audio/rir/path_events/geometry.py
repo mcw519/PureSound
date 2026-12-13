@@ -50,6 +50,8 @@ def _point_on_segment_2d(
 ) -> bool:
     vector = end - start
     relative = point - start
+    if np.linalg.norm(vector) <= tolerance:
+        return bool(np.linalg.norm(relative) <= tolerance)
     cross = float(vector[0] * relative[1] - vector[1] * relative[0])
     if abs(cross) > tolerance * max(1.0, float(np.linalg.norm(vector))):
         return False
@@ -468,11 +470,12 @@ def _fold_shoebox_position(
     return np.where(wrapped <= dimensions_m, wrapped, period - wrapped)
 
 
-def _shoebox_image_position(
+def shoebox_image_position(
     source_position_m: np.ndarray,
     dimensions_m: np.ndarray,
     image_order_xyz: tuple[int, int, int] | np.ndarray,
 ) -> np.ndarray:
+    """Reflect positions in a rectangular room. Inputs broadcast over xyz triples."""
     order = np.asarray(image_order_xyz, dtype=np.int64)
     translation = np.floor_divide(order + 1, 2)
     parity = np.where(order % 2 == 0, 1.0, -1.0)
@@ -502,7 +505,7 @@ def nearest_shoebox_image_distance(
     """Distance of the closest image in a supplied subset of the lattice."""
     if orders.size == 0:
         return None
-    images = _shoebox_image_position(source_m, dimensions_m, orders)
+    images = shoebox_image_position(source_m, dimensions_m, orders)
     return float(np.min(np.linalg.norm(images - receiver_m, axis=1)))
 
 
@@ -563,7 +566,7 @@ def _batch_shoebox_image_paths(
     indices = np.asarray(orders, dtype=np.int64)
     counts = np.sum(np.abs(indices), axis=1)
     width = int(counts.max())
-    images = _shoebox_image_position(source, dimensions, indices)
+    images = shoebox_image_position(source, dimensions, indices)
     rays = receiver - images
     first = np.floor(np.minimum(images, receiver) / dimensions).astype(np.int64) + 1
     last = np.ceil(np.maximum(images, receiver) / dimensions).astype(np.int64) - 1
@@ -642,7 +645,7 @@ def _ordered_shoebox_image_path(
         "sequential_face_product_diagnostic",
     }:
         raise ValueError("unsupported shoebox edge/corner policy")
-    image = _shoebox_image_position(
+    image = shoebox_image_position(
         source_position_m,
         dimensions_m,
         image_order_xyz,
@@ -752,4 +755,5 @@ __all__ = [
     "apply_scene_object_visibility",
     "segment_intersects_scene_object",
     "segment_scene_object_intersection_interval",
+    "shoebox_image_position",
 ]

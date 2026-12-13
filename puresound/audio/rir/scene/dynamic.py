@@ -11,6 +11,8 @@ import numpy as np
 
 from puresound.audio.rir.contracts import RIRAlgorithm, validate_rir_algorithm
 from puresound.audio.rir.scene.schema import RoomSceneV2
+from puresound.audio.rir.scene.openings import OpeningKeyframe, opening_tracks
+from puresound.audio.rir.scene.device import DEVICE_PRESETS, DeviceSettings
 from puresound.audio.rir.path_events.geometry import segment_intersects_scene_object
 
 DYNAMIC_SCENE_VERSION = "puresound.dynamic_scene.v2"
@@ -27,10 +29,11 @@ MIN_MIC_DISTANCE_M = 0.2
 MAX_KEYFRAMES = 64
 NEAR_RADIUS_RANGE_M = (0.2, 10.0)
 GAIN_RANGE_DB = (-60.0, 24.0)
-MAX_REFLECTION_ORDER = 2
+MAX_REFLECTION_ORDER = 6
+LEGACY_REFLECTION_ORDER = 2
 MAX_SOURCES = 8
-SOURCE_DIRECTIVITIES = ("omnidirectional", "speech_human", "speech_cardioid", "cardioid", "hypercardioid", "figure_eight")
-MIC_DIRECTIVITIES = ("omnidirectional", "cardioid", "hypercardioid", "figure_eight")
+SOURCE_DIRECTIVITIES = ("omnidirectional", "speech_human", "speech_body_3d", "speech_cardioid", "cardioid", "supercardioid", "hypercardioid", "figure_eight")
+MIC_DIRECTIVITIES = ("omnidirectional", "cardioid", "supercardioid", "hypercardioid", "figure_eight")
 RENDER_RANGES = {
     "geometry_step_ms": (5, 25, 1),
     "path_filter_step_ms": (20, 100, 1),
@@ -39,6 +42,9 @@ RENDER_RANGES = {
     "transition_ms": (4, 50, 1),
     "admittance_reference_hz": (250, 2000, 1),
     "late_field_order": (1, 3, 1),
+    "scattering_branches": (1, 8, 1),
+    "modal_crossover_hz": (80, 250, 1),
+    "modal_limit": (8, 256, 1),
     "late_pose_spacing_m": (0.5, 4, 0.1),
     "late_pose_turn_deg": (30, 90, 1),
 }
@@ -46,7 +52,7 @@ RENDER_CHOICES = {
     "fdn_delay_lines": (4, 8, 16, 32),
     "fdn_filter_order": (2, 4, 6),
     "air_filter_taps": (65, 129, 257),
-    "occlusion": ("fresnel_kirchhoff", "visibility", "interactions", "none"),
+    "occlusion": ("fresnel_kirchhoff", "visibility", "interactions", "prism", "none"),
 }
 
 
@@ -69,6 +75,15 @@ class DynamicRenderSettings:
     occlusion: str = "fresnel_kirchhoff"
     air_absorption: bool = True
     directional_decay: bool = False
+    adaptive_sampling: bool = False
+    band_energy_compensation: bool = False
+    spatial_late_correlation: bool = False
+    surface_scattering: bool = False
+    scattering_branches: int = 4
+    hybrid_modal: bool = False
+    modal_crossover_hz: int = 150
+    modal_limit: int = 96
+    prune_early_paths: bool = True
 
     def __post_init__(self):
         for name, (low, high, step) in RENDER_RANGES.items():
@@ -82,12 +97,24 @@ class DynamicRenderSettings:
                 raise ValueError(f"{name} must be one of {choices}")
         if self.path_filter_step_ms < self.geometry_step_ms:
             raise ValueError("path filter step must be at least the geometry step")
+        for name in ("adaptive_sampling", "band_energy_compensation", "spatial_late_correlation", "surface_scattering", "hybrid_modal", "prune_early_paths"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
         if type(self.air_absorption) is not bool or type(self.directional_decay) is not bool:
             raise ValueError("air absorption and directional decay must be boolean")
 
 
 def scene_limits() -> dict[str, Any]:
     """The limits a scene is validated against, for editors to show."""
+    defaults = asdict(DynamicRenderSettings())
+    # Presets tune numerical resolution only. Keep the physical scene intact.
+    reference = {
+        "geometry_step_ms": 5, "path_filter_step_ms": 20,
+        "late_pose_spacing_m": 0.5, "late_pose_turn_deg": 30,
+        "fdn_delay_lines": 32, "fdn_filter_order": 6, "air_filter_taps": 257,
+        "adaptive_sampling": False,
+    }
+    standard = {key: defaults[key] for key in reference}
     return {
         "duration_s": MAX_DURATION_S,
         "speed_m_s": MAX_SPEED_M_S,
@@ -99,7 +126,9 @@ def scene_limits() -> dict[str, Any]:
         "sources": MAX_SOURCES,
         "roles": list(ROLES),
         "reference_rir": list(REFERENCE_RIR_TYPES),
-        "renderer": {"defaults": asdict(DynamicRenderSettings()), "ranges": RENDER_RANGES,
+        "device_presets": {key: asdict(v) for key, v in DEVICE_PRESETS.items()},
+        "renderer": {"defaults": defaults, "ranges": RENDER_RANGES,
+                     "quality": {"standard": standard, "reference": reference},
                      "choices": RENDER_CHOICES, "source_directivities": SOURCE_DIRECTIVITIES,
                      "mic_directivities": MIC_DIRECTIVITIES},
     }
@@ -131,6 +160,15 @@ class DynamicSource:
     gain_db: float = 0.0
     start_s: float = 0.0
     repeat: bool = False
+    trajectory: str = "linear"
+
+    def __post_init__(self):
+        if self.trajectory not in ("linear", "cubic_hermite", "minimum_jerk"):
+            raise ValueError("unsupported source trajectory")
+
+    @property
+    def peak_speed_factor(self):
+        return {"linear": 1.0, "cubic_hermite": 1.5, "minimum_jerk": 1.875}[self.trajectory]
 
     def pose_at(self, times):
         knots = np.array([k.time_s for k in self.keyframes])
@@ -138,9 +176,18 @@ class DynamicSource:
             [(*k.position_m, k.yaw_deg, k.pitch_deg) for k in self.keyframes]
         )
         poses[:, 3:] = np.rad2deg(np.unwrap(np.deg2rad(poses[:, 3:]), axis=0))
-        return np.stack(
-            [np.interp(times, knots, poses[:, i]) for i in range(5)], axis=-1
-        )
+        if self.trajectory == "linear" or len(knots) == 1:
+            return np.stack(
+                [np.interp(times, knots, poses[:, i]) for i in range(5)], axis=-1
+            )
+        times = np.asarray(times)
+        index = np.clip(np.searchsorted(knots, times, side="right") - 1, 0, len(knots) - 2)
+        u = np.clip((times - knots[index]) / (knots[index + 1] - knots[index]), 0, 1)
+        if self.trajectory == "cubic_hermite":
+            weight = u * u * (3 - 2 * u)
+        else:
+            weight = u**3 * (10 - 15 * u + 6 * u**2)
+        return poses[index] + weight[..., None] * (poses[index + 1] - poses[index])
 
 
 @dataclass(frozen=True)
@@ -157,20 +204,40 @@ class DynamicSceneSpec:
     schema_version: str = DYNAMIC_SCENE_VERSION
     rir_algorithm: RIRAlgorithm = "legacy"
     render_settings: DynamicRenderSettings = DynamicRenderSettings()
+    receiver_keyframes: tuple[MotionKeyframe, ...] = ()
+    device: DeviceSettings = DeviceSettings()
+    opening_keyframes: tuple[OpeningKeyframe, ...] = ()
+
+    def receiver_track(self):
+        pose = self.room.receivers[0].pose
+        first = MotionKeyframe(0, tuple(pose.position_m), *pose.orientation_ypr_deg[:2])
+        return DynamicSource("receiver", "receiver", (first, *self.receiver_keyframes))
 
     def __post_init__(self):
         validate_rir_algorithm(self.rir_algorithm)
+        if not isinstance(self.device, DeviceSettings):
+            raise ValueError("invalid device settings")
+        if self.device != DeviceSettings() and self.rir_algorithm != "v2":
+            raise ValueError("device processing requires v2")
+        if max(self.device.low_cut_hz, self.device.high_cut_hz) >= self.sample_rate / 2:
+            raise ValueError("device cutoff must be below Nyquist")
         if self.schema_version != DYNAMIC_SCENE_VERSION:
             raise ValueError("unsupported dynamic scene version")
         if not math.isfinite(self.duration_s) or not 0 < self.duration_s <= MAX_DURATION_S:
             raise ValueError(f"duration must be in (0, {MAX_DURATION_S:g}] seconds")
+        if self.opening_keyframes:
+            if (self.rir_algorithm != "v2" or self.render_settings.occlusion == "none"
+                    or len(self.opening_keyframes) > MAX_KEYFRAMES):
+                raise ValueError("openings require V2, occlusion and at most 64 keys")
+            opening_tracks(self)
+        order_limit = MAX_REFLECTION_ORDER if self.rir_algorithm == "v2" else LEGACY_REFLECTION_ORDER
         if (
             self.sample_rate != 16000
             or type(self.max_order) is not int
-            or not 0 <= self.max_order <= MAX_REFLECTION_ORDER
+            or not 0 <= self.max_order <= order_limit
         ):
             raise ValueError(
-                f"dynamic scenes require 16 kHz and reflection order 0..{MAX_REFLECTION_ORDER}"
+                f"dynamic scenes require 16 kHz and reflection order 0..{order_limit}"
             )
         if type(self.seed) is not int or not 0 <= self.seed < 2**32:
             raise ValueError("seed must be an unsigned 32-bit integer")
@@ -182,7 +249,7 @@ class DynamicSceneSpec:
         if self.reference_rir not in REFERENCE_RIR_TYPES:
             raise ValueError(f"reference_rir must be one of {', '.join(REFERENCE_RIR_TYPES)}")
         if len(self.room.receivers) != 1:
-            raise ValueError("a scene has one fixed receiver")
+            raise ValueError("a scene has one receiver")
         if self.room.receivers[0].directivity_id not in MIC_DIRECTIVITIES or any(
             source.directivity_id not in SOURCE_DIRECTIVITIES for source in self.room.sources
         ):
@@ -218,6 +285,21 @@ class DynamicSceneSpec:
         dims = np.array(self.room.dimensions_m)
         if any(obj.contains_point(mic) for obj in self.room.objects):
             raise ValueError("microphone is inside an obstacle")
+        if self.receiver_keyframes:
+            if self.rir_algorithm != "v2" or len(self.receiver_keyframes) >= MAX_KEYFRAMES:
+                raise ValueError("moving receivers require v2 and at most 63 additional keyframes")
+            receiver = self.receiver_track()
+            for a, b in zip(receiver.keyframes, receiver.keyframes[1:]):
+                if not a.time_s < b.time_s <= self.duration_s:
+                    raise ValueError("receiver times must increase strictly within the scene")
+                start, stop = np.array(a.position_m), np.array(b.position_m)
+                if np.any(stop <= 0) or np.any(stop >= dims):
+                    raise ValueError("receiver must remain inside the room")
+                if np.linalg.norm(stop-start) > MAX_SPEED_M_S*(b.time_s-a.time_s)+1e-9:
+                    raise ValueError("receiver speed exceeds the limit")
+                if any(obj.contains_point(stop) or (np.linalg.norm(stop-start) > 1e-10 and segment_intersects_scene_object(start, stop, obj))
+                       for obj in self.room.objects):
+                    raise ValueError("receiver trajectory crosses an obstacle")
         for source in self.sources:
             if type(source.repeat) is not bool:
                 raise ValueError("source repeat must be boolean")
@@ -244,7 +326,7 @@ class DynamicSceneSpec:
                 point = np.array(k.position_m)
                 if np.any(point <= 0) or np.any(point >= dims):
                     raise ValueError("source position must be inside room walls")
-                if np.linalg.norm(point - mic) < MIN_MIC_DISTANCE_M - 1e-9:
+                if not self.receiver_keyframes and np.linalg.norm(point - mic) < MIN_MIC_DISTANCE_M - 1e-9:
                     raise ValueError(
                         f"source must stay at least {MIN_MIC_DISTANCE_M:g} m from microphone"
                     )
@@ -253,16 +335,19 @@ class DynamicSceneSpec:
             for a, b in zip(knots, knots[1:]):
                 p, q = np.array(a.position_m), np.array(b.position_m)
                 v = q - p
-                if np.linalg.norm(v) / (b.time_s - a.time_s) > MAX_SPEED_M_S + 1e-9:
+                if source.peak_speed_factor * np.linalg.norm(v) / (b.time_s - a.time_s) > MAX_SPEED_M_S + 1e-9:
                     raise ValueError(f"source speed exceeds {MAX_SPEED_M_S:g} m/s")
                 u = np.clip(np.dot(mic - p, v) / max(np.dot(v, v), 1e-20), 0, 1)
-                if np.linalg.norm(p + u * v - mic) < MIN_MIC_DISTANCE_M - 1e-9:
+                if not self.receiver_keyframes and np.linalg.norm(p + u * v - mic) < MIN_MIC_DISTANCE_M - 1e-9:
                     raise ValueError("trajectory passes too close to microphone")
                 if np.linalg.norm(v) > 1e-10 and any(
                     segment_intersects_scene_object(p, q, obj)
                     for obj in self.room.objects
                 ):
                     raise ValueError("trajectory crosses an obstacle")
+
+            if self.receiver_keyframes:
+                _check_separation(source, receiver)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -278,6 +363,11 @@ class DynamicSceneSpec:
             "late_reverb": self.late_reverb,
             "rir_algorithm": self.rir_algorithm,
             "render_settings": asdict(self.render_settings),
+            **({"device": asdict(self.device)} if self.device != DeviceSettings() else {}),
+            **({"opening_keyframes": [asdict(k) for k in self.opening_keyframes]}
+               if self.opening_keyframes else {}),
+            **({"receiver_keyframes": [asdict(k) for k in self.receiver_keyframes]}
+               if self.receiver_keyframes else {}),
         }
 
     @classmethod
@@ -297,9 +387,34 @@ class DynamicSceneSpec:
                 **data,
                 "room": RoomSceneV2.from_dict(data["room"]),
                 "sources": tuple(sources),
+                "device": DeviceSettings(**data.get("device", {})),
+                "opening_keyframes": tuple(
+                    OpeningKeyframe(**k) for k in data.get("opening_keyframes", ())
+                ),
+                "receiver_keyframes": tuple(
+                    MotionKeyframe(**{**k, "position_m": tuple(k["position_m"])})
+                    for k in data.get("receiver_keyframes", ())
+                ),
                 "render_settings": DynamicRenderSettings(**data.get("render_settings", {})),
             }
         )
+
+
+def _check_separation(source, receiver):
+    """Minimize squared separation on each common polynomial segment."""
+    times = sorted({k.time_s for track in (source, receiver) for k in track.keyframes})
+    degree = {"linear": 1, "cubic_hermite": 3, "minimum_jerk": 5}[source.trajectory]
+    # Chebyshev nodes avoid fitting in large absolute time coordinates.
+    nodes = np.polynomial.chebyshev.chebpts2(degree + 1)
+    for start, end in zip(times, times[1:]):
+        instants = start + (nodes + 1) * (end - start) / 2
+        relative = source.pose_at(instants)[:, :3] - receiver.pose_at(instants)[:, :3]
+        coeffs = np.polynomial.chebyshev.chebfit(nodes, relative, degree)
+        squared = sum(np.polynomial.Chebyshev(c)**2 for c in coeffs.T)
+        roots = squared.deriv().roots()
+        interior = roots.real[(abs(roots.imag) < 1e-7) & (abs(roots.real) < 1)]
+        if np.min(squared(np.r_[-1, interior, 1])) < (MIN_MIC_DISTANCE_M - 1e-9)**2:
+            raise ValueError("trajectory passes too close to moving microphone")
 
 
 def _from_v1(data):

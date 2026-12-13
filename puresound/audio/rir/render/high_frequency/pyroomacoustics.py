@@ -102,6 +102,7 @@ class PyroomacousticsHighFrequencyBackend:
         alpha_by_pattern = {
             "speech_cardioid": 0.5,
             "cardioid": 0.5,
+            "supercardioid": 0.37,
             "hypercardioid": 0.25,
             "figure_eight": 0.0,
         }

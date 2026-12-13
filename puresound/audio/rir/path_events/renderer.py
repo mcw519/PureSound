@@ -21,6 +21,7 @@ from puresound.audio.rir.physics.impedance.admittance import (
     first_order_reflection_polynomials,
 )
 from puresound.audio.rir.path_events.band_filter import minimum_phase_band_filter
+from puresound.audio.rir.path_events.surface_scattering import SCATTER_MODEL, scatter_phase
 from puresound.audio.rir.path_events.fractional_delay import (
     WINDOWED_SINC_HALF_WIDTH,
     causal_wideband_kernel,
@@ -152,6 +153,8 @@ def render_path_events(
         return cached
 
     def apply_path_filters(event: PathEvent, response: np.ndarray) -> np.ndarray:
+        if event.scattering_model == SCATTER_MODEL:
+            response = scatter_phase(response, event.event_id, sample_rate)
         if event.band_gain is not None:
             response = np.convolve(
                 response, minimum_phase_band_filter(event.band_gain, sample_rate)

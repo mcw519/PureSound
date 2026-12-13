@@ -105,6 +105,20 @@ class MaterialSpectrum:
 
 
 @dataclass(frozen=True)
+class MaterialEnergy:
+    """Fractions of unit incident energy at one frequency, not pressure gains."""
+
+    absorbed: float
+    transmitted: float
+    specular: float
+    diffuse: float
+
+    @property
+    def reflected(self) -> float:
+        return self.specular + self.diffuse
+
+
+@dataclass(frozen=True)
 class SurfaceMaterial:
     """Frequency-dependent surface properties with provenance.
 
@@ -145,6 +159,23 @@ class SurfaceMaterial:
                 raise ValueError(
                     "surface impedance real and imaginary spectra must share centers"
                 )
+
+    def energy_at(self, frequency_hz: float) -> MaterialEnergy:
+        """Partition reflection after losses. Old overfull records saturate at unity."""
+        if not math.isfinite(frequency_hz) or frequency_hz <= 0:
+            raise ValueError("energy requires a positive finite frequency")
+        absorbed = self.absorption.at(frequency_hz)
+        transmitted = min(1.0 - absorbed, self.transmission.at(frequency_hz))
+        reflected = max(0.0, 1.0 - absorbed - transmitted)
+        diffuse = reflected * self.scattering.at(frequency_hz)
+        return MaterialEnergy(absorbed, transmitted, reflected - diffuse, diffuse)
+
+    def validate_energy(self) -> None:
+        """The sum is affine in log frequency between adjacent knots on the union grid."""
+        knots = set(self.absorption.center_frequencies_hz) | set(self.transmission.center_frequencies_hz)
+        for hz in sorted(knots):
+            if self.absorption.at(hz) + self.transmission.at(hz) > 1 + 1e-12:
+                raise ValueError(f"{self.material_id}: absorption + transmission exceeds unity at {hz:g} Hz")
 
     def reflection_loss_at(self, frequency_hz: float) -> float:
         """Return the bounded fraction lost to absorption and transmission."""
@@ -360,8 +391,11 @@ class SceneObject:
     absorption: float
     scattering: float
     transmission: float = 0.0
+    use_material_spectrum: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.use_material_spectrum) is not bool:
+            raise ValueError("use_material_spectrum must be boolean")
         if not self.object_id or not self.family or not self.material_id:
             raise ValueError(
                 "scene object ID, family, and material ID are required"
@@ -460,6 +494,7 @@ class SceneObject:
             absorption=float(data["absorption"]),
             scattering=float(data["scattering"]),
             transmission=float(data.get("transmission", 0.0)),
+            use_material_spectrum=data.get("use_material_spectrum", False),
         )
 
 
@@ -537,6 +572,9 @@ class RoomSceneV2:
         missing = referenced.difference(self.materials)
         if missing:
             raise ValueError(f"scene references unknown materials: {sorted(missing)}")
+        for obj in self.objects:
+            if obj.use_material_spectrum:
+                self.materials[obj.material_id].validate_energy()
         if not self.sources or any(source.kind != "source" for source in self.sources):
             raise ValueError("RoomSceneV2 requires source transducers")
         if not self.receivers or any(
@@ -741,7 +779,10 @@ class RoomSceneV2:
             "environment": asdict(self.environment),
             "sources": [asdict(source) for source in self.sources],
             "receivers": [asdict(receiver) for receiver in self.receivers],
-            "objects": [asdict(obj) for obj in self.objects],
+            "objects": [
+                {k: v for k, v in asdict(obj).items() if k != "use_material_spectrum" or v}
+                for obj in self.objects
+            ],
             "catalog_version": self.catalog_version,
             "predicted_octave_rt60_s": self.predicted_octave_rt60_s(),
         }

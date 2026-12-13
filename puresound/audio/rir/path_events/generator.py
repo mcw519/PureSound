@@ -23,7 +23,7 @@ from puresound.audio.rir.path_events.directivity import (
 from puresound.audio.rir.path_events.geometry import (
     _batch_shoebox_image_paths,
     _ordered_shoebox_image_path,
-    _shoebox_image_position,
+    shoebox_image_position,
     _shoebox_reflection_orders,
     _validate_shoebox_position,
     apply_scene_object_visibility,
@@ -208,7 +208,7 @@ def generate_shoebox_path_events(
         if not math.isfinite(maximum_distance_m) or maximum_distance_m <= 0.0:
             raise ValueError("maximum_distance_m must be finite and positive")
         orders = np.asarray(reflection_orders, dtype=np.int64).reshape(-1, 3)
-        images = _shoebox_image_position(source, dimensions, orders)
+        images = shoebox_image_position(source, dimensions, orders)
         in_range = np.linalg.norm(images - receiver, axis=1) <= maximum_distance_m
         reflection_orders = tuple(
             order for order, keep in zip(reflection_orders, in_range) if keep
@@ -315,7 +315,11 @@ def generate_scene_shoebox_path_events(
     resolve_object_visibility: bool = True,
     object_visibility_tolerance_m: float = 1e-10,
     occlusion_model: str = "visibility",
+    panel_openings: tuple = (),
     include_scene_interactions: bool = False,
+    prism_diffraction: bool = False,
+    scattering_profiles=None,
+    scattering_branch_count: int = 4,
     rir_algorithm: RIRAlgorithm = "legacy",
     boundary_admittance_models: (
         Mapping[str, NormalizedAdmittanceModel] | None
@@ -342,10 +346,12 @@ def generate_scene_shoebox_path_events(
     still evaluated, and support images use the same bound on their own length.
     """
     validate_rir_algorithm(rir_algorithm)
-    render_only = _for_render and rir_algorithm == "v2"
+    render_only = _for_render and rir_algorithm == "v2" and scattering_profiles is None
     reflection_frequencies_hz = tuple(reflection_frequencies_hz)
     if occlusion_model not in {"visibility", "fresnel_kirchhoff"}:
         raise ValueError("occlusion_model must be visibility or fresnel_kirchhoff")
+    if prism_diffraction and not include_scene_interactions:
+        raise ValueError("prism diffraction requires include_scene_interactions")
     if occlusion_model == "fresnel_kirchhoff" and include_scene_interactions:
         raise ValueError(
             "fresnel_kirchhoff occlusion already models object diffraction; "
@@ -365,8 +371,9 @@ def generate_scene_shoebox_path_events(
     if source.directivity_id not in {
         "omnidirectional",
         "speech_cardioid",
-        "speech_human",
+        *FREQUENCY_DEPENDENT_DIRECTIVITIES,
         "cardioid",
+        "supercardioid",
         "hypercardioid",
         "figure_eight",
     }:
@@ -376,6 +383,7 @@ def generate_scene_shoebox_path_events(
     if receiver.directivity_id not in {
         "omnidirectional",
         "cardioid",
+        "supercardioid",
         "hypercardioid",
         "figure_eight",
     }:
@@ -444,7 +452,9 @@ def generate_scene_shoebox_path_events(
             metadata={
                 **event_set.metadata,
                 "source_directivity_model": (
-                    "monson2012_octave_band_table"
+                    "monson2012_with_ellipsoid_torso_v1"
+                    if source.directivity_id == "speech_body_3d"
+                    else "monson2012_octave_band_table"
                     if banded
                     else "first_order_cardioid_pressure_gain"
                     if source.directivity_id == "speech_cardioid"
@@ -463,16 +473,14 @@ def generate_scene_shoebox_path_events(
                 ),
             },
         )
-    if occlusion_model == "fresnel_kirchhoff":
-        event_set = apply_fresnel_kirchhoff_occlusion(event_set, scene)
-    elif resolve_object_visibility:
+    if occlusion_model == "visibility" and resolve_object_visibility:
         event_set = apply_scene_object_visibility(
             event_set,
             scene.objects,
             tolerance_m=object_visibility_tolerance_m,
             _for_render=render_only,
         )
-    if include_scene_interactions:
+    if include_scene_interactions or scattering_profiles is not None:
         surface_models = {
             surface.surface_id: boundary_admittance_models[
                 surface.boundary
@@ -487,14 +495,18 @@ def generate_scene_shoebox_path_events(
             event_set,
             scene,
             boundary_admittance_models=surface_models,
-            # v2 keeps wall reflections fully specular. Scattered energy reaches
-            # the receiver at about the specular arrival time, and v2 has no
-            # incoherent field before the FDN transition or below the crossover
-            # to carry it: retention would drop that energy, and nearby branch
-            # paths add coherently. The FDN's directional decay keeps scattering.
-            include_scattering=rir_algorithm == "legacy",
+            include_scattering=rir_algorithm == "legacy" or scattering_profiles is not None,
+            include_diffraction=include_scene_interactions,
+            prism_diffraction=prism_diffraction,
+            include_transmission=include_scene_interactions,
+            scattering_profiles=scattering_profiles,
+            scattering_branch_count=scattering_branch_count,
+            check_scatter_visibility=resolve_object_visibility and occlusion_model == "visibility",
             rir_algorithm=rir_algorithm,
         )
+    if occlusion_model == "fresnel_kirchhoff":
+        # Apply each branch's own insertion gain after splitting the wall path.
+        event_set = apply_fresnel_kirchhoff_occlusion(event_set, scene, panel_openings=panel_openings)
     support = (
         receiver_support_reflector(scene, receiver_list_index)
         if rir_algorithm == "v2" else None
@@ -545,6 +557,9 @@ def generate_scene_shoebox_path_events(
         object_visibility_tolerance_m=object_visibility_tolerance_m,
         occlusion_model=occlusion_model,
         include_scene_interactions=include_scene_interactions,
+        prism_diffraction=prism_diffraction,
+        scattering_profiles=scattering_profiles,
+        scattering_branch_count=scattering_branch_count,
         rir_algorithm=rir_algorithm,
         boundary_admittance_models=boundary_admittance_models,
         reflection_frequencies_hz=reflection_frequencies_hz,
@@ -680,7 +695,9 @@ def receiver_support_reflector(
         return None
     obstacle = max(below, key=lambda item: item.z_max)
     admittance, _ = _real_admittance_from_diffuse_absorption(
-        min(1.0, float(obstacle.absorption) + float(obstacle.transmission))
+        scene.materials[obstacle.material_id].reflection_loss_at(1000.0)
+        if obstacle.use_material_spectrum
+        else min(1.0, float(obstacle.absorption) + float(obstacle.transmission))
     )
     return obstacle, f"{obstacle.object_id}:top", FirstOrderRelaxationAdmittance(
         normalized_admittance_infinite=admittance,

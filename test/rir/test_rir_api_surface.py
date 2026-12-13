@@ -89,6 +89,14 @@ CROSS_PACKAGE_PRIVATE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
         ("puresound.audio.rir.path_events.geometry", "_segment_misses_bounds"),
         ("puresound.audio.rir.render.directional_decay", "_systematic_resample"),
         ("puresound.audio.rir.render.dynamic", "_emission"),
+        # Isolate sparse interpolation support from propagation in unit tests.
+        ("puresound.audio.rir.render.dynamic", "_blend_weights"),
+        # Verify obstacle energy and prism interiors independently of path sorting.
+        ("puresound.audio.rir.path_events.interactions", "_object_energy_gain"),
+        ("puresound.audio.rir.path_events.prism_diffraction", "_Prism"),
+        # Synthetic impulses isolate display thinning and timing metrics from RIR generation.
+        ("puresound.audio.rir.render.dynamic_analysis", "_curves"),
+        ("puresound.audio.rir.render.dynamic_analysis", "_metrics"),
     }
 )
 

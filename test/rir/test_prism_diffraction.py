@@ -1,0 +1,69 @@
+"""Finite prism paths must take a physical detour through free space."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from puresound.audio.rir.path_events import generate_scene_shoebox_path_events, render_path_events
+from puresound.audio.rir.path_events.prism_diffraction import _Prism
+from puresound.audio.rir.scene.schema import Pose
+from puresound.audio.rir.scene.world_presets import world_preset
+
+
+def room_with_screen():
+    room = world_preset("occlusion").room
+    source = replace(room.sources[0], pose=Pose([4, 2.5, 1.4], [180, 0, 0]), directivity_id="omnidirectional")
+    return replace(room, sources=[source], objects=[replace(room.objects[0], z_max=3)])
+
+
+def routes(room):
+    events = generate_scene_shoebox_path_events(
+        room, max_order=0, include_scene_interactions=True, prism_diffraction=True, rir_algorithm="v2"
+    )
+    return [e for e in events.events if e.path_type == "diffraction"]
+
+
+def test_symmetric_screen_has_two_distinct_causal_routes_and_finite_energy():
+    room = room_with_screen()
+    events = routes(room)
+    assert len(events) == len({e.event_id for e in events}) == 2
+    expected = np.hypot(1, 0.4) + 0.4 + np.hypot(1.6, 0.4)
+    for event in events:
+        assert len(event.interaction_points_m) == 2
+        assert event.distance_m == pytest.approx(expected)
+        assert event.delay_s > 3 / event.sound_speed_m_s
+        assert event.band_gain.magnitude[0] > event.band_gain.magnitude[-1] > 0
+    pressure = sum(np.array(e.band_gain.magnitude) for e in events)
+    assert np.all(pressure**2 <= 1 - room.objects[0].absorption)
+    rir = render_path_events(events, sample_rate_hz=16000, num_samples=1024)
+    assert np.any(rir) and not rir[:int(events[0].delay_s * 16000)].any()
+
+
+def test_collinear_edges_do_not_duplicate_paths_or_intersect_interiors():
+    room = room_with_screen()
+    obj = room.objects[0]
+    boxes = [
+        replace(obj, object_id=name, footprint=[[x, 2], [x + 0.2, 2], [x + 0.2, 3], [x, 3]])
+        for name, x in [("first", 2.2), ("second", 3.2)]
+    ]
+    events = routes(replace(room, objects=boxes))
+    assert len(events) == 2
+    assert events == routes(replace(room, objects=boxes[::-1]))
+    assert {event.interaction_points_m[0][1] for event in events} == {2, 3}
+    for event in events:
+        assert len(event.interaction_points_m) == 2
+        vertices = np.array([event.source_position_m, *event.interaction_points_m, event.receiver_position_m])
+        for a, b in zip(vertices, vertices[1:]):
+            assert all(not _Prism.from_object(box).crosses_interior(a, b) for box in boxes)
+
+
+def test_top_detour_requires_free_space_and_an_obstructed_ray():
+    room = room_with_screen()
+    wall = replace(room.objects[0], footprint=[[2, 0], [3, 0], [3, 5], [2, 5]])
+    assert not routes(replace(room, objects=[wall]))
+    assert not routes(replace(room, objects=[replace(wall, z_max=1)]))
+    above = routes(replace(room, objects=[replace(wall, z_max=1.8)]))
+    assert len(above) == 1
+    assert [point[2] for point in above[0].interaction_points_m] == [1.8, 1.8]
+    assert not routes(replace(room, objects=[replace(wall, z_max=1.8, absorption=0, transmission=1)]))

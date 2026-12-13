@@ -98,6 +98,25 @@ def test_free_field_arrival_distance_and_additivity():
     np.testing.assert_array_equal(a.references["target"], a.reference_stems["speaker-a"])
 
 
+def test_renderer_is_causal_for_late_input_impulses():
+    """An impulse cannot produce output before its emission time."""
+    spec = replace(direct_scene(), late_reverb=True)
+    emitted_at = 1200
+    audio = np.zeros(3200, dtype=np.float32)
+    audio[emitted_at] = 0.1
+
+    rendered = render_dynamic_scene(spec, {"a": audio})
+
+    # Allow the symmetric fractional delay kernel around the 1 m arrival.
+    from puresound.audio.rir.path_events.fractional_delay import WINDOWED_SINC_HALF_WIDTH
+
+    arrival = emitted_at + int(spec.sample_rate / spec.room.environment.sound_speed_m_s)
+    for signal in (rendered.mixture, rendered.references["target"]):
+        assert np.max(np.abs(signal[: arrival - WINDOWED_SINC_HALF_WIDTH])) < 1e-12
+        assert np.max(np.abs(signal[emitted_at:])) > 1e-6
+        assert np.isfinite(signal).all()
+
+
 def test_motion_doppler_and_block_invariance():
     s = direct_scene((2.0, 2.5, 1.4), duration=1, end=(3.0, 2.5, 1.4))
     audio = 0.1 * np.sin(2 * np.pi * 1000 * np.arange(16000) / 16000)
@@ -477,3 +496,23 @@ def test_references_sum_their_roles():
     # Only "ta" (0.6 m) is inside the 1 m near region.
     np.testing.assert_allclose(rendered.references["near"], refs["ta"], atol=1e-7)
     assert set(rendered.audio()) >= {"reference-target", "reference-speech", "reference-near", "reference-source-ta"}
+
+
+@pytest.mark.parametrize("name", ["standard", "reference"])
+def test_quality_profile_replays_explicit_resolution_without_changing_physics(name):
+    from puresound.audio.rir.scene.dynamic import scene_limits
+
+    renderer = scene_limits()["renderer"]
+    settings = DynamicRenderSettings(
+        **renderer["quality"][name], occlusion="none", air_absorption=True
+    )
+    assert settings.geometry_step_ms == (5 if name == "reference" else 10)
+    assert settings.path_filter_step_ms == (20 if name == "reference" else 40)
+    scene = replace(direct_scene(), rir_algorithm="v2", render_settings=settings, late_reverb=True)
+    restored = DynamicSceneSpec.from_dict(json.loads(json.dumps(scene.to_dict())))
+    assert restored.render_settings == settings
+    raw = np.random.default_rng(17).normal(size=3200).astype(np.float32)
+    original = render_dynamic_scene(scene, {"a": raw})
+    replay = render_dynamic_scene(restored, {"a": raw})
+    assert np.isfinite(original.audio()["input"]).all()
+    np.testing.assert_array_equal(original.audio()["input"], replay.audio()["input"])

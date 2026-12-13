@@ -5,7 +5,8 @@ First-order patterns (``cardioid`` family) are one real gain per direction.
 radiates almost omnidirectionally at 125 Hz and is 19-26 dB quieter behind
 the head at 4-8 kHz, which a single first-order gain cannot express (the
 ``speech_cardioid`` alias of ``cardioid`` has a null directly behind at every
-frequency).
+frequency). ``speech_body_3d`` applies a geometric model for torso shadow
+below the mouth to the same baseline.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from puresound.audio.rir.path_events.schema import (
 
 #: Directivity IDs whose gain depends on frequency; they produce a
 #: :class:`PathBandGain` through :func:`directivity_band_gain`.
-FREQUENCY_DEPENDENT_DIRECTIVITIES = frozenset({"speech_human"})
+FREQUENCY_DEPENDENT_DIRECTIVITIES = frozenset({"speech_human", "speech_body_3d"})
 
 SPEECH_DIRECTIVITY_ANGLES_DEG = tuple(range(0, 181, 15))
 SPEECH_DIRECTIVITY_BANDS_HZ = (125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0)
@@ -49,6 +50,19 @@ _SPEECH_LEVELS_DB = np.array(
     ]
 )
 SPEECH_DIRECTIVITY_RELATIVE_DB = _SPEECH_LEVELS_DB - _SPEECH_LEVELS_DB[0]
+
+# Upright torso ellipsoid in a frame whose origin is the mouth and whose
+# axes are forward, left and up. These are model assumptions in metres.
+_TORSO_CENTER_M = np.array([-0.10, 0.0, -0.40])
+_TORSO_RADII_M = np.array([0.17, 0.23, 0.25])
+_TORSO_CENTER_SCALED = _TORSO_CENTER_M / _TORSO_RADII_M
+# At low ka diffraction fills the shadow. The radius and high-frequency
+# leakage account approximately for body scale and sound arriving around it.
+_TORSO_DIFFRACTION_RADIUS_M = 0.10
+_TORSO_BEND_FREQUENCY_HZ = 343.0 / (2.0 * math.pi * _TORSO_DIFFRACTION_RADIUS_M)
+_TORSO_SHADOW_FLOOR_POWER = 10.0 ** (-12.0 / 10.0)
+_OCTAVE_HZ = np.asarray(SPEECH_DIRECTIVITY_BANDS_HZ)
+_TORSO_BAND_WEIGHT = _OCTAVE_HZ**2 / (_OCTAVE_HZ**2 + _TORSO_BEND_FREQUENCY_HZ**2)
 
 
 def orientation_forward_unit(orientation_ypr_deg: Iterable[float]) -> np.ndarray:
@@ -86,6 +100,7 @@ def directivity_pressure_gain(
     alpha_by_pattern = {
         "speech_cardioid": 0.5,
         "cardioid": 0.5,
+        "supercardioid": 0.37,
         "hypercardioid": 0.25,
         "figure_eight": 0.0,
     }
@@ -98,6 +113,23 @@ def directivity_pressure_gain(
     )
     alpha = alpha_by_pattern[pattern]
     return float(alpha + (1.0 - alpha) * np.dot(forward, direction))
+
+
+def _torso_shadow_pressure(yaw_deg: float, direction: np.ndarray) -> np.ndarray:
+    """Band pressure ratios from the clearance of a departure ray."""
+    yaw = math.radians(yaw_deg)
+    cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
+    x, y, z = direction
+    local = np.array([cos_yaw * x + sin_yaw * y, -sin_yaw * x + cos_yaw * y, z])
+    ray = local / _TORSO_RADII_M
+    # In scaled coordinates the torso is a unit sphere. Project its centre
+    # onto the forward ray to obtain the normalized clearance from the axis.
+    t = max(0.0, float(np.dot(ray, _TORSO_CENTER_SCALED) / np.dot(ray, ray)))
+    delta = t * ray - _TORSO_CENTER_SCALED
+    coverage = max(0.0, 1.0 - float(np.dot(delta, delta)))
+    # Squaring gives a smooth derivative across the shadow boundary.
+    loss = coverage**2 * (1.0 - _TORSO_SHADOW_FLOOR_POWER) * _TORSO_BAND_WEIGHT
+    return np.sqrt(1.0 - loss)
 
 
 def directivity_band_gain(
@@ -113,13 +145,19 @@ def directivity_band_gain(
     between the 15-degree table rows.  Elevation therefore reuses the
     horizontal data, the usual simplification when only one plane is
     measured.
+
+    ``speech_body_3d`` adds frequency-dependent torso attenuation. Torso
+    orientation follows yaw and stays upright while mouth pitch changes.
+    Its attenuation is an analytic approximation without a torso
+    reflection path or individualized vocal radiation.
     """
 
-    if directivity_id != "speech_human":
+    if directivity_id not in FREQUENCY_DEPENDENT_DIRECTIVITIES:
         raise NotImplementedError(
             f"no frequency-dependent model for directivity: {directivity_id}"
         )
-    forward = orientation_forward_unit(orientation_ypr_deg)
+    orientation = tuple(orientation_ypr_deg)
+    forward = orientation_forward_unit(orientation)
     direction = np.asarray(
         _unit_vector3("directivity direction", direction_from_transducer_unit),
         dtype=np.float64,
@@ -129,10 +167,16 @@ def directivity_band_gain(
         np.interp(angle, SPEECH_DIRECTIVITY_ANGLES_DEG, column)
         for column in SPEECH_DIRECTIVITY_RELATIVE_DB.T
     ]
+    magnitude = [10.0 ** (value / 20.0) for value in relative_db]
+    provenance = "speech_human_monson2012_horizontal"
+    if directivity_id == "speech_body_3d":
+        shadow = _torso_shadow_pressure(float(orientation[0]), direction)
+        magnitude = (np.asarray(magnitude) * shadow).tolist()
+        provenance += "; bounded_ellipsoid_torso_shadow_v1"
     return PathBandGain(
         frequencies_hz=list(SPEECH_DIRECTIVITY_BANDS_HZ),
-        magnitude=[10.0 ** (value / 20.0) for value in relative_db],
-        provenance="speech_human_monson2012_horizontal",
+        magnitude=magnitude,
+        provenance=provenance,
     )
 
 
