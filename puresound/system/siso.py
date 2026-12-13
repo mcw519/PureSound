@@ -19,9 +19,11 @@ from typing import Optional
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from puresound.audio.dsp import wav_resampling
 from puresound.audio.io import AudioIO
+from puresound.nnet.lobe.encoder import ConvEncDec
 from puresound.nnet.masker import Masker
 
 from .base import BaseLightningModule, invoke_loss
@@ -44,6 +46,8 @@ class EncDecMaskBase(BaseLightningModule):
         feats: feature transform between encoder and backbone
         backbone: model backbone that predicts the mask
         mask_type: mask domain (``real`` / ``complex`` / ``polar`` / ``mapping``...)
+        preserve_waveform_length: cover the full input with ConvEncDec frames
+            and return the original number of samples
         *_lr_factor: per-module learning-rate multipliers for the optimizer's
             parameter groups
 
@@ -79,6 +83,7 @@ class EncDecMaskBase(BaseLightningModule):
         paired_view_consistency: Optional[dict] = None,
         metric_gan: Optional[dict] = None,
         verbose: bool = False,
+        preserve_waveform_length: bool = False,
     ):
         super().__init__(verbose=verbose)
         # --- core enhancement pipeline -------------------------------------
@@ -89,6 +94,7 @@ class EncDecMaskBase(BaseLightningModule):
         self.encoder_lr_factor = encoder_lr_factor
         self.feats_lr_factor = feats_lr_factor
         self.backbone_lr_factor = backbone_lr_factor
+        self.preserve_waveform_length = preserve_waveform_length
 
         # --- optional: gate-head-only training -----------------------------
         self.train_vad_head_only = bool(train_vad_head_only)
@@ -198,7 +204,17 @@ class EncDecMaskBase(BaseLightningModule):
         if wav.dim() != 2 and wav.shape[0] == 1:
             wav = wav.squeeze(0)
 
-        features = self.encoder(wav)
+        encoder_input = wav
+        if self.preserve_waveform_length and isinstance(self.encoder, ConvEncDec):
+            # Strided analysis only consumes complete windows. Cover the dry signal
+            # and the entire decay tail with analysis frames, including short clips.
+            window, hop = self.encoder.win_length, self.encoder.hop_length
+            length = wav.size(-1)
+            extra = max(0, length - window)
+            padding = window + extra + (-extra % hop) - length
+            if padding:
+                encoder_input = F.pad(wav, (0, padding))
+        features = self.encoder(encoder_input)
         features, features_for_enhanced = self.feats(features)
         if presence_gate is not None:
             self.backbone.stash_bottleneck = True
@@ -266,6 +282,12 @@ class EncDecMaskBase(BaseLightningModule):
 
         enh = post.stretch_spectrum(enh, self.encoder.sr)
         enh = self._spec_to_wav(enh)
+        if self.preserve_waveform_length:
+            if enh.shape != encoder_input.shape:
+                raise ValueError(
+                    "waveform length preservation requires aligned SISO reconstruction"
+                )
+            enh = enh[..., : wav.size(-1)]
         enh = post.blend_waveform(enh, wav)
         if presence_gate is not None:
             # After the blend, deliberately: the gate has to be able to attenuate

@@ -1,0 +1,269 @@
+"""End-to-end dataset generation, split isolation and held-out training."""
+
+from dataclasses import replace
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from puresound.dataset.world import WorldDataset, build_dataset, variants, mine_failures
+from puresound.evaluation.world_search import WorldCase, evaluate_versions, save_case
+from tools.benchmark_world import fixture
+
+
+def family(n):
+    spec, _ = fixture("static", "v2")
+    src = replace(spec.sources[0], gain_db=-n, repeat=False)
+    spec = replace(
+        spec, max_order=0, late_reverb=False, duration_s=0.4, seed=n, sources=(src,)
+    )
+    return WorldCase(
+        spec,
+        {src.asset_id: np.random.default_rng(n).normal(0, 0.02, 6000)},
+        f"speaker-{n}",
+    )
+
+
+def splits():
+    return dict(train=[family(0)], validation=[family(1)], test=[family(2)])
+
+
+def test_parallel_manifest_and_audio(tmp_path):
+    cases = splits()
+    a = build_dataset(tmp_path / "serial", cases)
+    b = build_dataset(tmp_path / "parallel", cases, workers=2)
+    assert a == b
+    row = a["items"][0]
+    assert {
+        "input",
+        "dry-speaker-a",
+        "source-speaker-a",
+        "reference-target",
+        "reference-source-speaker-a",
+    } <= set(row["files"])
+    meta = json.loads((tmp_path / "serial" / row["metadata"]).read_text())
+    assert meta["asset_hashes"] == row["asset_hashes"]
+    for file in row["files"].values():
+        assert sf.info(tmp_path / "serial" / file).subtype == "FLOAT"
+    dataset = WorldDataset(tmp_path / "parallel", "train")
+    sample = dataset[0]
+    assert sample["clean_speech"].shape == sample["noisy_speech"].shape
+    from puresound.dataset.kaldi_base import KaldiFormBaseDataset
+
+    legacy = KaldiFormBaseDataset(str(tmp_path / "parallel/train"))[0]
+    np.testing.assert_allclose(
+        legacy["noisy_speech"], sample["noisy_speech"], atol=1e-6
+    )
+    sf.write(tmp_path / "parallel" / row["files"]["input"], np.zeros(16000), 16000)
+    with pytest.raises(ValueError, match="mismatch"):
+        dataset[0]
+
+
+@pytest.mark.parametrize("field", ["group", "assets", "scene"])
+def test_isolation_and_failed_build_not_published(tmp_path, field):
+    cases = splits()
+    cases["test"] = [replace(family(2), **{field: getattr(family(0), field)})]
+    with pytest.raises(ValueError, match="overlaps"):
+        build_dataset(tmp_path / "set", cases)
+    assert not (tmp_path / "set").exists()
+
+
+def test_reproducible_augmentation_and_mining(tmp_path):
+    case = family(0)
+    a = list(variants(case, 2, 42))
+    assert a[0].scene.to_dict() == next(variants(case, 1, 42)).scene.to_dict()
+    assert a[0].scene.seed != a[1].scene.seed
+    assert all(item.group == case.group for item in a)
+    report = evaluate_versions(
+        case, {"mute": lambda x, sr: x * 0, "pass": lambda x, sr: x}
+    )
+    path = tmp_path / "hard.npz"
+    save_case(path, case, report)
+    assert len(list(mine_failures([path, path], model="mute"))) == 1
+    assert not list(mine_failures([path], model="pass"))
+    with pytest.raises(ValueError, match="model"):
+        list(mine_failures([path], model="missing"))
+
+
+@pytest.mark.parametrize("architecture", ["gain", "dpcrn_mamba"])
+def test_lightning_retraining_and_held_out_regression(tmp_path, monkeypatch, architecture):
+    import torch
+    from types import SimpleNamespace
+    from puresound.system.base import BaseLightningModule
+    from puresound.system.runner import run_training
+    from puresound.system.world_regression import regression_callback, world_loaders
+
+    class Gain(BaseLightningModule):
+        def __init__(self):
+            super().__init__()
+            self.gain = torch.nn.Parameter(torch.tensor(0.3))
+
+        def forward(self, x):
+            return self.gain * x
+
+        def training_step(self, batch, batch_idx):
+            loss = (self(batch["noisy_speech"]) - batch["clean_speech"]).square().mean()
+            self.puresound_logging.update({"epoch_train_loss": loss.item()})
+            return loss
+
+        def validation_step(self, batch, batch_idx):
+            return self(batch["noisy_speech"])
+
+        def get_total_param_groups(self):
+            return {"all": {"params": self.parameters(), "lr_factor": 1.0}}
+
+    root = tmp_path / "set"
+    cases = splits()
+    hard = family(3)
+    bundle = tmp_path / "failure.npz"
+    save_case(bundle, hard, evaluate_versions(hard, {"mute": lambda x, sr: x * 0}))
+    cases["train"].extend(mine_failures([bundle], model="mute"))
+    manifest = build_dataset(root, cases)
+    train, valid = world_loaders(root)
+    with pytest.raises(ValueError):
+        regression_callback(train, train)
+    loss_configs = []
+    if architecture == "dpcrn_mamba":
+        import yaml
+
+        from puresound.recipes import init_siso_model
+        from puresound.system import world_regression
+
+        # Load the real model architecture, including the shipped 512/160 frame
+        # geometry. Keep the smoke test independent of external corpora and weights.
+        model_config = (
+            Path(__file__).resolve().parents[2]
+            / "egs/noise_suppression/config/train_dpcrn_mamba_s0.yaml"
+        )
+        model = init_siso_model(yaml.safe_load(model_config.read_text())["model"])
+        loss_configs.append(SimpleNamespace(type="SDRLoss", args={}, weighted=1.0))
+        held_out = WorldDataset(root, "test")[0]["noisy_speech"]
+        assert held_out.numel() == 8020
+        with torch.inference_mode():
+            assert model.eval()(held_out.unsqueeze(0)).size(-1) == 7872
+        model.train()
+        score_lengths = []
+        reference_metrics = world_regression.reference_metrics
+
+        def record_scoring(reference, estimate, sr):
+            score_lengths.append((reference.size, estimate.size))
+            return reference_metrics(reference, estimate, sr)
+
+        monkeypatch.setattr(world_regression, "reference_metrics", record_scoring)
+    else:
+        model = Gain()
+    recipe = SimpleNamespace(
+        task="noise_suppression",
+        model=None,
+        loss_func=loss_configs,
+        vad_label=None,
+        curriculum=None,
+        optimizer=SimpleNamespace(
+            type="SGD", learning_rate=50.0 if architecture == "gain" else 0.001, args={}
+        ),
+        scheduler=SimpleNamespace(type="StepLR", args={"step_size": 10}, warmup_step=1),
+        trainer=SimpleNamespace(
+            num_gpus=0,
+            find_unused_parameters=False,
+            train_iter_per_epoch=2,
+            valid_iter_per_epoch=1,
+            work_folder=str(tmp_path),
+            lightning_trainer_args={
+                "max_epochs": 1,
+                "enable_progress_bar": False,
+                "enable_model_summary": False,
+            },
+        ),
+    )
+    args = SimpleNamespace(pretrained_ckpt_path=None, ckpt_path=None)
+    run_training(args, recipe, train, valid, init_model=lambda config: model)
+    report = json.loads(next(tmp_path.rglob("world-regression.json")).read_text())
+    assert list(tmp_path.rglob("*.ckpt"))
+    assert report["global_step"] == 2
+    assert (
+        set(report["before"]) == set(report["after"]) == {manifest["items"][-1]["id"]}
+    )
+    if architecture == "gain":
+        assert report["changes"]["snr_db"]["mean_change"] > 0
+    else:
+        assert score_lengths == [(8020, 8020), (8020, 8020)]
+        assert not model.preserve_waveform_length
+        model.preserve_waveform_length = True
+        with torch.inference_mode():
+            for length in (100, 512, 7872, 8020):
+                output = model.eval()(held_out[:length].unsqueeze(0))
+                assert output.shape == (1, length)
+                assert torch.isfinite(output).all()
+
+
+def test_package_and_mined_cases_into_one_dataset(tmp_path):
+    from tools.build_world_dataset import generate
+    from puresound.web.world import render_report, world_zip
+    from puresound.web.server import _float_wav
+
+    entries = []
+    for i, split in enumerate(("train", "validation", "test")):
+        item = family(i)
+        result = render_report(item.scene, item.assets, None, None, lambda *_: None)
+        package = tmp_path / f"{split}.zip"
+        package.write_bytes(world_zip(*result, _float_wav))
+        entries.append(
+            dict(
+                split=split, package=package.name, group=item.group, variants=int(not i)
+            )
+        )
+    hard = family(4)
+    folder = tmp_path / "failures"
+    folder.mkdir()
+    save_case(
+        folder / "case.npz",
+        hard,
+        evaluate_versions(hard, {"mute": lambda x, sr: x * 0}),
+    )
+    entries.append(dict(split="train", failures="failures", model="mute"))
+    path = tmp_path / "plan.json"
+    path.write_text(
+        json.dumps(
+            dict(
+                version="puresound.world-plan.v1",
+                seed=10,
+                entries=entries,
+                policy="target",
+            )
+        )
+    )
+    assert len(generate(path, tmp_path / "built")["items"]) == 5
+    assert len(WorldDataset(tmp_path / "built", "train")) == 3
+
+
+def test_held_out_silence_excluded_from_improvement(tmp_path):
+    from types import SimpleNamespace
+
+    import torch
+
+    from puresound.system.world_regression import WorldRegression
+
+    class Switch(torch.nn.Module):
+        device = torch.device("cpu")
+        muted = False
+
+        def forward(self, x):
+            return torch.zeros_like(x) if self.muted else x
+
+    root = tmp_path / "dataset"
+    build_dataset(root, splits())
+    callback = WorldRegression(root)
+    trainer = SimpleNamespace(log_dir=tmp_path, global_step=1, is_global_zero=True)
+    model = Switch()
+    callback.on_train_start(trainer, model)
+    model.muted = True
+    callback.on_train_end(trainer, model)
+    report = json.loads((tmp_path / "world-regression.json").read_text())
+    assert report["changes"]["si_sdr_db"] == {
+        "count": 0,
+        "before_unscored": 0,
+        "after_unscored": 1,
+        "mean_change": None,
+    }
