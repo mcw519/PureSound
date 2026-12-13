@@ -38,7 +38,7 @@ def digest(signal):
     return hashlib.sha256(np.asarray(signal, dtype="<f4").tobytes()).hexdigest()
 
 
-def _render_info(metadata):
+def render_info(metadata):
     """Carry recorded versions and reference semantics without guessing old values."""
     keys = (
         "modal_model",
@@ -81,6 +81,11 @@ class WorldCase:
     # A mined v1 failure has no stored audio. Verify its original input at
     # dataset render time, without re-rendering every candidate during mining.
     legacy_input_sha256: str | None = None
+    # Keep the four validated recording tracks only on original mined cases.
+    # Augmentations inherit the provenance but intentionally change the audio.
+    regression: dict | None = None
+    regression_audio: DynamicSceneRender | None = None
+    regression_variant: bool = False
 
     def __post_init__(self):
         _check_group(self.group)
@@ -161,7 +166,7 @@ def _score(scene, hashes, render, models):
         input_sha256=digest(render.mixture),
         reference_sha256={k: digest(v) for k, v in render.references.items()},
         assets=hashes,
-        **_render_info(render.metadata),
+        **render_info(render.metadata),
         models={},
     )
     for version, enhance in models.items():
@@ -276,7 +281,7 @@ def _load_bundle(path):
             "scene": scene,
             "asset_hashes": baseline["assets"],
             "sample_rate": scene["sample_rate"],
-            **_render_info(baseline),
+            **render_info(baseline),
         }
         stored = DynamicSceneRender(
             mixture,
@@ -353,8 +358,8 @@ def _difference_db(stored, current):
     return float(10 * np.log10(error / max(float(np.sum(a * a)), 1e-12)))
 
 
-def _renderer_drift(case, stored):
-    render = render_dynamic_scene(case.scene, case.assets)
+def compare_recording(stored, render):
+    """Measure drift against the scored tracks using an existing reconstruction."""
     if render.metadata["sample_rate"] != stored.metadata["sample_rate"]:
         raise ValueError("render sample rate differs from recording")
     fresh = render.audio()
@@ -379,7 +384,7 @@ def _renderer_drift(case, stored):
     )
     return {
         "status": "identical" if identical else "changed",
-        **_render_info(render.metadata),
+        **render_info(render.metadata),
         "tracks": tracks,
         "error_db": error,
     }
@@ -407,14 +412,15 @@ def replay(path, models, *, mode="compare"):
                 "source_version": LEGACY_CASE_VERSION,
                 "input_sha256_verified": True,
                 "original_references_verified": False,
-                **_render_info(current),
+                **render_info(current),
             },
         }
     current = _score(record["scene"], baseline["assets"], stored, models)
     drift = {"status": "skipped"}
     if mode != "stored":
         try:
-            drift = _renderer_drift(_parse_case(record, assets), stored)
+            case = _parse_case(record, assets)
+            drift = compare_recording(stored, render_dynamic_scene(case.scene, case.assets))
         except Exception as exc:
             # Only reconstruction is optional. Bundle and scoring errors propagate.
             drift = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
@@ -493,7 +499,7 @@ def search_room(
             row["invalid"] = str(exc)
             return
         report = evaluate_versions(candidate, models)
-        row.update(_render_info(report))
+        row.update(render_info(report))
         row["input_sha256"] = report["input_sha256"]
         for name, result in report["models"].items():
             metrics = result["metrics"][policy]
@@ -643,7 +649,7 @@ def search_extremes(cases, models, *, policy="target", limit=3, directory):
         filename = f"stress-{i:03}.npz"
         save_case(root / filename, case, report)
         selected.append(
-            dict(case=filename, model=name, snr_db=score, **_render_info(report))
+            dict(case=filename, model=name, snr_db=score, **render_info(report))
         )
     result = dict(evaluated=count, policy=policy, worst=selected)
     (root / "extremes.json").write_text(

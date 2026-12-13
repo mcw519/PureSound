@@ -111,6 +111,28 @@ Mining is restricted to training. The selected model must score below `threshold
 
 `manifest.json` lists versions, splits, groups, tracks, hashes and sample counts. Each case contains `metadata.json` and float WAVs for mixture, dry signals, stems and references. The `reference` field selects `reference-{policy}` for training. Device scenes also export `acoustic-reference-*` for acoustic checks. Scenes use `DynamicSceneSpec` v1 migration and v2 validation. Cases and datasets have independent versions. Paths without spaces also support Kaldi `wav2scp.txt` and `wav2ref.txt`. Their absolute paths depend on the original location.
 
+### Check reconstruction when mining failures
+
+Each mined row in `manifest.json` includes `regression` with the source filename,
+version, baseline fingerprint, recorded renderer information, selection criteria
+and available audio hashes. `renderer_drift` describes the actual training render.
+For v2 originals the comparison is the same as Replay, covering the input and
+all three scored references, even if only one is used for training.
+
+By default a mismatch emits a warning, records `changed`, and keeps the new
+render. Compare sample counts, SHA-256 and `error_db` to assess its size.
+Use `build_dataset(..., strict=True)` or the command below to reject even
+rounding differences before publishing the dataset.
+
+```sh
+python -m tools.build_world_dataset plan.json dataset-01 --workers 2 --strict
+```
+
+Matching v2 originals report `identical`. Both modes require a matching input
+for v1 originals (`input_verified`), whose original references cannot be checked.
+Variants retain their parent's provenance and report `augmented` without testing
+for equality with the parent.
+
 ## Compare after retraining
 
 Use the caller's existing SISO training arguments and recipe.

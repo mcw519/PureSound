@@ -102,6 +102,88 @@ def test_reproducible_augmentation_and_mining(tmp_path):
         list(mine_failures([path], model="missing"))
 
 
+def test_mined_recording_checks_all_tracks_without_rerendering(tmp_path, monkeypatch):
+    from puresound.dataset import world
+    from puresound.evaluation.world_search import CASE_VERSION, replay
+
+    case = family(0)
+    path = tmp_path / "failed.npz"
+    models = {"mute": lambda x, sr: x * 0}
+    baseline = evaluate_versions(case, models)
+    save_case(path, case, baseline)
+    (mined,) = mine_failures([path], model="mute")
+    (variant,) = variants(mined, 1, 42)
+    render = world.render_dynamic_scene
+    calls = []
+
+    def render_once(*args, **kwargs):
+        calls.append(1)
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(world, "render_dynamic_scene", render_once)
+    splits = {"train": [mined, variant]}
+    manifest = build_dataset(tmp_path / "serial", splits, strict=True)
+    assert len(calls) == 2
+    original, augmented = manifest["items"]
+    source = original["regression"]
+    assert source["file"] == path.name
+    assert source["version"] == CASE_VERSION and source["model"] == "mute"
+    assert source["policy"] == "target" and source["threshold_db"] == 3
+    assert source["input_sha256"] == baseline["input_sha256"]
+    assert source["reference_sha256"] == baseline["reference_sha256"]
+    assert source["renderer"] == baseline["renderer"]
+    assert original["renderer_drift"] == replay(path, models)["renderer_drift"]
+    assert original["renderer_drift"]["status"] == "identical"
+    assert augmented["regression"] == source
+    assert augmented["renderer_drift"]["status"] == "augmented"
+    assert "tracks" not in augmented["renderer_drift"]
+    assert variant.regression_audio is None
+    assert build_dataset(tmp_path / "parallel", splits, workers=2, strict=True) == manifest
+
+
+@pytest.mark.parametrize("change", ["input", "target", "near", "speech", "length"])
+def test_mined_v2_drift_matches_replay_and_strict_refuses_publication(tmp_path, change):
+    from puresound.audio.rir.render.dynamic import render_dynamic_scene
+    from puresound.evaluation.world_search import replay
+
+    case = family(0)
+    stored = render_dynamic_scene(case.scene, case.assets)
+    if change == "length":
+        stored = replace(
+            stored, mixture=np.pad(stored.mixture, (0, 1)),
+            references={k: np.pad(v, (0, 1)) for k, v in stored.references.items()},
+        )
+    else:
+        signal = stored.mixture if change == "input" else stored.references[change]
+        signal[0] += 0.001
+    models = {"mute": lambda x, sr: x * 0}
+    path = tmp_path / "changed.npz"
+    save_case(path, case, evaluate_versions(case, models, render=stored))
+    (mined,) = mine_failures([path], model="mute", threshold_db=200)
+    with pytest.warns(UserWarning, match="changed.npz"):
+        result = build_dataset(tmp_path / "compared", {"train": [mined]})
+    row = result["items"][0]
+    drift = row["renderer_drift"]
+    assert drift == replay(path, models)["renderer_drift"]
+    assert drift["status"] == "changed"
+    assert set(drift["tracks"]) == {
+        "input", "reference-target", "reference-near", "reference-speech",
+    }
+    for name, track in drift["tracks"].items():
+        assert track["current_sha256"] == row["sha256"][name]
+    if change == "length":
+        assert drift["tracks"]["input"]["length_delta_samples"] == -1
+        assert drift["error_db"]["input"] is None
+    else:
+        key = "input" if change == "input" else f"reference-{change}"
+        assert drift["error_db"][key] is not None
+        assert not drift["tracks"][key]["sha256_match"]
+    dest = tmp_path / "strict"
+    with pytest.raises(ValueError, match="changed.npz"):
+        build_dataset(dest, {"train": [mined]}, strict=True)
+    assert not dest.exists()
+
+
 def test_v1_mining_verifies_original_at_build_and_allows_variants(tmp_path):
     case = family(0)
     report = evaluate_versions(case, {"old": lambda x, sr: x * 0})
@@ -129,8 +211,13 @@ def test_v1_mining_verifies_original_at_build_and_allows_variants(tmp_path):
     (mined,) = mine_failures([path, path], model="old")
     (variant,) = variants(mined, 1, 42)
     assert variant.legacy_input_sha256 is None
-    output = build_dataset(tmp_path / "paired", {"train": [mined, variant]})
+    output = build_dataset(tmp_path / "paired", {"train": [mined, variant]}, strict=True)
     assert output["items"][0]["input_sha256"] == baseline["input_sha256"]
+    original, augmented = output["items"]
+    assert original["regression"]["version"] == record["version"]
+    assert original["renderer_drift"]["status"] == "input_verified"
+    assert original["renderer_drift"]["original_references_verified"] is False
+    assert augmented["renderer_drift"]["status"] == "augmented"
     assert len(WorldDataset(tmp_path / "paired", "train")) == 2
     changed = replace(mined, legacy_input_sha256="0" * 64)
     with pytest.raises(ValueError, match="v1 input hash mismatch"):

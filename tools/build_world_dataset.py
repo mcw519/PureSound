@@ -43,7 +43,7 @@ def exported_case(path, group):
     return WorldCase(spec, assets, group)
 
 
-def generate(plan_path, output, workers=1):
+def generate(plan_path, output, workers=1, *, strict=False):
     plan_path = Path(plan_path)
     plan = json.loads(plan_path.read_text())
     if plan.get("version") != "puresound.world-plan.v1":
@@ -84,7 +84,9 @@ def generate(plan_path, output, workers=1):
                     int(seed.spawn(1)[0].generate_state(1)[0]),
                 )
             )
-    return build_dataset(output, splits, policy=plan["policy"], workers=workers)
+    return build_dataset(
+        output, splits, policy=plan["policy"], workers=workers, strict=strict
+    )
 
 
 if __name__ == "__main__":
@@ -92,6 +94,13 @@ if __name__ == "__main__":
     parser.add_argument("plan", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument(
+        "--strict", action="store_true",
+        help="reject changes to the input or any scored reference in mined v2 cases",
+    )
     args = parser.parse_args()
-    result = generate(args.plan, args.output, args.workers)
+    try:
+        result = generate(args.plan, args.output, args.workers, strict=args.strict)
+    except ValueError as exc:
+        parser.exit(1, f"Dataset build failed: {exc}\n")
     print(f"{len(result['items'])} items in {args.output / 'manifest.json'}")

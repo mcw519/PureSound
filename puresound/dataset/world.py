@@ -6,6 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import warnings
 
 import numpy as np
 import soundfile as sf
@@ -13,7 +14,15 @@ import soundfile as sf
 from puresound.audio.rir.render.dynamic import render_dynamic_scene
 from puresound.audio.rir.scene.world_presets import replace_room_materials
 from puresound.evaluation.world import PURPOSES
-from puresound.evaluation.world_search import WorldCase, digest, load_case
+from puresound.evaluation.world_search import (
+    CASE_VERSION,
+    LEGACY_CASE_VERSION,
+    WorldCase,
+    compare_recording,
+    digest,
+    load_case,
+    render_info,
+)
 
 VERSION = "puresound.world-dataset.v1"
 SPLITS = ("train", "validation", "test")
@@ -57,6 +66,8 @@ def variants(case: WorldCase, count, seed):
             case,
             scene=replace(scene, seed=render_seed, room=room, sources=tuple(sources)),
             legacy_input_sha256=None,
+            regression_audio=None,
+            regression_variant=case.regression is not None,
         )
 
 
@@ -77,9 +88,24 @@ def mine_failures(paths, *, model, policy="target", threshold_db=3.0):
         ):
             continue
         seen.add(key)
-        if stored is None:
-            case = replace(case, legacy_input_sha256=report["input_sha256"])
-        yield case
+        source = {
+            "file": path.name,
+            "version": CASE_VERSION if stored is not None else LEGACY_CASE_VERSION,
+            "baseline_sha256": _fingerprint(report),
+            "model": model,
+            "policy": policy,
+            "threshold_db": float(threshold_db),
+            "input_sha256": report["input_sha256"],
+            **(render_info(report) if "renderer" in report else {}),
+        }
+        if stored is not None:
+            source["reference_sha256"] = report["reference_sha256"]
+        yield replace(
+            case,
+            legacy_input_sha256=report["input_sha256"] if stored is None else None,
+            regression=source,
+            regression_audio=stored,
+        )
 
 
 def _validate_splits(rows):
@@ -97,12 +123,46 @@ def _validate_splits(rows):
                 raise ValueError(f"{label[0]} overlaps dataset splits")
 
 
+def _check_regression(case, rendered, strict):
+    if case.regression_variant:
+        return {"status": "augmented", **render_info(rendered.metadata)}
+    if case.legacy_input_sha256 is not None:
+        if digest(rendered.mixture) != case.legacy_input_sha256:
+            name = case.regression["file"] if case.regression else case.group
+            raise ValueError(f"v1 input hash mismatch for mined case {name}")
+        return {
+            "status": "input_verified",
+            "input_sha256_verified": True,
+            "original_references_verified": False,
+            **render_info(rendered.metadata),
+        }
+    if case.regression_audio is None:
+        raise ValueError("missing v2 regression recording")
+    drift = compare_recording(case.regression_audio, rendered)
+    if strict and drift["status"] == "changed":
+        raise ValueError(_drift_message(case.regression, drift))
+    return drift
+
+
+def _drift_message(source, drift):
+    changed = [
+        name for name, track in drift["tracks"].items()
+        if not track["sha256_match"] or track["length_delta_samples"]
+    ]
+    return f"Renderer drift in {source['file']} ({source['model']}): {', '.join(changed)}"
+
+
 def _write_item(job):
-    folder, row, case, policy = job
+    folder, row, case, policy, strict = job
     root = Path(folder)
     target = root / row["split"] / row["id"]
     target.mkdir()
     rendered = render_dynamic_scene(case.scene, case.assets)
+    if case.regression is not None:
+        row["regression"] = case.regression
+    if case.regression is not None or case.legacy_input_sha256 is not None:
+        row["renderer_drift"] = _check_regression(case, rendered, strict)
+    compared = row.get("renderer_drift", {}).get("tracks", {})
     tracks = rendered.audio()
     tracks.update(
         {f"dry-{name}": audio for name, audio in rendered.source_audio.items()}
@@ -112,13 +172,7 @@ def _write_item(job):
     for name, wave in tracks.items():
         if not np.isfinite(wave).all():
             raise ValueError("nonfinite training signal")
-        hashes[name] = digest(wave)
-        if (
-            name == "input"
-            and case.legacy_input_sha256 is not None
-            and hashes[name] != case.legacy_input_sha256
-        ):
-            raise ValueError(f"v1 input hash mismatch for mined case {row['id']}")
+        hashes[name] = compared[name]["current_sha256"] if name in compared else digest(wave)
         file = target / f"{name}.wav"
         sf.write(file, wave, case.scene.sample_rate, subtype="FLOAT")
         paths[name] = file.relative_to(root).as_posix()
@@ -138,8 +192,10 @@ def _write_item(job):
     }
 
 
-def build_dataset(destination, splits, *, policy="target", workers=1):
-    """Render to a fresh directory. Publish only after every item validates."""
+def build_dataset(destination, splits, *, policy="target", workers=1, strict=False):
+    """Publish atomically. Strict builds reject any drift in mined v2 recordings."""
+    if type(strict) is not bool:
+        raise ValueError("strict must be boolean")
     if policy not in PURPOSES or type(workers) is not int or workers < 1:
         raise ValueError("invalid policy or worker count")
     if not splits or set(splits) - set(SPLITS):
@@ -167,7 +223,7 @@ def build_dataset(destination, splits, *, policy="target", workers=1):
                     scene_hash=scene_hash,
                     asset_hashes=case.hashes,
                 )
-                jobs.append((folder, row, case, policy))
+                jobs.append((folder, row, case, policy, strict))
         if not jobs:
             raise ValueError("empty dataset")
         _validate_splits(job[1] for job in jobs)
@@ -177,6 +233,11 @@ def build_dataset(destination, splits, *, policy="target", workers=1):
             with ProcessPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
                 rows = list(pool.map(_write_item, jobs))
         _validate_splits(rows)
+        # Report in manifest order in the parent, including for parallel builds.
+        for row in rows:
+            drift = row.get("renderer_drift")
+            if drift and drift["status"] == "changed":
+                warnings.warn(_drift_message(row["regression"], drift), stacklevel=2)
         manifest = dict(version=VERSION, policy=policy, items=rows)
         (root / "manifest.json").write_text(
             json.dumps(manifest, sort_keys=True, allow_nan=False, indent=2) + "\n"

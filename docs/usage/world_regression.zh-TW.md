@@ -104,6 +104,25 @@ python -m tools.build_world_dataset plan.json dataset-01 --workers 2
 
 `manifest.json` 記錄版本、集合、群組、音軌、雜湊及取樣數。每個案例含 `metadata.json` 與 float WAV，包括混音、乾聲、分軌和各參考。訓練目標由 `reference` 欄位指定，沿用 `reference-{policy}`。啟用裝置時，額外的 `acoustic-reference-*` 可用於驗證聲學響應。場景沿用 `DynamicSceneSpec` 的 v1 轉換與 v2 驗證，案例與資料集各自管理版本。路徑無空白時另寫 Kaldi 的 `wav2scp.txt` 與 `wav2ref.txt`，其中的絕對路徑僅適用於原位置。
 
+### 核對失效案例的重建結果
+
+在 `manifest.json` 中，每筆挖掘出的案例都有 `regression`，記錄來源檔名、版本、
+原始報告指紋、原渲染器資訊、篩選條件與可用的音訊雜湊。`renderer_drift` 記錄
+實際用於訓練的重建結果。v2 原始案例沿用 Replay 的比對方式，即使只選一條參考
+訓練，也會核對混音與全部三條評分參考。
+
+預設遇到差異會警告、標記為 `changed`，並保留重建結果。可查看各軌的樣本數、
+SHA-256 和 `error_db` 判斷差異幅度。若要連浮點捨入差異都拒絕，可使用
+`build_dataset(..., strict=True)` 或以下指令。驗證失敗時不會發布資料集。
+
+```sh
+python -m tools.build_world_dataset plan.json dataset-01 --workers 2 --strict
+```
+
+v2 全部相符時標記為 `identical`。兩種模式都要求 v1 原始案例的混音雜湊一致
+（`input_verified`），原始參考音軌無法驗證。增強變體保留來源資訊，標記為
+`augmented`，不要求與原案例的音訊相同。
+
 ## 重新訓練後比較
 
 在既有單輸入單輸出訓練流程，把載入器交給共用 runner。範例沿用呼叫端的 `args` 和 `recipe`。
