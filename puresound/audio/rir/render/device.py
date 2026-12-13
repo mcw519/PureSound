@@ -7,6 +7,7 @@ from puresound.audio.rir.scene.device import DeviceSettings
 
 
 DEVICE_PROCESSING_POLICY = "puresound.device.causal_mono.v1"
+DEVICE_REFERENCE_POLICY = "puresound.device_linear_reference.v2"
 
 
 def _agc_gain(samples, sample_rate, settings):

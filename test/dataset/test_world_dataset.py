@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+from puresound.audio.rir.scene.device import DEVICE_PRESETS
 from puresound.dataset.world import WorldDataset, build_dataset, variants, mine_failures
 from puresound.evaluation.world_search import WorldCase, evaluate_versions, save_case
 from tools.benchmark_world import fixture
@@ -28,6 +29,20 @@ def family(n):
 
 def splits():
     return dict(train=[family(0)], validation=[family(1)], test=[family(2)])
+
+
+def test_dataset_exports_both_domains_but_trains_on_device_reference(tmp_path):
+    case = family(0)
+    scene = replace(case.scene, device=DEVICE_PRESETS["smartphone"])
+    root = tmp_path / "device"
+    row = build_dataset(root, {"train": [replace(case, scene=scene)]})["items"][0]
+    assert row["reference"] == "reference-target"
+    assert row["sha256"]["acoustic-reference-target"] != row["sha256"]["reference-target"]
+    assert "acoustic-reference-source-speaker-a" in row["files"]
+    sample = WorldDataset(root, "train")[0]
+    for key, track in (("clean_speech", "reference-target"), ("noisy_speech", "input")):
+        wave, _ = sf.read(root / row["files"][track], dtype="float32")
+        np.testing.assert_array_equal(sample[key].numpy(), wave)
 
 
 def test_parallel_manifest_and_audio(tmp_path):

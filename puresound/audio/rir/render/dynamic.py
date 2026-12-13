@@ -29,6 +29,7 @@ from scipy.signal import fftconvolve
 from puresound.audio.rir.scene.device import DeviceSettings
 from puresound.audio.rir.render.device import (
     DEVICE_PROCESSING_POLICY,
+    DEVICE_REFERENCE_POLICY,
     device_reference,
     process_device,
 )
@@ -71,7 +72,10 @@ REFERENCE_WINDOWS_S = {
     "anechoic": 0.0,
 }
 LEGACY_SETTINGS = DynamicRenderSettings()
-V2_RENDER_VERSION = "puresound.dynamic_geometric_fdn.v2.3"
+# Version the acoustic path, optional modal model and reference processing
+# independently. A device reference change need not change microphone audio.
+V2_RENDER_VERSION = "puresound.dynamic_geometric_fdn.v2.4"
+ACOUSTIC_REFERENCE_POLICY = "puresound.acoustic_reference.v1"
 
 
 def near_weights(distance, radius=1.0):
@@ -114,7 +118,10 @@ class DynamicSceneRender:
     three references a model is scored against: ``target`` (target talkers),
     ``speech`` (every talker) and ``near`` (talkers in the near region).
     With a device stage, ``mixture`` is its output and ``ideal_mixture`` its
-    input; the references take its linear stages and the stems do not."""
+    input. The scoring tracks (``references``, ``reference_stems``) include
+    device filtering and gain. The acoustic tracks retain the windowed room
+    response before electronics. Ideal renders share both sets of arrays.
+    A stored regression case may contain only the scored tracks."""
 
     mixture: np.ndarray
     stems: dict[str, np.ndarray]
@@ -124,15 +131,38 @@ class DynamicSceneRender:
     metadata: dict
     source_audio: dict[str, np.ndarray]
     ideal_mixture: np.ndarray | None = None
+    acoustic_references: dict[str, np.ndarray] | None = None
+    acoustic_reference_stems: dict[str, np.ndarray] | None = None
+
+    @property
+    def device_references(self) -> dict[str, np.ndarray] | None:
+        """Scoring references when the device stage is present."""
+        if self.metadata.get("reference_domain") == "device":
+            return self.references
+        return None
+
+    @property
+    def device_reference_stems(self) -> dict[str, np.ndarray] | None:
+        if self.device_references is not None and self.reference_stems:
+            return self.reference_stems
+        return None
 
     def audio(self):
-        return {
+        tracks = {
             "input": self.mixture,
             **({"ideal": self.ideal_mixture} if self.ideal_mixture is not None else {}),
             **{f"source-{k}": v for k, v in self.stems.items()},
             **{f"reference-source-{k}": v for k, v in self.reference_stems.items()},
             **{f"reference-{k}": v for k, v in self.references.items()},
         }
+        # Preserve the public scoring keys. Only export a second set when
+        # electronics were applied and the pre-device audio is available.
+        if self.device_references is not None:
+            for key, signal in (self.acoustic_references or {}).items():
+                tracks[f"acoustic-reference-{key}"] = signal
+            for key, signal in (self.acoustic_reference_stems or {}).items():
+                tracks[f"acoustic-reference-source-{key}"] = signal
+        return tracks
 
 
 class DynamicRenderCache:
@@ -323,6 +353,9 @@ def render_dynamic_scene(
         "geometry_step_s": settings.geometry_step_ms / 1000,
         "path_filter_step_s": settings.path_filter_step_ms / 1000,
         "reference_rir": spec.reference_rir,
+        "reference_policy": ACOUSTIC_REFERENCE_POLICY,
+        "reference_domain": "acoustic",
+        "reference_window_domain": "acoustic",
         "reference_window_s": REFERENCE_WINDOWS_S[spec.reference_rir],
         "fractional_delay": (
             f"kaiser_windowed_sinc_{2 * WINDOWED_SINC_HALF_WIDTH}"
@@ -364,14 +397,19 @@ def render_dynamic_scene(
             "transition_end_samples": context.transition[1],
         }
     if context.modal is not None:
+        from .dynamic_modal import MODAL_MODEL_VERSION
+
         metadata["hybrid_modal"] = {
-            "model": "moving_analytic_modal.v1",
+            "model": MODAL_MODEL_VERSION,
             "crossover": "causal_linkwitz_riley_fourth_order",
             "crossover_hz": settings.modal_crossover_hz,
             "frequencies_hz": context.modal.frequencies.tolist(),
             "decay_rates_s_inv": context.modal.decay.tolist(),
             "truncated": context.modal.truncated,
         }
+    # The 6/50 ms windows have already been applied to each emission.
+    # A causal microphone filter can ring past them. Preserve both signals.
+    acoustic_references, acoustic_reference_stems = references, reference_stems
     ideal = None
     if spec.device != DeviceSettings():
         ideal = mixture
@@ -383,9 +421,11 @@ def render_dynamic_scene(
         # noise and non-linear stages the model is to remove.
         references, reference_stems = (
             {k: device_reference(v, sr, spec.device, gain) for k, v in group.items()}
-            for group in (references, reference_stems)
+            for group in (acoustic_references, acoustic_reference_stems)
         )
         metadata["device_policy"] = DEVICE_PROCESSING_POLICY
+        metadata["reference_policy"] = DEVICE_REFERENCE_POLICY
+        metadata["reference_domain"] = "device"
     if context.receiver:
         timeline_receiver = {"receiver": context.receiver.pose_at(context.times).tolist()}
     else:
@@ -399,6 +439,8 @@ def render_dynamic_scene(
         metadata,
         source_audio,
         ideal,
+        acoustic_references=acoustic_references,
+        acoustic_reference_stems=acoustic_reference_stems,
     )
 
 

@@ -7,7 +7,8 @@ English: [dynamic_scene.md](dynamic_scene.md)
 講者與噪音——每個聲源可以靜止不動，或沿關鍵影格軌跡移動。輸出麥克風混音、各聲源
 分軌與三種評估參考。Web 工作台的[聲學世界](../../usage/world.zh-TW.md)畫面建立在
 它之上。
-渲染器版本：`DYNAMIC_RENDER_VERSION = "puresound.dynamic_geometric_fdn.v2.1"`。
+
+Legacy 使用 `puresound.dynamic_geometric_fdn.v2.1`。V2 的鏡面反射和繞射路徑更新後，版本為 `puresound.dynamic_geometric_fdn.v2.4`。啟用混合模態時，`hybrid_modal.model` 以 `moving_analytic_modal.v2` 標記剛性房間的模態振幅算法。`reference_policy` 獨立記錄參考音軌的處理方式，理想收音為 `puresound.acoustic_reference.v1`，套用裝置濾波與混音增益時為 `puresound.device_linear_reference.v2`。麥克風輸入另有自己的 `device_policy`。
 
 ```python
 from puresound.audio.rir.scene.world_presets import world_preset
@@ -223,20 +224,34 @@ FDN seed（`SeedSequence([scene.seed, index])`），兩位講者的殘響尾巴�
 
 | `reference_rir` | 每次發聲保留的部分 |
 | --- | --- |
-| `early`（預設） | 直達聲之後 50 ms 內抵達的同調路徑，加上擴散場的前 50 ms |
-| `direct` | 直達聲之後 6 ms 內的同調路徑；擴散場開始得更晚，所以完全不含 |
-| `full` | 全部：參考等於該聲源的分軌 |
-| `anechoic` | 乾聲移到直達聲抵達的時間、單位增益——沒有距離衰減、指向性、空氣吸收或牆面 |
+| `early`（預設） | 直達聲及其後 50 ms 內的房間響應，包含落在窗內的晚期聲場 |
+| `direct` | 直達聲及其後 6 ms 內的房間響應，包含足夠早抵達的反射 |
+| `full` | 保留完整響應，每條聲學參考分軌等於對應的聲源分軌 |
+| `anechoic` | 將乾聲對齊直達聲抵達時間，略過距離衰減、指向性、空氣與牆面影響，仍保留聲源與場景增益 |
 
-參考分軌加總成三種參考（`render.references`）：
+在 16 kHz 下，聲學時間窗從每次發聲的直達聲抵達時刻起算，涵蓋 96 或 800 個樣本，不含終點。
+時間窗限制麥克風電路處理前的房間響應，整段錄音仍維持原長。分數延遲插值可能使邊界略為展寬。
+
+渲染器依角色將聲學參考分軌組合成三種參考（`render.acoustic_references`）。
 
 - **`target`**：目標講者。場景沒有目標講者時為靜音。
 - **`speech`**：所有講者，不論是否為目標。
 - **`near`**：每位講者在發聲時刻依 `near_radius_m` 附近 0.2 m 寬的 raised cosine
   （`near_weights`）加權，再像聲源一樣傳播。區域內沒有人時為靜音。
 
-所有訊號共用一個增益，使混音峰值不超過 0.95。`render.audio()` 的命名為 `input`、
-`source-{id}`、`reference-source-{id}` 與 `reference-{target,speech,near}`。
+場景增益將裝置處理前的混音峰值限制在 0.95 以內。啟用麥克風電路後，`render.audio()`、
+場景 ZIP 與訓練資料集提供下列音軌。`{role}` 為 `target`、`speech` 或 `near`。
+
+| 訊號 | Python 屬性 | 音軌 |
+| --- | --- | --- |
+| 裝置處理前的完整混音與分軌 | `ideal_mixture`、`stems` | `ideal`、`source-{id}` |
+| 驗證時間窗用的聲學參考 | `acoustic_references`、`acoustic_reference_stems` | `acoustic-reference-{role}`、`acoustic-reference-source-{id}` |
+| 評分用的裝置參考 | `references`、`reference_stems`，也可用 `device_references`、`device_reference_stems` | `reference-{role}`、`reference-source-{id}` |
+| 經裝置處理的模型輸入 | `mixture` | `input` |
+
+理想收音時，`references` 和聲學參考共用陣列，`mixture` 就是理想輸入，裝置專用屬性為
+`None`，不重複匯出 `ideal` 或 `acoustic-*`。回歸案例 v2 除了乾聲，只保存模型輸入
+與三條評分參考。載入裝置案例時，未保存的聲學參考為 `None`。
 
 `puresound.evaluation.world.world_metrics` 以每種參考為輸出評分；參考為靜音時，
 改為逐窗回報輸出的殘留位準，而非 SI-SDR。Web 工作台在使用者未指定時，降噪模型以
@@ -257,7 +272,8 @@ FDN seed（`SeedSequence([scene.seed, index])`），兩位講者的殘響尾巴�
 | 晚場跟著移動 | 行走路徑中點的晚場位準與站在該處的聲源相差在 1 dB 以內 |
 | 指向性 | 頻帶增益等於實測表；最小相位 FIR 誤差 0.15 dB 以內 |
 | 殘響尾巴各自獨立 | 兩位講者晚場尾巴的相關係數低於 0.3 |
-| 參考類型 | 脈衝的 `early` 與 `direct` 參考分別在直達聲後 50 ms 與 6 ms 結束；`full` 等於分軌；`anechoic` 是位於直達聲抵達時間、單位增益的脈衝 |
+| 聲學參考 | 整數延遲脈衝在直達後 50 ms 或 6 ms 截止。完整參考等於聲源分軌，無響參考將乾聲對齊直達時刻 |
+| 裝置參考 | 獨立對聲學參考進行因果濾波，逐樣本比對含尾波的完整訊號 |
 | 參考依角色加總 | 兩位目標講者加一位其他講者時，`target` 是目標的總和，`speech` 再加上其他講者，`near` 為每位講者加權 |
 | 多聲源 | 兩位目標講者、兩位其他講者與兩個噪音源（其一移動）可通過驗證；第九個聲源會被拒絕 |
 
@@ -270,11 +286,15 @@ V2 提供兩項預設關閉的晚場選項。分頻帶能量補償以因果互�
 
 V2 可選擇 `device` 訊號鏈，在全場景共同峰值正規化後、模型推論前處理。支援因果
 高／低切濾波、依 seed 重現的自噪音、相對靈敏度、前置放大增益、選用 RMS AGC、
-飽和、削波與量化。渲染結果同時保留處理前的 `ideal` 音軌供比較。參考訊號會經過
-裝置的線性階段，即濾波、靈敏度、增益，以及由混音算出的 AGC 增益，但不加自噪音、
-飽和、削波與量化；參考因此仍是裝置輸出裡的講者聲音，模型的評分只看它能否去除裝置
-加入或扭曲的部分。各聲源分軌維持裝置處理前的訊號。內建裝置預設為示意設定，尚未以
-特定硬體量測校準。
+飽和、削波與量化。渲染結果同時保留處理前的 `ideal` 音軌供比較。四種參考類型皆使用
+`r_device[n] = gain_mix[n] × filter(r_acoustic)[n]`。因果 IIR 濾波器從零狀態開始，
+連續處理整段訊號，因此尾波可能超過 6 或 50 ms。再次截窗會改變濾波響應。
+增益包含靈敏度、前置放大與整段混音（含自噪音）算出的逐樣本 AGC 增益。參考本身
+不另加自噪音，也不經飽和、削波或量化。內建裝置預設為示意設定。
+
+Metadata 的 `reference_domain` 記錄評分階段（`acoustic` 或 `device`），
+`reference_window_domain` 固定為 `acoustic`。`reference_window_s` 在直達與早期
+分別為 0.006 與 0.05，完整為 `null`，無響以 0 表示略過房間響應。
 
 ## V2 高階反射與低頻模態
 

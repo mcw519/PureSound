@@ -12,6 +12,8 @@ from puresound.audio.rir.path_events.directivity import directivity_pressure_gai
 from puresound.audio.rir.render.crossover import hybrid_crossover
 from puresound.audio.rir.render.low_frequency.modal_damping import material_modal_decay_rates
 
+MODAL_MODEL_VERSION = "moving_analytic_modal.v2"
+
 
 @dataclass(frozen=True)
 class ModalBank:

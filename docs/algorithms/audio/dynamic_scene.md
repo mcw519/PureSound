@@ -8,7 +8,8 @@ talkers, other talkers and noise — each standing still or moving along
 keyframed trajectories. It produces the microphone mixture, per-source stems
 and three evaluation references. The web workbench's
 [Acoustic world](../../usage/world.md) screen is built on it.
-Renderer version: `DYNAMIC_RENDER_VERSION = "puresound.dynamic_geometric_fdn.v2.1"`.
+
+Legacy uses `puresound.dynamic_geometric_fdn.v2.1`. V2 uses `puresound.dynamic_geometric_fdn.v2.4` for the updated specular and diffraction paths. When enabled, `hybrid_modal.model` identifies the rigid-room amplitude scaling as `moving_analytic_modal.v2`. The independent `reference_policy` records `puresound.acoustic_reference.v1` for ideal capture or `puresound.device_linear_reference.v2` for device filtering with the mixture’s gain. The microphone input retains its own `device_policy`.
 
 ```python
 from puresound.audio.rir.scene.world_presets import world_preset
@@ -279,12 +280,18 @@ in `wav_apply_rir`, measured from each emission's direct sound
 
 | `reference_rir` | What it keeps of each emission |
 | --- | --- |
-| `early` (default) | Coherent paths arriving within 50 ms of the direct sound, and the first 50 ms of the diffuse field |
-| `direct` | Coherent paths within 6 ms of the direct sound; the diffuse field starts later, so none of it |
-| `full` | Everything: the reference equals the source's stem |
-| `anechoic` | The dry emission moved to the direct sound's arrival time at unit gain — no spreading loss, directivity, air or walls |
+| `early` (default) | Direct sound and room response within 50 ms of its arrival, including any late field inside the window |
+| `direct` | Direct sound and room response within 6 ms of its arrival, including sufficiently early reflections |
+| `full` | The entire response. Each acoustic reference stem equals the corresponding source stem |
+| `anechoic` | Dry emission aligned to the direct arrival. Bypasses path loss, directivity, air and walls. Source and scene gains still apply |
 
-The reference stems sum into three references (`render.references`):
+At 16 kHz the acoustic windows cover 96 or 800 samples starting at the direct
+arrival, excluding the end sample. Each emission has its own window. The
+window limits the room response before microphone electronics. It never
+truncates the recording. Fractional-delay interpolation can spread the edge.
+
+The renderer combines the acoustic reference stems into three references
+(`render.acoustic_references`).
 
 - **`target`**: the target talkers. Silent when the scene has none.
 - **`speech`**: every talker, target or not.
@@ -292,9 +299,22 @@ The reference stems sum into three references (`render.references`):
   a 0.2 m band around `near_radius_m` (`near_weights`), then propagated like
   the source. Silent while nobody is inside.
 
-All signals share one gain that keeps the mixture's peak at or below 0.95.
-`render.audio()` names them `input`, `source-{id}`, `reference-source-{id}` and
-`reference-{target,speech,near}`.
+The scene gain limits the pre-device mixture peak to 0.95. With electronics
+enabled, the following tracks are available in `render.audio()`, the scene ZIP
+and the training dataset. Here `{role}` is `target`, `speech` or `near`.
+
+| Signal | Python attribute | Track |
+| --- | --- | --- |
+| Complete pre-device mixture and stems | `ideal_mixture`, `stems` | `ideal`, `source-{id}` |
+| Acoustic references for window checks | `acoustic_references`, `acoustic_reference_stems` | `acoustic-reference-{role}`, `acoustic-reference-source-{id}` |
+| Device references for scoring | `references`, `reference_stems` (also `device_references`, `device_reference_stems`) | `reference-{role}`, `reference-source-{id}` |
+| Model input after electronics | `mixture` | `input` |
+
+With ideal capture, `references` shares the acoustic arrays, `mixture` is the
+ideal input and the device-specific attributes are `None`. No duplicate
+`ideal` or `acoustic-*` tracks are exported. Regression v2 bundles retain only
+the model input and three scored references in addition to the dry clips.
+Unavailable acoustic references remain `None` when loading a device case.
 
 `puresound.evaluation.world.world_metrics` scores an output against each
 reference; against a silent one it reports the output's residual level per
@@ -317,7 +337,8 @@ when the scene has a target, else `speech`.
 | Late field follows motion | Half-way along a walk the late level is within 1 dB of a source standing there |
 | Directivity | Band gains equal the measured table; min-phase FIR within 0.15 dB |
 | Separate tails | Two talkers' late tails correlate below 0.3 |
-| Reference types | An impulse's `early` and `direct` references end 50 ms and 6 ms after its direct sound; `full` equals the stem; `anechoic` is the impulse at the direct arrival with unit gain |
+| Acoustic references | Integer-delay impulses stop at 50 ms or 6 ms. Full matches the source stem. Anechoic aligns dry audio to the direct arrival |
+| Device references | Compare the complete signal, including the filter tail, against independent causal filtering of the acoustic reference |
 | References sum their roles | With two targets and an interferer, `target` is the targets' sum, `speech` adds the interferer and `near` weights every talker |
 | Many sources | Two targets, two interferers and two noise sources, one noise moving, validate; a ninth source is refused |
 
@@ -335,12 +356,18 @@ The optional V2 `device` stage is applied after common scene peak normalization
 and before model inference. It supports causal low/high cut filters, seeded
 self-noise, relative sensitivity, preamp gain, optional RMS AGC, saturation,
 clipping and quantization. The render includes the pre-device `ideal` track for
-comparison. References take the device's linear stages, the filters,
-sensitivity, gain and the AGC gain the mixture produced, but not its self-noise,
-saturation, clipping or quantization: they stay the talkers inside the device
-output, and a model is scored on removing what the device added or distorted.
-Stems stay before the device. Built-in device presets are illustrative and have
-not been calibrated against particular hardware.
+comparison. For every reference type, the device reference is
+`r_device[n] = gain_mix[n] × filter(r_acoustic)[n]`. The causal IIR filters
+start at rest and run continuously. Their tails can extend beyond 6 or 50 ms.
+Reapplying the window would alter the filter response. The gain includes
+sensitivity, preamp gain and the AGC envelope computed once from the whole
+mixture, including self-noise. The reference itself excludes added noise,
+saturation, clipping and quantization. Built-in presets are illustrative.
+
+Metadata records the scoring stage in `reference_domain` (`acoustic` or
+`device`). `reference_window_domain` always identifies the acoustic stage.
+`reference_window_s` is 0.006 or 0.05 for finite windows, `null` for full and
+0 for the anechoic bypass.
 
 ## V2 higher orders and low frequencies
 

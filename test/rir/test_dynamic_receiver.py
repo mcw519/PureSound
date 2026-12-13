@@ -91,7 +91,14 @@ def test_device_edits_skip_propagation_and_pass_references_through_linear_stages
     cache = dynamic.DynamicRenderCache()
     original = dynamic.render_dynamic_scene(spec, assets, cache=cache)
     assert "ideal" not in original.audio()
-    devices = [DEVICE_PRESETS[n] for n in ("smartphone", "laptop", "headset", "conference")]
+    assert original.acoustic_references is original.references
+    assert original.acoustic_reference_stems is original.reference_stems
+    assert original.device_references is original.device_reference_stems is None
+    assert original.metadata["reference_domain"] == "acoustic"
+    assert not any(k.startswith("acoustic-") for k in original.audio())
+    devices = [
+        DEVICE_PRESETS[n] for n in ("smartphone", "laptop", "headset", "conference")
+    ]
     devices.append(replace(DEVICE_PRESETS["smartphone"], gain_db=6, agc=True))
     for device in devices:
         changed = replace(spec, device=device)
@@ -100,14 +107,33 @@ def test_device_edits_skip_propagation_and_pass_references_through_linear_stages
             result = dynamic.render_dynamic_scene(rebuilt, assets, cache=cache)
         np.testing.assert_array_equal(result.audio()["ideal"], original.mixture)
         assert not np.array_equal(result.mixture, original.mixture)
+        assert result.device_references is result.references
+        assert result.device_reference_stems is result.reference_stems
+        assert result.metadata["reference_domain"] == "device"
         # References take the linear stages with the gain the mixture produced.
         sr = spec.sample_rate
-        _, gain = process_device(original.mixture, sr, device, spec.seed, return_gain=True)
-        for before, after in (
-            (original.references, result.references),
-            (original.reference_stems, result.reference_stems),
+        _, gain = process_device(
+            original.mixture, sr, device, spec.seed, return_gain=True
+        )
+        for before, acoustic, after, prefix in (
+            (
+                original.references,
+                result.acoustic_references,
+                result.references,
+                "reference-",
+            ),
+            (
+                original.reference_stems,
+                result.acoustic_reference_stems,
+                result.reference_stems,
+                "reference-source-",
+            ),
         ):
             for key, reference in before.items():
+                np.testing.assert_array_equal(acoustic[key], reference)
+                assert result.audio()["acoustic-" + prefix + key] is acoustic[key]
+                assert result.audio()[prefix + key] is after[key]
+                assert not np.shares_memory(acoustic[key], after[key])
                 np.testing.assert_array_equal(
                     after[key], device_reference(reference, sr, device, gain)
                 )
