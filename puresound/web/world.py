@@ -6,6 +6,7 @@ import io
 import itertools
 import json
 from pathlib import Path
+import re
 import zipfile
 import time
 
@@ -387,6 +388,20 @@ def _current_report(report):
         "metrics": rename(report.get("metrics")),
         "output_urls": rename(report.get("output_urls")),
     }
+
+
+def editable_zip(package):
+    """Extract the original editor inputs without re-encoding any WAVs."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(package)) as source, zipfile.ZipFile(buffer, "w") as edit:
+        scene = source.read("scene.json")
+        edit.writestr("scene.json", scene)
+        for record in json.loads(scene)["assets"].values():
+            name = record["file"]
+            if not re.fullmatch(r"asset-\d+\.wav", name):
+                raise ValueError("invalid scene asset filename")
+            edit.writestr(name, source.read(name))
+    return buffer.getvalue()
 
 
 def world_zip(report, audio, assets, wav_bytes):

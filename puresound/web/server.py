@@ -1579,6 +1579,14 @@ class WebService:
     # Pipeline inspector -----------------------------------------------------------
     def run_output(self, token: str, output_name: str) -> StoredOutput | None:
         """A stored output of a playground run or of a pipeline trace."""
+        if output_name == "scene-edit":
+            # Keep one archive per run, including every sweep cell and old runs.
+            package = self.runs.get(token, "scene-package")
+            if package is None:
+                return None
+            return StoredOutput(
+                world.editable_zip(package.data), "application/zip", "scene-edit.zip", package.created_at
+            )
         return (
             self.runs.get(token, output_name)
             or self.pipeline_runs.get(token, output_name)

@@ -55,6 +55,25 @@ def test_world_job_package_replays_and_exports(tmp_path):
         original = sf.read(io.BytesIO(archive.read("input.wav")), dtype="float32")[0]
         np.testing.assert_array_equal(rendered.mixture, original)
         assert rendered.metadata["asset_hashes"] == report["metadata"]["asset_hashes"]
+        # Generate the smaller download on demand, even after restarting.
+        service = WebService(history_dir=tmp_path)
+        edit = service.run_output(token, "scene-edit")
+        assert edit.content_type == "application/zip"
+        assert service.runs.get(token, "scene-edit") is None
+        assert service.run_output("expired", "scene-edit") is None
+        with zipfile.ZipFile(io.BytesIO(edit.data)) as compact:
+            expected = {"scene.json"} | {r["file"] for r in saved["assets"].values()}
+            assert set(compact.namelist()) == expected
+            for name in expected:
+                assert compact.read(name) == archive.read(name)
+        from tools.build_world_dataset import exported_case
+
+        path = tmp_path / "scene-edit.zip"
+        path.write_bytes(edit.data)
+        case = exported_case(path, "edit")
+        np.testing.assert_array_equal(
+            render_dynamic_scene(case.scene, case.assets).mixture, original
+        )
     package, content_type, _ = service.job_export(job["job_id"], "zip")
     assert content_type == "application/zip"
     with zipfile.ZipFile(io.BytesIO(package)) as archive:

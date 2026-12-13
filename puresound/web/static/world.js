@@ -2490,6 +2490,8 @@
     $("#world-results").hidden = false;
     $("#world-play").disabled = false;
     const pack = report.output_urls?.["scene-package"];
+    $("#world-edit-package").hidden = !pack || !report.run_id;
+    $("#world-edit-package").href = pack && report.run_id ? `/api/runs/${encodeURIComponent(report.run_id)}/scene-edit` : "#";
     $("#world-package").hidden = !pack;
     $("#world-package").href = pack || "#";
     renderResultText();
@@ -2910,7 +2912,7 @@
     const assets = {};
     const uploads = {};
     let data;
-    if (file.name.endsWith(".zip")) data = await readPackage(file, assets, uploads);
+    if (/\.zip$/i.test(file.name)) data = await readPackage(file, assets, uploads);
     else {
       data = JSON.parse(await file.text());
       // A package's scene.json points at audio files inside the package.
@@ -2931,43 +2933,14 @@
     else shell().toast(t("Scene imported."));
   }
 
-  /* A scene package: scene.json plus each source's audio, checked against the
-   * SHA-256 the package recorded for it. */
   async function readPackage(file, assets, uploads) {
-    const limit = 64 * 1024 * 1024;
-    if (file.size > limit) throw new Error(t("The scene package is too large."));
-    const { unzipSync } = await import("/vendor/fflate/fflate.mjs");
-    let expanded = 0;
-    const files = unzipSync(new Uint8Array(await file.arrayBuffer()), {
-      filter: (entry) => {
-        expanded += entry.originalSize;
-        if (expanded > 2 * limit) throw new Error(t("The scene package is too large."));
-        return entry.name === "scene.json" || /^asset-\d+\.wav$/.test(entry.name);
-      },
-    });
-    if (!files["scene.json"]) throw new Error(t("The package has no scene.json."));
-    const data = JSON.parse(new TextDecoder().decode(files["scene.json"]));
-    for (const [id, asset] of Object.entries(data.assets || {})) {
-      const bytes = files[asset.file];
-      if (!bytes) throw new Error(t("The package is missing {file}.", { file: asset.file }));
-      const digest = [...new Uint8Array(await crypto.subtle.digest("SHA-256", wavData(bytes)))].map((b) => b.toString(16).padStart(2, "0")).join("");
-      if (digest !== asset.sha256) throw new Error(t("{file} does not match the package's checksum.", { file: asset.file }));
-      assets[id] = await window.PureSoundApp.uploadDescriptor(new File([bytes], asset.file, { type: "audio/wav" }));
-      uploads[id] = asset.file;
+    const { readScenePackage } = await import("/world-package.mjs");
+    const { scene, clips } = await readScenePackage(file, t);
+    for (const { id, name, bytes } of clips) {
+      assets[id] = await window.PureSoundApp.uploadDescriptor(new File([bytes], name, { type: "audio/wav" }));
+      uploads[id] = name;
     }
-    return data;
-  }
-
-  /* The sample bytes of a RIFF/WAVE file's data chunk. */
-  function wavData(bytes) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    for (let position = 12; position + 8 <= bytes.length;) {
-      const size = view.getUint32(position + 4, true);
-      if (position + 8 + size > bytes.length) break;
-      if (String.fromCharCode(...bytes.subarray(position, position + 4)) === "data") return bytes.subarray(position + 8, position + 8 + size);
-      position += 8 + size + (size % 2);
-    }
-    throw new Error(t("A package audio file is not a valid WAV file."));
+    return { scene };
   }
 
   /* Language and public API ------------------------------------------------------- */

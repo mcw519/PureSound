@@ -372,9 +372,15 @@ needs a model.
 ## Files and API
 
 **Export scene JSON** keeps the scene and references to its audio (uploads must
-still exist). A render's **Scene package** carries the scene, renderer version and
-settings, the source audio with SHA-256 hashes, every rendered track and the
-report. Use **Import…** to load a package. Scenes and packages saved
+still exist). After rendering, **Editable ZIP** downloads `scene-edit.zip` with
+`scene.json`, the original source audio and its SHA-256 hashes. **Full ZIP**
+downloads `scene.zip` with the same inputs plus rendered tracks and the report.
+Both work with **Import…** and the dataset builder.
+
+The editor accepts ZIP files up to 256 MiB. It extracts only the scene (up to
+4 MiB) and up to eight source WAVs (120 seconds each), capped at 64 MiB together.
+It verifies all source hashes before uploading. Rendered tracks and reports
+stay compressed. Scenes and packages saved
 before roles existed import with the scored talker as the target and the others
 as other talkers.
 

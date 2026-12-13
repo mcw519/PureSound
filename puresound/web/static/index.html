@@ -489,7 +489,8 @@
                     <div><p class="eyebrow" data-i18n>Result</p><h2 class="world-result-title" id="world-result-title"></h2></div>
                     <div class="world-result-actions">
                       <button class="button button-secondary button-small" id="world-device" type="button" hidden><span class="button-spinner" aria-hidden="true"></span><span data-i18n>Run on this device</span></button>
-                      <a class="button button-secondary button-small" id="world-package" download hidden><span data-i18n>Scene package</span> ↓</a>
+                      <a class="button button-secondary button-small" id="world-edit-package" download="scene-edit.zip" hidden><span data-i18n>Editable ZIP</span> ↓</a>
+                      <a class="button button-secondary button-small" id="world-package" download="scene.zip" hidden><span data-i18n>Full ZIP</span> ↓</a>
                     </div>
                   </div>
                   <div class="world-cell-banner" id="world-cell-banner" hidden></div>
@@ -766,7 +767,7 @@
         <h3 data-i18n>Limit map</h3>
         <p data-i18n>Pick two parameters and their values; a parameter changes every source of its kind by the same amount, and each cell renders the scene once with the model. Open a cell to listen to it, and retry a failed or cancelled one.</p>
         <h3 data-i18n>Files</h3>
-        <p data-i18n>Scene JSON keeps the scene and references to its audio. The scene package also carries the audio, the renders and the report; importing it reproduces the render.</p>
+        <p data-i18n>Scene JSON links to the audio. Editable ZIP includes the scene and source audio. Full ZIP adds rendered tracks and the report. Import either ZIP to edit the scene.</p>
       </div>
     </dialog>
     <dialog class="dialog help-dialog" id="help-pipeline" aria-labelledby="help-pipeline-title">
