@@ -68,6 +68,9 @@ class EncDecMaskBase(BaseLightningModule):
         dry_blend, spec_floor -- over-suppression relief; see forward().
     """
 
+    # forward() reads this, also on a module restored or built without __init__.
+    preserve_waveform_length = False
+
     def __init__(
         self,
         encoder: nn.Module,
