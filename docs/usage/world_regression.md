@@ -31,7 +31,28 @@ python -m tools.search_world replay.json --replay run-01/stress/stress-000.npz \
   --models noise-suppression-dpcrn-mamba-v2 noise-suppression-dpcrn-mamba-v3
 ```
 
-Replay scores the models on the stored input and references, so `current` sees the same audio as `baseline` on any machine and renderer version. It also renders the scene again and reports under `renderer_drift` the current renderer and, for each stored track, the level of the difference in dB re that track (`null` where identical). Save the case again to score it with the current renderer. Keep the original weights and use unique model names when comparing `baseline` and `current`. For custom scenes, load a Playground ZIP with `tools.build_world_dataset.exported_case`. Pass a mapping of model names to functions to `puresound.evaluation.world_search.search_room` or `search_extremes`. Each function takes a mono array and sample rate and returns aligned audio of equal length.
+Replay always scores models against the saved input and three references. Keep the original weights and use distinct model names when comparing `baseline` and `current`. Select a reconstruction check with `--replay-mode` or Python's `replay(path, models, mode=...)`.
+
+| Mode | Reconstruction and result |
+| --- | --- |
+| `stored` | Skip scene parsing and rendering. Report `skipped`. |
+| `compare` (default) | Rebuild after scoring. Report `identical` or `changed`. If parsing or rendering fails, keep scores and report `failed` with the error. |
+| `strict` | Require matching sample counts and SHA256 for all four tracks. On drift or reconstruction failure the CLI writes the report and exits with code 1. Python raises `RendererDriftError` with the result in `.report`. |
+
+All modes verify the v2 bundle and propagate asset, recording and model errors. `baseline` and `current` retain the stored audio's version tags. `renderer_drift` describes the fresh render. Older bundles may lack `modal_model`, `device_policy` or `reference_policy`. A version change alone does not fail strict replay.
+
+Check `renderer_drift.status` and `tracks` for exact equality. Each track lists `stored_samples`, `current_samples`, `length_delta_samples` (current minus stored), both SHA256 digests of little-endian float32 samples and `sha256_match`. The separate `error_db` map compares signal energy after zero padding, relative to stored energy floored at 1e-12. A zero difference gives `null` even if silent samples were appended.
+
+Reconstruction runs without a cache. For cases scored with `DynamicRenderCache`, gain may have been applied in a different order. Even a rounding difference can change a hash and fail `strict`. Use `stored` when comparing models alone.
+
+Pass the result of `evaluate_versions` directly to `save_case` to save the scored audio without rendering again. JSON serialization omits the audio. If using a detached JSON report, pass its original `render=` as well. To score a fresh reconstruction, call `evaluate_versions(case, models)` again.
+
+For custom scenes, load a Playground ZIP with `tools.build_world_dataset.exported_case`. Pass a mapping of model names to functions to `puresound.evaluation.world_search.search_room` or `search_extremes`. Each function takes a mono array and sample rate and returns aligned audio of equal length.
+
+New reports identify the scoring stage in `reference_domain` (`acoustic` or
+`device`). Both use `acoustic` for `reference_window_domain`. Regression
+bundles store only the three scored references. Use a complete scene ZIP or
+dataset to compare the signals before and after microphone processing.
 
 ## Build isolated splits
 
@@ -57,7 +78,7 @@ python -m tools.build_world_dataset plan.json dataset-01 --workers 2
 
 Mining is restricted to training. The selected model must score below `threshold_db` (default 3 dB output SNR) or have a flagged event. Variants change materials, seeds, gains and orientation within the same group. Serial and parallel runs use the same pregenerated parameters. Publication waits for all cases to succeed.
 
-`manifest.json` lists versions, splits, groups, tracks, hashes and sample counts. Each case contains `metadata.json` and float WAVs for mixture, dry signals, stems and references. Scenes use `DynamicSceneSpec` v1 migration and v2 validation. Cases and datasets have independent versions. Paths without spaces also support Kaldi `wav2scp.txt` and `wav2ref.txt`. Their absolute paths depend on the original location.
+`manifest.json` lists versions, splits, groups, tracks, hashes and sample counts. Each case contains `metadata.json` and float WAVs for mixture, dry signals, stems and references. The `reference` field selects `reference-{policy}` for training. Device scenes also export `acoustic-reference-*` for acoustic checks. Scenes use `DynamicSceneSpec` v1 migration and v2 validation. Cases and datasets have independent versions. Paths without spaces also support Kaldi `wav2scp.txt` and `wav2ref.txt`. Their absolute paths depend on the original location.
 
 ## Compare after retraining
 

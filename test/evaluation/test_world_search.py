@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,6 +15,7 @@ from puresound.evaluation import world_search
 from puresound.evaluation.reference import reference_metrics
 from puresound.evaluation.world import _window_evidence, failure_intervals, si_sdr, world_metrics
 from puresound.evaluation.world_search import (
+    RendererDriftError,
     WorldCase,
     evaluate_versions,
     load_case,
@@ -211,6 +213,175 @@ def test_replay_scores_the_stored_audio_after_the_renderer_changes(
     error = again["renderer_drift"]["error_db"]
     assert error["input"] is None
     assert error["reference-target"] == pytest.approx(-6.02, abs=0.01)
+    drift = again["renderer_drift"]
+    assert drift["status"] == "changed"
+    track = drift["tracks"]["reference-target"]
+    assert track["length_delta_samples"] == 0
+    assert track["stored_sha256"] == result["reference_sha256"]["target"]
+    assert track["current_sha256"] != track["stored_sha256"]
+    assert not track["sha256_match"]
+    with pytest.raises(RendererDriftError) as failure:
+        replay(path, models, mode="strict")
+    assert failure.value.report == again
+
+
+@pytest.fixture
+def recording(tmp_path):
+    data = case()
+    models = {"pass": lambda x, sr: x}
+    path = tmp_path / "recording.npz"
+    save_case(path, data, evaluate_versions(data, models))
+    return path, models
+
+
+@pytest.mark.parametrize("stage", ["_parse_case", "render_dynamic_scene"])
+def test_reconstruction_is_independent_of_scoring(recording, stage):
+    path, models = recording
+    with patch.object(
+        world_search, stage, side_effect=ValueError("unavailable")
+    ) as fail:
+        stored = replay(path, models, mode="stored")
+        fail.assert_not_called()
+        assert stored["renderer_drift"] == {"status": "skipped"}
+        comparison = replay(path, models)
+        assert comparison["current"] == stored["current"] == stored["baseline"]
+        assert comparison["renderer_drift"] == {
+            "status": "failed",
+            "error": "ValueError: unavailable",
+        }
+        with pytest.raises(RendererDriftError, match="unavailable") as failure:
+            replay(path, models, mode="strict")
+        assert failure.value.report == comparison
+
+
+def test_replay_propagates_invalid_options_and_model_failures(recording):
+    path, models = recording
+    with pytest.raises(ValueError, match="unsupported replay mode"):
+        replay(path, models, mode="other")
+    with pytest.raises(ValueError, match="aligned"):
+        replay(path, {"bad": lambda x, sr: x[1:]})
+
+
+@pytest.mark.parametrize("key", ["clip_speaker-a", "input", "reference-near"])
+def test_replay_rejects_corrupt_recordings_before_scoring(recording, key):
+    path, _ = recording
+    with np.load(path, allow_pickle=False) as archive:
+        tracks = dict(archive)
+    tracks[key][0] += 1
+    np.savez(path, **tracks)
+    for mode in world_search.REPLAY_MODES:
+        with pytest.raises(ValueError, match="hash mismatch|differs from baseline"):
+            replay(path, {"never": lambda x, sr: pytest.fail("model ran")}, mode=mode)
+
+
+def test_strict_cli_writes_scores_before_nonzero_exit(recording, monkeypatch):
+    from tools import search_world
+
+    path, models = recording
+    output = path.with_suffix(".json")
+    monkeypatch.setattr(search_world, "catalog_model", models.__getitem__)
+    args = ["search_world", str(output), "--models", "pass", "--replay-mode", "strict"]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as invalid:
+        search_world.main()
+    assert invalid.value.code == 2
+    monkeypatch.setattr(sys, "argv", [*args, "--replay", str(path)])
+    with patch.object(
+        world_search, "render_dynamic_scene", side_effect=RuntimeError("offline")
+    ):
+        with pytest.raises(SystemExit) as failure:
+            search_world.main()
+    assert failure.value.code == 1
+    report = json.loads(output.read_text())
+    assert report["baseline"] == report["current"]
+    assert report["renderer_drift"]["status"] == "failed"
+
+
+def test_replay_older_versions_are_not_relabelled(recording):
+    path, models = recording
+    with np.load(path, allow_pickle=False) as archive:
+        tracks = dict(archive)
+    record = json.loads(tracks["record"].item())
+    for key in (
+        "reference_policy",
+        "reference_domain",
+        "reference_window_domain",
+        "reference_window_s",
+    ):
+        record["baseline"].pop(key)
+    record["baseline"]["renderer"] = "puresound.dynamic_geometric_fdn.v2.3"
+    tracks["record"] = json.dumps(record)
+    np.savez(path, **tracks)
+    report = replay(path, models, mode="strict")
+    assert report["baseline"] == report["current"] == record["baseline"]
+    assert load_case(path)[2].acoustic_references is None
+    drift = report["renderer_drift"]
+    assert drift["renderer"] == "puresound.dynamic_geometric_fdn.v2.4"
+    assert drift["reference_policy"] == "puresound.acoustic_reference.v1"
+    assert drift["status"] == "identical"
+    assert all(t["sha256_match"] for t in drift["tracks"].values())
+
+
+def test_version_provenance_survives_modal_and_device_replay(tmp_path):
+    data = case(samples=10000)
+    scene = replace(
+        data.scene,
+        late_reverb=True,
+        device=DEVICE_PRESETS["smartphone"],
+        render_settings=replace(data.scene.render_settings, hybrid_modal=True),
+    )
+    data = replace(data, scene=scene)
+    models = {"pass": lambda x, sr: x}
+    path = tmp_path / "hybrid.npz"
+    save_case(path, data, evaluate_versions(data, models))
+    report = replay(path, models, mode="strict")
+    stored = load_case(path)[2]
+    assert stored.acoustic_references is None
+    assert stored.device_references is stored.references
+    assert stored.device_reference_stems is None
+    assert set(stored.audio()) == {
+        "input",
+        "reference-target",
+        "reference-speech",
+        "reference-near",
+    }
+    for metadata in (*report.values(), stored.metadata):
+        assert metadata["renderer"] == "puresound.dynamic_geometric_fdn.v2.4"
+        assert metadata["modal_model"] == "moving_analytic_modal.v2"
+        assert metadata["device_policy"] == "puresound.device.causal_mono.v1"
+        assert metadata["reference_policy"] == "puresound.device_linear_reference.v2"
+        assert metadata["reference_domain"] == "device"
+        assert metadata["reference_window_domain"] == "acoustic"
+        assert metadata["reference_window_s"] == 0.05
+
+
+@pytest.mark.parametrize("delta", [-7, 0, 7])
+def test_strict_replay_detects_changes_even_when_error_is_zero(recording, delta):
+    path, models = recording
+    # Make the stored tail exactly silent so zero padding masks the difference.
+    data, _, audio = load_case(path)
+    audio.mixture[-7:] = 0
+    other = path.with_name("tail.npz")
+    save_case(other, data, evaluate_versions(data, models, render=audio))
+    length = len(audio.mixture)
+    if delta > 0:
+        audio.mixture = np.pad(audio.mixture, (0, delta))
+    elif delta < 0:
+        audio.mixture = audio.mixture[:delta]
+    else:
+        audio.mixture[-1] = -0.0
+    with patch.object(world_search, "render_dynamic_scene", return_value=audio):
+        with pytest.raises(RendererDriftError) as failure:
+            replay(other, models, mode="strict")
+    drift = failure.value.report["renderer_drift"]
+    assert drift["status"] == "changed"
+    assert drift["error_db"]["input"] is None
+    track = drift["tracks"]["input"]
+    assert track["stored_samples"] == length
+    assert track["current_samples"] == length + delta
+    assert track["length_delta_samples"] == delta
+    assert not track["sha256_match"]
+    assert all(t["sha256_match"] for k, t in drift["tracks"].items() if k != "input")
 
 
 def test_adaptive_room_and_failure_library(tmp_path):

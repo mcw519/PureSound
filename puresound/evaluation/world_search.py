@@ -13,6 +13,16 @@ from puresound.audio.rir.scene.dynamic import DynamicSceneSpec
 from puresound.evaluation.world import PURPOSES, world_metrics
 
 CASE_VERSION = "puresound.world-regression.v2"
+REPLAY_MODES = ("stored", "compare", "strict")
+
+
+class RendererDriftError(ValueError):
+    """Strict replay failed after model scoring. The full report is available."""
+
+    def __init__(self, report):
+        self.report = report
+        drift = report["renderer_drift"]
+        super().__init__("strict replay failed: " + drift.get("error", drift["status"]))
 
 
 def digest(signal):
@@ -248,7 +258,7 @@ def load_case(path):
 
 
 def _difference_db(stored, current):
-    """Level of ``current - stored`` in dB re ``stored``; None if identical."""
+    """Relative error with zero padding. Zero error has no finite dB value."""
     size = max(stored.size, current.size)
     a, b = (np.pad(x.astype(np.float64), (0, size - x.size)) for x in (stored, current))
     error = float(np.sum((b - a) ** 2))
@@ -257,18 +267,57 @@ def _difference_db(stored, current):
     return float(10 * np.log10(error / max(float(np.sum(a * a)), 1e-12)))
 
 
-def replay(path, models):
-    """Score ``models`` on the input and references stored with the case, the
-    audio the baseline scored, on any machine and renderer version.
-    ``renderer_drift`` gives the current renderer and how far its render of
-    the scene is from each stored track."""
-    case, baseline, stored = load_case(path)
-    current = evaluate_versions(case, models, render=stored)
+def _renderer_drift(case, stored):
     render = render_dynamic_scene(case.scene, case.assets)
+    if render.metadata["sample_rate"] != stored.metadata["sample_rate"]:
+        raise ValueError("render sample rate differs from recording")
     fresh = render.audio()
-    error = {k: _difference_db(v, fresh[k]) for k, v in stored.audio().items()}
-    drift = {"renderer": render.metadata["renderer"], "error_db": error}
-    return {"baseline": baseline, "current": current, "renderer_drift": drift}
+    tracks = {}
+    error = {}
+    for key, original in stored.audio().items():
+        current = fresh[key]
+        if current.ndim != 1 or not np.isfinite(current).all():
+            raise ValueError(f"invalid rendered track: {key}")
+        before, after = digest(original), digest(current)
+        tracks[key] = {
+            "stored_samples": original.size,
+            "current_samples": current.size,
+            "length_delta_samples": current.size - original.size,
+            "stored_sha256": before,
+            "current_sha256": after,
+            "sha256_match": before == after,
+        }
+        error[key] = None if before == after else _difference_db(original, current)
+    identical = all(
+        t["sha256_match"] and t["length_delta_samples"] == 0 for t in tracks.values()
+    )
+    return {
+        "status": "identical" if identical else "changed",
+        **_render_info(render.metadata),
+        "tracks": tracks,
+        "error_db": error,
+    }
+
+
+def replay(path, models, *, mode="compare"):
+    """Score stored audio first. Optionally compare or require exact reconstruction."""
+    if mode not in REPLAY_MODES:
+        raise ValueError(f"unsupported replay mode: {mode}")
+    _check_models(models)
+    record, assets, stored = _load_bundle(path)
+    baseline = record["baseline"]
+    current = _score(record["scene"], baseline["assets"], stored, models)
+    drift = {"status": "skipped"}
+    if mode != "stored":
+        try:
+            drift = _renderer_drift(_parse_case(record, assets), stored)
+        except Exception as exc:
+            # Only reconstruction is optional. Bundle and scoring errors propagate.
+            drift = {"status": "failed", "error": f"{type(exc).__name__}: {exc}"}
+    result = {"baseline": baseline, "current": current, "renderer_drift": drift}
+    if mode == "strict" and drift["status"] != "identical":
+        raise RendererDriftError(result)
+    return result
 
 
 def _translated(case, x, y):

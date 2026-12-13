@@ -31,7 +31,27 @@ python -m tools.search_world replay.json --replay run-01/stress/stress-000.npz \
   --models noise-suppression-dpcrn-mamba-v2 noise-suppression-dpcrn-mamba-v3
 ```
 
-重播直接用存下的輸入與參考評分，因此不論在哪台機器、哪一版渲染器上，`current` 與 `baseline` 都看到同一段音訊。重播也會重新渲染場景，在 `renderer_drift` 列出目前的渲染器版本，以及每條存下的音軌與新渲染結果相差的位準（相對該音軌的 dB，完全相同時為 `null`）。要改用目前的渲染器評分，請重新儲存案例。比對 `baseline` 與 `current` 時應保留原模型權重，並使用能唯一辨識版本的名稱。自訂場景可用 `tools.build_world_dataset.exported_case` 讀取下載的場景 ZIP，再以 `puresound.evaluation.world_search.search_room` 或 `search_extremes` 傳入名稱對應至函式的字典。函式接收單聲道陣列及取樣率，回傳對齊的等長音訊。
+重播一律以存檔的輸入與三條參考音軌評分。比對 `baseline` 與 `current` 時，請保留原模型權重，並使用能唯一辨識版本的名稱。用 `--replay-mode` 或 Python 的 `replay(path, models, mode=...)` 選擇重建方式。
+
+| 模式 | 重建方式與結果 |
+| --- | --- |
+| `stored` | 跳過場景解析與渲染，標為 `skipped`。 |
+| `compare`（預設） | 評分後重建，比對結果為 `identical` 或 `changed`。若解析或渲染失敗，保留評分，標為 `failed` 並記錄錯誤。 |
+| `strict` | 四條音軌的樣本數與 SHA256 都必須一致。若有差異或重建失敗，CLI 先寫出報告，再回傳結束碼 1。Python 會拋出 `RendererDriftError`，可從 `.report` 取得結果。 |
+
+三種模式都會驗證 v2 案例，音檔損毀或模型評分失敗時會直接報錯。`baseline` 與 `current` 保留存檔音訊的版本，`renderer_drift` 記錄本次重建版本。舊案例可能缺少 `modal_model`、`device_policy` 或 `reference_policy`。只有版本號不同仍可通過嚴格比對。
+
+請用 `renderer_drift.status` 和 `tracks` 判斷音訊是否完全相符。每條音軌列出 `stored_samples`、`current_samples`、`length_delta_samples`（本次減存檔）、兩份 little-endian float32 樣本的 SHA256 與 `sha256_match`。`error_db` 另列補零後的差值能量相對於存檔能量的分貝值，分母下限為 1e-12。差值為零時顯示 `null`，包含只在尾端加上靜音的情況。
+
+重建時不使用快取。若原先用 `DynamicRenderCache` 評分，套用增益的運算順序可能不同。即使只有浮點捨入差異，也可能改變雜湊而使 `strict` 失敗。只需比較模型時可選 `stored`。
+
+將 `evaluate_versions` 的結果直接傳給 `save_case`，即可存下實際評分的音訊，無須再次渲染。JSON 不包含音訊，若傳入從 JSON 讀回的報告，請用 `render=` 一併提供原始渲染結果。若要對重新渲染的音訊評分，請再次執行 `evaluate_versions(case, models)`。
+
+自訂場景可用 `tools.build_world_dataset.exported_case` 讀取下載的場景 ZIP，再以 `puresound.evaluation.world_search.search_room` 或 `search_extremes` 傳入名稱對應至函式的字典。函式接收單聲道陣列及取樣率，回傳對齊的等長音訊。
+
+新報告的 `reference_domain` 標明實際評分使用的聲學（`acoustic`）或裝置（`device`）參考。
+兩者的 `reference_window_domain` 都是 `acoustic`。回歸案例只保存評分用的三條參考，
+若要比對裝置處理前後的訊號，請使用完整的場景 ZIP 或資料集。
 
 ## 建立隔離資料集
 
@@ -57,7 +77,7 @@ python -m tools.build_world_dataset plan.json dataset-01 --workers 2
 
 僅訓練集允許挖掘失效案例。選取指定版本輸出 SNR 低於 `threshold_db`（預設 3）或出現標記事件的樣本。每個原始場景另加指定數量的隨機變體，改動材質、種子、增益與朝向，保留群組。序列和多程序使用相同的預生成參數。所有案例成功後才發布。
 
-`manifest.json` 記錄版本、集合、群組、音軌、雜湊及取樣數。每個案例含 `metadata.json` 與 float WAV，包括混音、乾聲、分軌和各參考。場景沿用 `DynamicSceneSpec` 的 v1 轉換與 v2 驗證，案例與資料集各自管理版本。路徑無空白時另寫 Kaldi 的 `wav2scp.txt` 與 `wav2ref.txt`，其中的絕對路徑僅適用於原位置。
+`manifest.json` 記錄版本、集合、群組、音軌、雜湊及取樣數。每個案例含 `metadata.json` 與 float WAV，包括混音、乾聲、分軌和各參考。訓練目標由 `reference` 欄位指定，沿用 `reference-{policy}`。啟用裝置時，額外的 `acoustic-reference-*` 可用於驗證聲學響應。場景沿用 `DynamicSceneSpec` 的 v1 轉換與 v2 驗證，案例與資料集各自管理版本。路徑無空白時另寫 Kaldi 的 `wav2scp.txt` 與 `wav2ref.txt`，其中的絕對路徑僅適用於原位置。
 
 ## 重新訓練後比較
 

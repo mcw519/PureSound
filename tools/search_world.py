@@ -10,6 +10,8 @@ import numpy as np
 
 from puresound.audio.rir.scene.world_presets import world_preset
 from puresound.evaluation.world_search import (
+    REPLAY_MODES,
+    RendererDriftError,
     WorldCase,
     replay,
     search_extremes,
@@ -98,12 +100,26 @@ def main():
     parser.add_argument("--threshold", type=float, default=3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--replay", type=Path)
+    parser.add_argument(
+        "--replay-mode",
+        choices=REPLAY_MODES,
+        help="score stored audio only, compare reconstruction (default), or require exact audio",
+    )
     args = parser.parse_args()
+    if args.replay_mode and not args.replay:
+        parser.error("--replay-mode requires --replay")
     models = {v: catalog_model(v) for v in args.models}
     if args.replay:
-        result = replay(args.replay, models)
+        failure = None
+        try:
+            result = replay(args.replay, models, mode=args.replay_mode or "compare")
+        except RendererDriftError as exc:
+            failure = str(exc)
+            result = exc.report
         with args.output.open("x") as f:
             json.dump(result, f, allow_nan=False, indent=2)
+        if failure:
+            parser.exit(1, f"{failure}. Report saved to {args.output}\n")
         return
     scene = replace(
         world_preset(args.preset, duration_s=5, seed=args.seed), rir_algorithm="v2"
