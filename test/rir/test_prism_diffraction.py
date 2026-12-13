@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
+from scipy.special import fresnel
 
 from puresound.audio.rir.path_events import generate_scene_shoebox_path_events, render_path_events
 from puresound.audio.rir.path_events.prism_diffraction import _Prism
@@ -35,9 +36,29 @@ def test_symmetric_screen_has_two_distinct_causal_routes_and_finite_energy():
         assert event.delay_s > 3 / event.sound_speed_m_s
         assert event.band_gain.magnitude[0] > event.band_gain.magnitude[-1] > 0
     pressure = sum(np.array(e.band_gain.magnitude) for e in events)
-    assert np.all(pressure**2 <= 1 - room.objects[0].absorption)
+    assert np.all(pressure <= 1)
     rir = render_path_events(events, sample_rate_hz=16000, num_samples=1024)
     assert np.any(rir) and not rir[:int(events[0].delay_s * 16000)].any()
+
+
+def test_thin_screen_routes_add_to_the_fresnel_strip_field():
+    """Reference: the Fresnel integrals of an opaque strip (Born & Wolf, 8.7)."""
+    room = room_with_screen()
+    strip = replace(
+        room.objects[0], footprint=[[2.6, 2], [2.62, 2], [2.62, 3], [2.6, 3]], transmission=0
+    )
+    events = routes(replace(room, objects=[strip]))
+    hz = np.array(events[0].band_gain.frequencies_hz)
+    # Both routes have the same length, so their pressures add in phase.
+    level = sum(np.array(e.band_gain.magnitude) for e in events)
+    before, after = 4 - 2.61, 2.61 - room.mic_pos[0]
+    wavelength = room.environment.sound_speed_m_s / hz
+    sine, cosine = fresnel(0.5 * np.sqrt(2 * (before + after) / (wavelength * before * after)))
+    expected = abs(1 - 2 * (cosine + 1j * sine) / (1 + 1j))
+    np.testing.assert_allclose(20 * np.log10(level / expected), 0, atol=0.2)
+    # A partly transparent screen diffracts the share that it does not pass.
+    partial = routes(replace(room, objects=[replace(strip, transmission=0.25)]))
+    np.testing.assert_allclose(partial[0].band_gain.magnitude, 0.5 * np.array(events[0].band_gain.magnitude))
 
 
 def test_collinear_edges_do_not_duplicate_paths_or_intersect_interiors():

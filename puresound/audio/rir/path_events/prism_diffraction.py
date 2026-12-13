@@ -1,10 +1,13 @@
 """Bounded multi-edge geometrical diffraction around finite vertical prisms.
 
 The edge sequences come from a 3-D visibility graph. Path delays use actual
-polyline lengths. The spectral magnitude approximates each bend with an
-equivalent knife edge based on its local excess length, with Fresnel shadow
-parameter v = sqrt(4 * excess / wavelength). This approximation does not
-model wedge phase or material-dependent edge impedance.
+polyline lengths. Each route is one equivalent knife edge: its magnitude is
+the Fresnel half-plane field ``|(1 + j) / 2 - F(v)| / sqrt(2)`` at the route's
+total excess length, ``v = sqrt(4 * excess / wavelength)``. The routes past the
+two sides of a screen then add to the Fresnel-Kirchhoff field of that screen
+(see ``occlusion``), and as there the diffracted share is ``1 - t`` for an
+amplitude transmission ``t``. This approximation does not model wedge phase
+or material-dependent edge impedance.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from dataclasses import dataclass
 from itertools import combinations
 
 import numpy as np
+from scipy.special import fresnel
 
 from puresound.audio.rir.path_events.directivity import (
     FREQUENCY_DEPENDENT_DIRECTIVITIES,
@@ -192,7 +196,7 @@ def _directivity(scene, direct, departure, arrival):
     return gains, band
 
 
-def _route_event(scene, direct, route, points, edges, n_routes):
+def _route_event(scene, direct, route, points, edges):
     vertices = np.asarray([points[i] for i in route])
     steps = np.diff(vertices, axis=0)
     lengths = np.linalg.norm(steps, axis=1)
@@ -204,21 +208,20 @@ def _route_event(scene, direct, route, points, edges, n_routes):
     for obj in objects.values():
         if obj.use_material_spectrum:
             material = scene.materials[obj.material_id]
-            grid.update(material.absorption.center_frequencies_hz)
             grid.update(material.transmission.center_frequencies_hz)
     frequencies = np.asarray(sorted(grid))
-    budget = np.ones_like(frequencies)
+    opaque = np.ones_like(frequencies)
     for obj in objects.values():
         if obj.use_material_spectrum:
             material = scene.materials[obj.material_id]
-            budget *= [material.energy_at(hz).reflected for hz in frequencies]
+            opaque *= [1.0 - math.sqrt(material.energy_at(hz).transmitted) for hz in frequencies]
         else:
-            budget *= max(0.0, 1.0 - obj.absorption - obj.transmission)
-    excess = np.maximum(0.0, lengths[:-1] + lengths[1:] - np.linalg.norm(vertices[2:] - vertices[:-2], axis=1))
-    # Approximate Fresnel shadow amplitude at each bend. At grazing incidence
-    # this is close to half pressure, in line with the knife-edge limit.
-    v = np.sqrt(4.0 * excess[:, None] * frequencies / direct.sound_speed_m_s)
-    pressure = np.sqrt(budget) * np.prod(10 ** (-6.9 / 20) * np.exp(-np.arcsinh(v - 0.1)), axis=0) / n_routes
+            opaque *= 1.0 - math.sqrt(obj.transmission)
+    # Half pressure at grazing incidence. Closely spaced bends of a thick
+    # object count once, through the excess length of the whole detour.
+    excess = max(0.0, distance - float(np.linalg.norm(vertices[-1] - vertices[0])))
+    sine, cosine = fresnel(np.sqrt(4.0 * excess * frequencies / direct.sound_speed_m_s))
+    pressure = opaque * np.hypot(0.5 - cosine, 0.5 - sine) / math.sqrt(2.0)
     if not np.any(pressure):
         return None
     gains, directivity_band = _directivity(scene, direct, departure, arrival)
@@ -301,5 +304,5 @@ def prism_diffraction_events(
             break
     return [
         event for route in routes
-        if (event := _route_event(scene, direct, route, points, edges, len(routes))) is not None
+        if (event := _route_event(scene, direct, route, points, edges)) is not None
     ]

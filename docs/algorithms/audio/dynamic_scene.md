@@ -226,8 +226,10 @@ separately.
 
 `occlusion="prism"` uses a 3-D visibility graph of free prism edges and keeps
 up to two shortest distinct detours around a blocked direct ray. Contacts can
-span multiple objects. Each bend uses its local path excess to estimate a
-frequency-dependent knife-edge loss. Delays use the entire polyline. A
+span multiple objects. Each detour is one equivalent knife edge: the Fresnel
+half-plane field at the excess length of the whole detour, scaled by the share
+the objects do not transmit. Two detours around a thin screen add to its
+Fresnel-Kirchhoff field. Delays use the entire polyline. A
 candidate point per edge approximates the shortest path at skew incidence.
 This model omits wedge phase and higher-order diffraction of reflected paths.
 
