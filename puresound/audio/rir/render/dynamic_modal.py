@@ -76,10 +76,11 @@ def modal_bank(room, crossover_hz, limit):
     rates = material_modal_decay_rates(
         room, *modes.T, omega_rad_s=2 * np.pi * hz, sound_speed=c, rir_algorithm="v2"
     )
-    # Keep the analytic backend's relative residue convention. No per-source
-    # normalization or signal-dependent matching is allowed in a linear stem.
+    # Rigid-box Green's function for a path of unit amplitude at 1 m:
+    # (4 pi c^2 / V) eps_n sin(w_n t) / w_n. A linear stem allows no per-source
+    # normalization or signal-dependent matching, so the level is absolute.
     norm = 2.0 ** np.count_nonzero(modes, axis=1)
-    amplitudes = 0.015 * norm * hz[:1] / hz
+    amplitudes = 2.0 * c**2 * norm / (np.prod(dims) * hz)
     return ModalBank(modes, hz, rates, amplitudes, dims, truncated)
 
 
@@ -120,7 +121,8 @@ def moving_modal_tail(context, source, excitation, emission_samples, window, not
         if i % 8 == 0:
             notify(i / len(bank.frequencies))
         src = np.interp(emission_samples, sample_grid, source_shapes[:, i])
-        decay = amplitude * envelope * np.exp(-gamma * time)
+        # Residues are per second; the drive is a sample sequence.
+        decay = amplitude / sr * envelope * np.exp(-gamma * time)
         phase = 2 * np.pi * frequency * time
         drive = excitation[0] * src
         for shapes, quadrature in components:

@@ -59,7 +59,11 @@ def test_fixed_pose_matches_analytic_backend_after_removing_shared_direct():
     full, early, near = moving_modal_tail(
         context, spec.sources[0], drive, np.arange(cfg.num_samples) - arrival, 0.05, lambda _: None
     )
-    np.testing.assert_allclose(full, reference, atol=1e-7)
+    # The analytic backend leaves its level to a crossover match; the moving
+    # tail has the absolute level of a rigid box, 4 pi c^2 / (V w_n) per mode.
+    first = c / (2 * max(room.dimensions_m))
+    scale = 2 * c**2 / (np.prod(room.dimensions_m) * rate) / (0.015 * first)
+    np.testing.assert_allclose(full, scale * reference, atol=1e-7 * scale)
     np.testing.assert_allclose(early, near, atol=1e-12)
     lowpass = butter(2, 80, btype="lowpass", fs=rate, output="sos")
     expected = sosfilt(lowpass, sosfilt(lowpass, full))

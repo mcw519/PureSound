@@ -351,7 +351,8 @@ at emission and sampled at reception with material-dependent damping. An LR4
 crossover combines modal lows and FDN highs with shared early sound. Modes
 extend to 1.3 times the crossover (default 150 Hz). The default cap of 96
 keeps or drops equal-frequency groups together. Check truncation in metadata.
-Absolute SPL is uncalibrated. Use the [measured comparison](../../../tools/README.md#measured-classroom-comparison)
+Each mode has the level of the rigid-room Green's function, relative to a path
+of unit amplitude at 1 m. Absolute SPL is uncalibrated. Use the [measured comparison](../../../tools/README.md#measured-classroom-comparison)
 to quantify error.
 
 In V2.3, first-order receivers mix modal pressure and the directional gradient
