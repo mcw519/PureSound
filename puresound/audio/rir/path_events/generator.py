@@ -318,8 +318,6 @@ def generate_scene_shoebox_path_events(
     panel_openings: tuple = (),
     include_scene_interactions: bool = False,
     prism_diffraction: bool = False,
-    scattering_profiles=None,
-    scattering_branch_count: int = 4,
     rir_algorithm: RIRAlgorithm = "legacy",
     boundary_admittance_models: (
         Mapping[str, NormalizedAdmittanceModel] | None
@@ -346,7 +344,7 @@ def generate_scene_shoebox_path_events(
     still evaluated, and support images use the same bound on their own length.
     """
     validate_rir_algorithm(rir_algorithm)
-    render_only = _for_render and rir_algorithm == "v2" and scattering_profiles is None
+    render_only = _for_render and rir_algorithm == "v2"
     reflection_frequencies_hz = tuple(reflection_frequencies_hz)
     if occlusion_model not in {"visibility", "fresnel_kirchhoff"}:
         raise ValueError("occlusion_model must be visibility or fresnel_kirchhoff")
@@ -480,7 +478,7 @@ def generate_scene_shoebox_path_events(
             tolerance_m=object_visibility_tolerance_m,
             _for_render=render_only,
         )
-    if include_scene_interactions or scattering_profiles is not None:
+    if include_scene_interactions:
         surface_models = {
             surface.surface_id: boundary_admittance_models[
                 surface.boundary
@@ -495,17 +493,16 @@ def generate_scene_shoebox_path_events(
             event_set,
             scene,
             boundary_admittance_models=surface_models,
-            include_scattering=rir_algorithm == "legacy" or scattering_profiles is not None,
-            include_diffraction=include_scene_interactions,
+            # v2 keeps wall reflections fully specular. Scattered energy reaches
+            # the receiver at about the specular arrival time, and v2 has no
+            # incoherent field before the FDN transition or below the crossover
+            # to carry it: retention would drop that energy, and nearby branch
+            # paths add coherently. The FDN's directional decay keeps scattering.
+            include_scattering=rir_algorithm == "legacy",
             prism_diffraction=prism_diffraction,
-            include_transmission=include_scene_interactions,
-            scattering_profiles=scattering_profiles,
-            scattering_branch_count=scattering_branch_count,
-            check_scatter_visibility=resolve_object_visibility and occlusion_model == "visibility",
             rir_algorithm=rir_algorithm,
         )
     if occlusion_model == "fresnel_kirchhoff":
-        # Apply each branch's own insertion gain after splitting the wall path.
         event_set = apply_fresnel_kirchhoff_occlusion(event_set, scene, panel_openings=panel_openings)
     support = (
         receiver_support_reflector(scene, receiver_list_index)
@@ -558,8 +555,6 @@ def generate_scene_shoebox_path_events(
         occlusion_model=occlusion_model,
         include_scene_interactions=include_scene_interactions,
         prism_diffraction=prism_diffraction,
-        scattering_profiles=scattering_profiles,
-        scattering_branch_count=scattering_branch_count,
         rir_algorithm=rir_algorithm,
         boundary_admittance_models=boundary_admittance_models,
         reflection_frequencies_hz=reflection_frequencies_hz,

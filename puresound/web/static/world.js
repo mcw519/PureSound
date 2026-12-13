@@ -692,7 +692,6 @@
         <div class="world-grid-2">
           ${numberField("world-reflection-order", t("Reflection order"), scene.max_order, { min: 0, max: state.limits.reflection_order, step: 1, attrs: 'data-scene="reflection-order"' })}
           ${selectField("world-occlusion", t("Obstacle acoustics"), settings.occlusion, [["fresnel_kirchhoff", t("Fresnel diffraction")], ["visibility", t("Hard blocking")], ["interactions", t("Object reflections and diffraction")], ["prism", t("Multi-edge prism diffraction")], ["none", t("Ignore path blocking")]], 'data-render-field="occlusion"')}
-          ${knob(t("Scattering branches per surface"), "scattering_branches")}
           ${knob(t("Geometry step · ms"), "geometry_step_ms")}
           ${knob(t("Path-filter step · ms"), "path_filter_step_ms")}
           ${knob(t("Boundary filter tail · ms"), "boundary_tail_ms")}
@@ -701,7 +700,6 @@
         </div>
         ${toggle(t("Prune high-order paths after the early fade"), 'data-render-field="prune_early_paths"', settings.prune_early_paths)}
         <small class="field-hint">${esc(t("Applies above order two with late reverberation. Higher orders increase CPU and memory use."))}</small>
-        ${toggle(t("Frequency-dependent early scattering"), 'data-render-field="surface_scattering"', settings.surface_scattering)}
         ${toggle(t("Adapt sampling to motion and occlusion"), 'data-render-field="adaptive_sampling"', settings.adaptive_sampling)}
         ${toggle(t("Apply air absorption"), 'data-render-field="air_absorption"', settings.air_absorption)}`)}
       ${group("tail", t("Reverberant tail"), `

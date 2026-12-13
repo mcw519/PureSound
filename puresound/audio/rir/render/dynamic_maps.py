@@ -8,7 +8,6 @@ import numpy as np
 from puresound.audio.rir.path_events.generator import generate_scene_shoebox_path_events
 from puresound.audio.rir.path_events.geometry import segment_intersects_scene_object
 from puresound.audio.rir.path_events.schema import material_absorption_relaxation_models
-from puresound.audio.rir.path_events.surface_scattering import surface_profiles
 from puresound.audio.rir.physics.propagation import atmospheric_absorption_db_per_m
 from puresound.audio.rir.render.dynamic import LEGACY_SETTINGS
 from puresound.audio.rir.render.dynamic_modal import modal_bank
@@ -140,7 +139,6 @@ def acoustic_map(
         rir_algorithm=spec.rir_algorithm,
         reference_frequency_hz=settings.admittance_reference_hz,
     )
-    scattering = surface_profiles(room) if settings.surface_scattering else None
     channel_gains = (
         room.transducer_channel_gains(reference_source_spl_db=65.0)
         if v2
@@ -244,8 +242,6 @@ def acoustic_map(
                 ),
                 include_scene_interactions=interaction_mode,
                 prism_diffraction=settings.occlusion == "prism",
-                scattering_profiles=scattering,
-                scattering_branch_count=settings.scattering_branches,
                 rir_algorithm=spec.rir_algorithm,
                 boundary_admittance_models=boundaries,
                 reflection_frequencies_hz=(frequency_hz,),

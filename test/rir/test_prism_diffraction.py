@@ -8,6 +8,8 @@ from scipy.special import fresnel
 
 from puresound.audio.rir.path_events import generate_scene_shoebox_path_events, render_path_events
 from puresound.audio.rir.path_events.prism_diffraction import _Prism
+from puresound.audio.rir.render.dynamic import render_dynamic_scene
+from puresound.audio.rir.scene.dynamic import DynamicRenderSettings, DynamicSceneSpec
 from puresound.audio.rir.scene.schema import Pose
 from puresound.audio.rir.scene.world_presets import world_preset
 
@@ -88,3 +90,22 @@ def test_top_detour_requires_free_space_and_an_obstructed_ray():
     assert len(above) == 1
     assert [point[2] for point in above[0].interaction_points_m] == [1.8, 1.8]
     assert not routes(replace(room, objects=[replace(wall, z_max=1.8, absorption=0, transmission=1)]))
+
+
+def test_prisms_and_torso_shadow_replay_a_moving_scene():
+    base = world_preset("occlusion")
+    tr = replace(base.room.sources[0], directivity_id="speech_body_3d", pose=Pose([4, 2.5, 1.6], [180, 0, 0]))
+    room = replace(base.room, sources=[tr])
+    start = replace(base.sources[0].keyframes[0], position_m=(4, 2.5, 1.6), yaw_deg=180)
+    end = replace(start, time_s=0.2, position_m=(4, 2.7, 1.6), yaw_deg=140)
+    settings = DynamicRenderSettings(occlusion="prism", spatial_late_correlation=True)
+    spec = replace(base, room=room, sources=(replace(base.sources[0], keyframes=(start, end)),),
+                   duration_s=0.2, max_order=1, rir_algorithm="v2", render_settings=settings)
+    assets = {spec.sources[0].asset_id: np.random.default_rng(1).normal(size=3200)}
+    result = render_dynamic_scene(spec, assets)
+    audio = result.audio()["input"]
+    assert np.isfinite(audio).all() and np.any(audio)
+    replay = render_dynamic_scene(DynamicSceneSpec.from_dict(spec.to_dict()), assets, block_size=127)
+    np.testing.assert_allclose(audio, replay.audio()["input"], atol=1e-6)
+    other = render_dynamic_scene(replace(spec, render_settings=replace(settings, occlusion="visibility")), assets)
+    assert not np.allclose(audio, other.audio()["input"])

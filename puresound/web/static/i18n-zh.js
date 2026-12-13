@@ -873,8 +873,6 @@
     "The assigned material controls transmission by frequency. Absorption plus transmission cannot exceed one.": "指定材質會依頻率調整穿透率。吸收率與穿透率相加不得超過 1。",
     "3-D speech with torso shadow": "三維人聲與軀幹遮蔽",
     "Multi-edge prism diffraction": "有限厚度障礙物多邊緣繞射",
-    "Scattering branches per surface": "每個表面的散射路徑數",
-    "Frequency-dependent early scattering": "依頻率模擬早期散射",
     "Hybrid RIR with moving low-frequency modes": "Hybrid RIR 動態低頻模態",
     "Requires late reverberation. A higher mode limit increases render time.": "須啟用晚期殘響。提高模態上限會增加渲染時間。",
     "Modal crossover · Hz": "模態分頻點 · Hz",

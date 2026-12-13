@@ -213,16 +213,12 @@ diffuse energy is delivered to that receiver.
 
 ### Optional V2 path models
 
-With `surface_scattering`, the renderer mixes each wall and its patches by
-reflected power. At each frequency the first bounce retains 1 − s of its
-energy and sends s/N to each of N deterministic samples on a disk near the
-reflection point. A golden-angle layout and branch-specific causal all-pass
-filters reduce coherent addition. The filters use a 16-delay truncation.
-Budget conservation applies before spreading, directivity and interference.
-Higher-order specular paths retain the product of the individual retentions.
-Their diffuse share has no explicit branches. The FDN still estimates the late
-field. The scattering and visibility of each first-order branch are evaluated
-separately.
+V2 wall reflections are specular at every order. Splitting a reflection into
+a specular path and nearby diffuse branches is not offered: the branches
+arrive within about a millisecond and add as pressure, so the band energy of
+one wall moved by +3.8 to −4.0 dB with the preset materials, and the share
+removed from higher orders reached no path. Scattering coefficients still act
+on the directional decay of the late field.
 
 `occlusion="prism"` uses a 3-D visibility graph of free prism edges and keeps
 up to two shortest distinct detours around a blocked direct ray. Contacts can

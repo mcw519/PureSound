@@ -42,7 +42,6 @@ RENDER_RANGES = {
     "transition_ms": (4, 50, 1),
     "admittance_reference_hz": (250, 2000, 1),
     "late_field_order": (1, 3, 1),
-    "scattering_branches": (1, 8, 1),
     "modal_crossover_hz": (80, 250, 1),
     "modal_limit": (8, 256, 1),
     "late_pose_spacing_m": (0.5, 4, 0.1),
@@ -78,8 +77,6 @@ class DynamicRenderSettings:
     adaptive_sampling: bool = False
     band_energy_compensation: bool = False
     spatial_late_correlation: bool = False
-    surface_scattering: bool = False
-    scattering_branches: int = 4
     hybrid_modal: bool = False
     modal_crossover_hz: int = 150
     modal_limit: int = 96
@@ -97,7 +94,7 @@ class DynamicRenderSettings:
                 raise ValueError(f"{name} must be one of {choices}")
         if self.path_filter_step_ms < self.geometry_step_ms:
             raise ValueError("path filter step must be at least the geometry step")
-        for name in ("adaptive_sampling", "band_energy_compensation", "spatial_late_correlation", "surface_scattering", "hybrid_modal", "prune_early_paths"):
+        for name in ("adaptive_sampling", "band_energy_compensation", "spatial_late_correlation", "hybrid_modal", "prune_early_paths"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"{name} must be boolean")
         if type(self.air_absorption) is not bool or type(self.directional_decay) is not bool:

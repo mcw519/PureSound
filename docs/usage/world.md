@@ -134,9 +134,7 @@ Other settings:
   and occlusion** refines geometry and filter updates around motion changes and
   detected screen edges. It is optional; screen-edge detection samples interval
   endpoints and midpoints.
-- V2 **Frequency-dependent early scattering** splits first reflections into
-  one specular path and 1–8 diffuse branches. More branches cost more CPU.
-  **Multi-edge prism diffraction** models detours around thick screens.
+- V2 **Multi-edge prism diffraction** models detours around thick screens.
   Choose **3-D speech with torso shadow** under source directivity to attenuate
   downward rays through an approximate torso. These options affect server renders.
 - In V2, **Compensate late energy by frequency band** adjusts late-field

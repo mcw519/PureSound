@@ -131,7 +131,7 @@ lengths and does not consistently reduce latency across the fixture sizes.
 
 - [x] 5.1 Extend frequency-dependent material parameters
 - [x] 5.2 Verify energy conservation across reflection, absorption and transmission
-- [x] 5.3 Model surface scattering
+- [ ] 5.3 Model surface scattering (V2 early reflections stay specular)
 - [x] 5.4 Model multiple-edge diffraction and finite-thickness obstacles
 - [x] 5.5 Add 3D speech directivity and body occlusion
 - [x] 5.6 Model low-frequency room mode excitation by moving sources

@@ -36,7 +36,6 @@ from puresound.audio.rir.path_events.schema import (
     locally_reacting_reflection_coefficient,
 )
 from puresound.audio.rir.scene.schema import RoomSceneV2
-from .surface_scattering import SCATTER_MODEL, partition as spectral_partition
 
 
 def _gain_spectrum(
@@ -230,8 +229,6 @@ def augment_scene_path_events_with_interactions(
     include_diffraction: bool = True,
     prism_diffraction: bool = False,
     include_scattering: bool = True,
-    scattering_profiles=None,
-    check_scatter_visibility: bool = True,
     rir_algorithm: RIRAlgorithm = "legacy",
 ) -> PathEventSet:
     """Add furniture transmission, edge diffraction, and wall scattering.
@@ -276,25 +273,19 @@ def augment_scene_path_events_with_interactions(
             and len(event.surface_ids) > 1
             and all(surface_id in surface_by_id for surface_id in event.surface_ids)
         ):
-            specular_band = None
-            if scattering_profiles is not None:
-                specular_energy_retention, specular_band = spectral_partition(
-                    tuple(scattering_profiles[face] for face in event.surface_ids)
+            specular_energy_retention = float(
+                np.prod(
+                    [
+                        1.0
+                        - float(
+                            scene.materials[
+                                surface_by_id[surface_id].material_id
+                            ].scattering.at(scattering_reference_hz)
+                        )
+                        for surface_id in event.surface_ids
+                    ]
                 )
-            else:
-                specular_energy_retention = float(
-                    np.prod(
-                        [
-                            1.0
-                            - float(
-                                scene.materials[
-                                    surface_by_id[surface_id].material_id
-                                ].scattering.at(scattering_reference_hz)
-                            )
-                            for surface_id in event.surface_ids
-                        ]
-                    )
-                )
+            )
             if specular_energy_retention < 1.0:
                 higher_order_scattering_loss_events += 1
                 events.append(
@@ -313,7 +304,6 @@ def augment_scene_path_events_with_interactions(
                             * specular_energy_retention
                         ),
                         scattering_model=HIGHER_ORDER_SPECULAR_RETENTION,
-                        band_gain=specular_band.times(event.band_gain) if specular_band else event.band_gain,
                     )
                 )
                 continue
@@ -326,16 +316,11 @@ def augment_scene_path_events_with_interactions(
         ):
             surface = surface_by_id[event.surface_ids[0]]
             material = scene.materials[surface.material_id]
-            specular_band = diffuse_band = None
-            if scattering_profiles is None:
-                scattering = float(material.scattering.at(scattering_reference_hz))
-                retention = 1.0 - scattering
-            else:
-                profile = (scattering_profiles[surface.surface_id],)
-                scattering, diffuse_band = spectral_partition(profile, diffuse=True)
-                retention, specular_band = spectral_partition(profile)
+            scattering = float(
+                material.scattering.at(scattering_reference_hz)
+            )
             if scattering > 0.0:
-                specular_scale = math.sqrt(retention)
+                specular_scale = math.sqrt(max(0.0, 1.0 - scattering))
                 events.append(
                     replace(
                         event,
@@ -349,9 +334,8 @@ def augment_scene_path_events_with_interactions(
                         ),
                         energy_partition_fraction=(
                             event.energy_partition_fraction
-                            * retention
+                            * (1.0 - scattering)
                         ),
-                        band_gain=specular_band.times(event.band_gain) if specular_band else event.band_gain,
                     )
                 )
                 original_point = np.asarray(
@@ -372,11 +356,6 @@ def augment_scene_path_events_with_interactions(
                     angle = (
                         2.0 * math.pi * (branch + 0.5) / branch_count
                     )
-                    if scattering_profiles is not None:
-                        # Equal-area radial strata and a golden-angle azimuth avoid
-                        # identical path lengths on a symmetric ring.
-                        angle = branch * math.pi * (3.0 - math.sqrt(5.0))
-                        radius = 0.12 * float(np.min(spans)) * math.sqrt((branch + 0.5) / branch_count)
                     point = original_point.copy()
                     point[tangential_axes[0]] += radius * math.cos(angle)
                     point[tangential_axes[1]] += radius * math.sin(angle)
@@ -419,9 +398,6 @@ def augment_scene_path_events_with_interactions(
                     source_gain, receiver_gain = _interaction_pressure_gains(
                         scene, event, departure, arrival, rir_algorithm
                     )
-                    branch_band = _departure_band_gain(
-                        scene, event.source_id, event.source_directivity_id, departure
-                    )
                     candidate = PathEvent(
                         event_id=(
                             f"{event.event_id}:scatter:{branch:02d}"
@@ -463,13 +439,17 @@ def augment_scene_path_events_with_interactions(
                         visible=True,
                         diffraction_model="none",
                         scattering_model=(
-                            SCATTER_MODEL if scattering_profiles is not None
-                            else "puresound.deterministic_surface_partition.v1"
+                            "puresound.deterministic_surface_partition.v1"
                         ),
-                        band_gain=diffuse_band.times(branch_band) if diffuse_band else branch_band,
+                        band_gain=_departure_band_gain(
+                            scene,
+                            event.source_id,
+                            event.source_directivity_id,
+                            departure,
+                        ),
                     )
                     candidate_vertices = _path_event_vertices(candidate)
-                    blocked = check_scatter_visibility and any(
+                    blocked = any(
                         segment_intersects_scene_object(
                             candidate_vertices[index],
                             candidate_vertices[index + 1],

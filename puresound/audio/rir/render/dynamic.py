@@ -35,7 +35,6 @@ from puresound.audio.rir.path_events import (
     render_path_events,
 )
 from puresound.audio.rir.path_events.band_filter import BAND_FILTER_TAPS
-from puresound.audio.rir.path_events.surface_scattering import surface_profiles
 from puresound.audio.rir.path_events.geometry import shoebox_image_position
 from puresound.audio.rir.path_events.fractional_delay import (
     WINDOWED_SINC_BETA,
@@ -395,7 +394,6 @@ class _RenderContext:
         self.paths = self.filters = None
         self.spec = spec
         self.settings = settings
-        self.scattering_profiles = surface_profiles(spec.room) if settings.surface_scattering else None
         self.modal = None
         if settings.hybrid_modal and spec.late_reverb:
             from .dynamic_modal import modal_bank
@@ -508,8 +506,6 @@ class _RenderContext:
             resolve_object_visibility=self.settings.occlusion != "none",
             include_scene_interactions=self.settings.occlusion in ("interactions", "prism"),
             prism_diffraction=self.settings.occlusion == "prism",
-            scattering_profiles=self.scattering_profiles,
-            scattering_branch_count=self.settings.scattering_branches,
             rir_algorithm=self.spec.rir_algorithm,
             boundary_admittance_models=self.boundaries,
         ).events

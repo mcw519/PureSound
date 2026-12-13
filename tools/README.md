@@ -134,7 +134,7 @@ python -m tools.evaluate_world_rir /path/to/classroomOmni.zip --all > classroom.
 
 The CLI checks the archive hash and reads 130 positions in memory one at a time.
 Omit `--all` for a nine-position check. Both V2 runs use a 16 kHz impulse.
-The advanced run enables order four, scattering and the modal crossover together.
+The advanced run enables order four and the modal crossover together.
 The [diagram](https://isophonics.net/sites/isophonics.net/files/classroom_diag.jpg)
 is approximated by a 9 × 7.5 × 3.5 m box with plasterboard and linoleum.
 Assumptions include equal 1.5 m heights, an omni source at (4.5, 0.5),

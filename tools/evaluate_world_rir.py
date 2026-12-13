@@ -67,7 +67,7 @@ def classroom(x, y, advanced):
         base.sources[0], keyframes=(MotionKeyframe(0, position, 90),), repeat=False
     )
     settings = replace(
-        base.render_settings, surface_scattering=advanced, hybrid_modal=advanced
+        base.render_settings, hybrid_modal=advanced
     )
     return replace(
         base,
