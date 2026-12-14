@@ -137,8 +137,11 @@ def main() -> None:
         "Built by `tools/build_web_samples.py`; do not edit by hand.\n\n"
         "Speech: LibriSpeech (Panayotov et al., 2015), CC BY 4.0, via the utterances in\n"
         "`test/test_case/` (dev-clean reader 1272, test-clean reader 61). Rooms and noise\n"
-        "are synthesised by the build script from a fixed seed. No other recording is\n"
-        "included.\n"
+        "are synthesised by the build script from a fixed seed.\n\n"
+        "Additional World voices (C–H): [LibriSpeech test-clean](https://www.openslr.org/12/),\n"
+        "Panayotov et al. (2015), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).\n"
+        "Full utterances peak-normalized to -3 dBFS by `tools/build_world_voices.py`.\n"
+        "Additional World noises are synthesized by `tools/build_world_noise_samples.py`.\n"
     )
     print(f"wrote {len(index)} clips to {TARGET.relative_to(ROOT)}")
 

@@ -5,6 +5,20 @@ const M = require("../../puresound/web/static/world-model.js");
 
 const LIMITS = { speed_m_s: 2, min_mic_distance_m: 0.2, sources: 8 };
 
+test("failure highlights follow the selected model and include overlapping kinds", () => {
+  const loss = { track: "aligned", kind: "speech_loss", start_s: 2, end_s: 4 };
+  const leakage = { track: "aligned", kind: "noise_leakage", start_s: 3, end_s: 5 };
+  const comparison = { track: "aicoustics", kind: "speech_loss", start_s: 0, end_s: 4 };
+  const intervals = [loss, leakage, comparison];
+  assert.deepEqual(M.activeFailures(intervals, "aligned", 2), [loss]);
+  assert.deepEqual(M.activeFailures(intervals, "aligned", 3), [loss, leakage]);
+  assert.deepEqual(M.activeFailures(intervals, "aligned", 4), [leakage]);
+  assert.deepEqual(M.activeFailures(intervals, "aicoustics", 3), [comparison]);
+  assert.deepEqual(M.activeFailures(intervals, "baseline", 3), []);
+  assert.deepEqual(M.activeFailures(intervals, "input", 3), []);
+  assert.deepEqual(M.activeFailures(intervals, null, 3), []);
+});
+
 const transducer = (id, position, directivity) => ({ transducer_id: id, kind: "source", pose: { position_m: position, orientation_ypr_deg: [0, 0, 0] }, directivity_id: directivity, power_db_spl_at_1m: 65 });
 
 function scene() {
@@ -441,6 +455,33 @@ test("live preview follows geometry, directivity, blockage and air speed without
   assert(M.previewParams(s, 0, mix).sources[0].gain < clear.gain);
 });
 
+test("live preview follows boundary materials and bypasses room sound in dry mode", () => {
+  const s = scene();
+  s.room.objects = [];
+  s.room.surfaces = [{ boundary: "west", material_id: "wall" }];
+  s.room.materials = { wall: { absorption: { center_frequencies_hz: [1000], values: [0.2] } } };
+  const mix = { solo: new Set(), muted: new Set(), dry: false };
+  const hard = M.previewParams(s, 0, mix);
+  const source = hard.sources[0];
+  assert.equal(source.reflections.length, 6);
+  assert(source.reflections.every(path => path.delay > source.delay));
+  s.room.materials.wall.absorption.values[0] = 0.9;
+  const soft = M.previewParams(s, 0, mix);
+  assert(soft.sources[0].reflections[0].gain < source.reflections[0].gain);
+  assert(soft.reverb < hard.reverb);
+  s.max_order = 0;
+  s.late_reverb = false;
+  const direct = M.previewParams(s, 0, mix);
+  assert.equal(direct.reverb, 0);
+  assert.deepEqual(direct.sources[0].reflections, []);
+  s.max_order = 2;
+  s.late_reverb = true;
+  const dry = M.previewParams(s, 0, { ...mix, dry: true });
+  assert.equal(dry.reverb, 0);
+  assert.equal(dry.sources[0].reflections, undefined);
+  assert.equal(dry.sources[0].delay, 0);
+});
+
 test("render comparison covers geometry, assets, model, provider and comparison settings but excludes credentials", () => {
   const request = { scene: scene(), assets: { a: { sample: "sample" } }, model_id: "v1", provider: "cpu",
     aicoustics: { enabled: true, model_id: "test", enhancement_level: 0.5, api_key: "private" } };
@@ -453,6 +494,7 @@ test("render comparison covers geometry, assets, model, provider and comparison 
     item => item.assets.a = { upload_id: "new" },
     item => item.model_id = "v2",
     item => item.provider = "gpu",
+    item => item.dry_blend = 1,
     item => item.aicoustics.enhancement_level = 0.7,
     item => item.aicoustics.enabled = false,
   ]) {

@@ -1496,8 +1496,15 @@ class WebService:
             if payload.get("kind") == "world_sweep":
                 world.sweep_scenes(payload)
             model_id = payload.get("model_id")
-            if model_id and self.zoo.get(model_id).task not in ENHANCEMENT_TASKS:
+            task = self.zoo.get(model_id).task if model_id else None
+            if model_id and task not in ENHANCEMENT_TASKS:
                 raise ValueError("world jobs require an enhancement model")
+            if "dry_blend" in payload:
+                value = payload["dry_blend"]
+                if task != "voice_isolation":
+                    raise ValueError("dry_blend requires a voice isolation model")
+                if type(value) not in (int, float) or not 0.1 <= value <= 1.0:
+                    raise ValueError("dry_blend must be between 0.1 and 1.0")
         except (ValueError, TypeError, KeyError) as exc:
             raise WebServiceError(str(exc)) from exc
         job = self.jobs.create(model_id or "acoustic-world", kind=payload.get("kind", "world_render"))
@@ -1505,7 +1512,10 @@ class WebService:
 
     def _world_result(self, payload, spec, assets, progress, cache=None):
         from puresound.web.aicoustics import options, process
-        enhance, model = self._pipeline_enhancer(payload.get("model_id"), str(payload.get("provider") or "cpu"))
+        parameters = {"dry_blend": payload["dry_blend"]} if "dry_blend" in payload else {}
+        enhance, model = self._pipeline_enhancer(
+            payload.get("model_id"), str(payload.get("provider") or "cpu"), parameters=parameters
+        )
         if payload.get("model_id") and enhance is None:
             raise ValueError("selected model cannot process a 16 kHz world")
         comparison_config = options(payload.get("aicoustics"))
@@ -1643,8 +1653,10 @@ class WebService:
             if not store.fail(job_id, str(exc)):
                 store.finish_cancelled(job_id)
 
-    def _pipeline_enhancer(self, model_id: str | None, provider: str) -> tuple[Callable | None, dict[str, Any] | None]:
-        """The model a trace scores every stage with, or why it cannot."""
+    def _pipeline_enhancer(
+        self, model_id: str | None, provider: str, *, parameters: Mapping[str, Any] | None = None
+    ) -> tuple[Callable | None, dict[str, Any] | None]:
+        """Build the 16 kHz enhancer shared by World and pipeline traces."""
         if not model_id:
             return None, None
         runtime = self._runtime(model_id, normalize_provider(provider), None)
@@ -1661,7 +1673,11 @@ class WebService:
             return None, info
 
         def enhance(noisy: np.ndarray, sample_rate: int) -> np.ndarray:
-            result = runtime.infer(inputs={"audio": np.asarray(noisy, dtype=np.float32)}, parameters={})
+            result = runtime.infer(
+                inputs={"audio": np.asarray(noisy, dtype=np.float32)}, parameters=dict(parameters or {})
+            )
+            if parameters is not None and info["task"] == "voice_isolation" and "dry_blend" in result.metadata:
+                info["dry_blend"] = result.metadata["dry_blend"]
             latency = int(result.metadata.get("latency_samples", 0) or 0)
             return align_streaming_output(
                 np.asarray(result.outputs["audio"], dtype=np.float32).reshape(-1),

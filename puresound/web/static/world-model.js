@@ -154,11 +154,11 @@
   }
 
   // Compare the submitted scene with the editor without retaining credentials.
-  function renderIdentity({ scene, assets, model_id, provider, aicoustics, monitor }) {
+  function renderIdentity({ scene, assets, model_id, provider, dry_blend, aicoustics, monitor }) {
     const comparison = aicoustics?.enabled ? [aicoustics.model_id, aicoustics.enhancement_level] : null;
     // Asynchronous validation refreshes this derived display value during jobs.
     const { predicted_octave_rt60_s, ...room } = scene.room;
-    return JSON.stringify([{ ...scene, room }, assets, model_id, provider, comparison, monitor === true]);
+    return JSON.stringify([{ ...scene, room }, assets, model_id, provider, dry_blend, comparison, monitor === true]);
   }
 
   function referenceTracks(report, colors) {
@@ -200,38 +200,82 @@
     }));
   }
 
-  // Direct-path listening aid. It deliberately produces no reference or score.
+  const PREVIEW_BOUNDARIES = ["west", "east", "south", "north", "floor", "ceiling"];
+
+  function previewAbsorption(room, boundary) {
+    const surface = room.surfaces?.find(item => item.boundary === boundary);
+    const absorption = id => {
+      const band = room.materials?.[id]?.absorption;
+      if (!band?.values.length) return 0.3;
+      const index = band.center_frequencies_hz.findIndex(hz => hz >= 1000);
+      return band.values[index < 0 ? band.values.length - 1 : index];
+    };
+    const base = absorption(surface?.material_id);
+    return clamp((surface?.patches || []).reduce(
+      (value, patch) => value + patch.area_fraction * (absorption(patch.material_id) - base), base,
+    ), 0, 1);
+  }
+
+  // Live listening aid. The offline renderer computes the scored room response.
   function previewParams(scene, time, { muted, solo, dry }) {
     const mic = receiverPose(scene, time);
-    const air = scene.room.environment || {};
+    const room = scene.room;
+    const air = room.environment || {};
     const speed = air.sound_speed_m_s || 331.3 + 0.606 * (air.temperature_c ?? 20) + 0.0124 * (air.relative_humidity_percent ?? 50);
     const rad = Math.PI / 180;
+    const dimensions = room.dimensions_m;
+    const previewRoom = !dry && dimensions?.length === 3 && dimensions.every(value => value > 0);
+    const absorption = previewRoom ? PREVIEW_BOUNDARIES.map(boundary => previewAbsorption(room, boundary)) : [];
+    const volume = previewRoom ? dimensions[0] * dimensions[1] * dimensions[2] : 0;
+    const lossArea = absorption.reduce((area, value, i) => area + value * volume / dimensions[i >> 1], 0);
+    const reverb = previewRoom && scene.late_reverb !== false
+      ? clamp(24 * Math.log(10) * volume / (speed * Math.max(lossArea, 1e-9)), 0.05, 2)
+      : 0;
+    const obstacles = dry || scene.render_settings?.occlusion === "none" ? []
+      : room.objects.map(object => obstacleAt(scene, object, time)).filter(Boolean);
     function response(pattern, pose, dx, dy, dz) {
       const yaw = pose.yaw_deg * rad, pitch = (pose.pitch_deg || 0) * rad;
       const cosine = Math.cos(pitch) * (dx * Math.cos(yaw) + dy * Math.sin(yaw)) + dz * Math.sin(pitch);
       const alpha = { cardioid: 0.5, supercardioid: 0.37, hypercardioid: 0.25, figure_eight: 0, speech_cardioid: 0.6, speech_human: 0.7, speech_body_3d: 0.7 }[pattern] ?? 1;
       return Math.abs(alpha + (1 - alpha) * cosine);
     }
-    return { sources: scene.sources.map(source => {
+    return { reverb, sources: scene.sources.map(source => {
       const id = source.source_id;
       const audible = !muted.has(id) && (!solo.size || solo.has(id));
       const gain = audible ? 0.4 * 10 ** ((source.gain_db || 0) / 20) : 0;
       if (dry) return { gain, delay: 0, cutoff: 96000, pan: 0 };
       const now = pose(source, time);
-      const delta = now.position_m.map((value, i) => value - mic.position_m[i]);
-      const distance = Math.max(0.001, Math.hypot(...delta));
-      const [x, y, z] = delta.map(value => value / distance);
-      const tr = scene.room.sources.find(item => item.transducer_id === id);
-      const direct = response(tr?.directivity_id, now, -x, -y, -z)
-        * response(scene.room.receivers[0].directivity_id, mic, x, y, z);
-      const blocked = scene.render_settings?.occlusion !== "none" && sightBlocked(scene, now.position_m, time);
+      const tr = room.sources.find(item => item.transducer_id === id);
       const yaw = mic.yaw_deg * rad;
-      return {
-        gain: gain * direct * (blocked ? 0.25 : 1) / Math.max(0.25, distance),
-        pan: x * Math.sin(yaw) - y * Math.cos(yaw),
-        delay: distance / speed,
-        cutoff: blocked ? 950 : 96000,
-      };
+      function path(image, axis, weight, blocked) {
+        const delta = image.map((value, i) => value - mic.position_m[i]);
+        const distance = Math.max(0.001, Math.hypot(...delta));
+        const arrival = delta.map(value => value / distance);
+        const departure = arrival.map((value, i) => i === axis ? value : -value);
+        const directivity = response(tr?.directivity_id, now, ...departure)
+          * response(room.receivers[0].directivity_id, mic, ...arrival);
+        return {
+          gain: gain * weight * directivity * (blocked ? 0.25 : 1) / Math.max(0.25, distance),
+          pan: arrival[0] * Math.sin(yaw) - arrival[1] * Math.cos(yaw),
+          delay: distance / speed,
+          cutoff: blocked ? 950 : axis < 0 ? 96000 : 5500,
+        };
+      }
+      const position = now.position_m;
+      const direct = path(position, -1, 1, obstacles.some(object => segmentHitsObject(position, mic.position_m, object)));
+      const reflections = scene.max_order === 0 ? [] : absorption.map((value, i) => {
+        const axis = i >> 1;
+        const wall = i % 2 ? dimensions[axis] : 0;
+        const image = position.slice();
+        image[axis] = 2 * wall - image[axis];
+        const distanceOnAxis = image[axis] - mic.position_m[axis];
+        const share = distanceOnAxis ? (wall - mic.position_m[axis]) / distanceOnAxis : 0;
+        const bounce = mic.position_m.map((value, dimension) => value + share * (image[dimension] - value));
+        const blocked = obstacles.some(object =>
+          segmentHitsObject(position, bounce, object) || segmentHitsObject(bounce, mic.position_m, object));
+        return path(image, axis, 0.5 * Math.sqrt(1 - value), blocked);
+      });
+      return { ...direct, reflections };
     }) };
   }
 
@@ -561,8 +605,8 @@
     return next;
   }
 
-  const SPEECH_SAMPLES = ["speaker-a", "speaker-b", "speaker-a-2"];
-  const NOISE_SAMPLES = ["fan", "hum", "babble", "clatter", "pink", "rumble"];
+  const SPEECH_SAMPLES = ["speaker-a", "speaker-b", "speaker-c", "speaker-d", "speaker-e", "speaker-f", "speaker-g", "speaker-h"];
+  const NOISE_SAMPLES = ["fan", "keyboard", "rain", "traffic", "cafe-dishes", "phone-ring", "footsteps", "hum", "babble", "clatter", "pink", "rumble"];
   const DIRECTIVITY = { target: "speech_human", interferer: "speech_human", noise: "omnidirectional" };
 
   /* Add a talker or a noise source, standing still 1.5 m from the
@@ -665,6 +709,10 @@
   }
 
   /* The reference a model is scored against unless the user picks one. */
+  function activeFailures(intervals, track, time) {
+    return intervals.filter(event => event.track === track && event.start_s <= time && time < event.end_s);
+  }
+
   function defaultPolicy(task, scene, defaults) {
     if (defaults && defaults[task]) return defaults[task];
     return scene.sources.some((source) => source.role === "target") ? "target" : "speech";
@@ -828,6 +876,7 @@
   }
 
   return {
+    activeFailures,
     retimeKey,
     editHistory,
     duplicateSource,

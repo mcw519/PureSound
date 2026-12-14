@@ -5,6 +5,7 @@ import json
 import time
 import zipfile
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -34,6 +35,61 @@ def wait(service, job):
             return state
         time.sleep(0.01)
     pytest.fail("world job did not finish")
+
+
+@pytest.mark.parametrize("dry_blend", [None, 1.0])
+def test_world_voice_isolation_dry_blend_reaches_audio_and_report(monkeypatch, dry_blend):
+    model_id = "voice-isolate-dpcrn-v8"
+    service = WebService()
+    expected = 0.9 if dry_blend is None else dry_blend
+
+    def infer(*, inputs, parameters):
+        assert parameters == ({} if dry_blend is None else {"dry_blend": dry_blend})
+        return SimpleNamespace(
+            outputs={"audio": inputs["audio"] * (1 - expected)},
+            metadata={"dry_blend": expected},
+        )
+
+    monkeypatch.setattr(service, "_runtime", lambda *_: SimpleNamespace(
+        sample_rate=16_000, model=service.zoo.get(model_id), infer=infer
+    ))
+    payload = {**request(), "model_id": model_id}
+    if dry_blend is not None:
+        payload.update(
+            kind="world_sweep",
+            dry_blend=dry_blend,
+            axes=[
+                {"parameter": "noise_gain_change_db", "values": [0]},
+                {"parameter": "interferer_gain_change_db", "values": [0]},
+            ],
+        )
+    job = wait(service, service.submit_world(payload))
+    assert job["status"] == "succeeded", job["error"]
+    result = job["result"]
+    if dry_blend is not None:
+        assert result["request"]["dry_blend"] == dry_blend
+        result = result["cells"][0]["result"]
+    assert result["model"]["dry_blend"] == expected
+    microphone, output = (
+        sf.read(io.BytesIO(service.run_output(result["run_id"], track).data), dtype="float32")[0]
+        for track in ("input", "aligned")
+    )
+    np.testing.assert_array_equal(output, microphone * (1 - expected))
+
+
+def test_world_rejects_invalid_voice_isolation_dry_blend():
+    service = WebService()
+    for bad_value in (True, None, "0.9", 0.09, 1.01, float("nan"), float("inf")):
+        with pytest.raises(WebServiceError, match="dry_blend must be between"):
+            service.submit_world({
+                **request(), "model_id": "voice-isolate-dpcrn-v8", "dry_blend": bad_value,
+            })
+    with pytest.raises(WebServiceError, match="dry_blend requires a voice isolation model"):
+        service.submit_world({**request(), "dry_blend": 0.9})
+    with pytest.raises(WebServiceError, match="dry_blend requires a voice isolation model"):
+        service.submit_world({
+            **request(), "model_id": "noise-suppression-dpcrn-mamba-v3", "dry_blend": 0.9,
+        })
 
 
 def test_world_job_package_replays_and_exports(tmp_path):
@@ -291,6 +347,21 @@ def test_overview_reports_the_scene_limits_and_every_room_type():
         if tr["transducer_id"].startswith("speaker")
     ]
     assert set(talkers) == {"speech_human"}
+
+
+def test_world_examples_have_playable_assets_and_complete_speech():
+    from puresound.web.world import load_assets
+
+    service = WebService()
+    overview = service.world_overview()
+    for scene in overview["presets"].values():
+        spec = validate_request({"scene": scene})
+        clips = load_assets(spec, {}, service.static_dir, None)
+        for source in spec.sources:
+            clip = clips[source.asset_id]
+            assert np.isfinite(clip).all() and np.any(clip)
+            if source.role != "noise":
+                assert len(clip) <= round((spec.duration_s - source.start_s) * spec.sample_rate)
 
 
 def test_world_speech_samples_keep_the_complete_original_utterance():

@@ -16,12 +16,22 @@ from puresound.audio.rir.scene.schema import (
     SceneObject,
 )
 
-PRESETS = ("approach", "exchange", "turn", "occlusion", "busy")
+DEMO_ROOMS = {
+    "typing": "office",
+    "rainy_window": "living_room",
+    "cafe": "meeting_room",
+    "interruption": "office",
+    "lesson": "classroom",
+    "roundtable": "meeting_room",
+}
+PRESETS = ("approach", "exchange", "turn", "occlusion", "busy", *DEMO_ROOMS)
 
 
-def world_preset(name="approach", *, duration_s=10.0, seed=0, room_type="office"):
+def world_preset(name="approach", *, duration_s=10.0, seed=0, room_type=None):
     if name not in PRESETS:
         raise ValueError("unknown world preset")
+    if room_type is None:
+        room_type = DEMO_ROOMS.get(name, "office")
     dims = [6.0, 5.0, 3.0]
     kind, surfaces, materials, _ = sample_materialized_shoebox(
         dims, np.random.default_rng(seed), room_type=room_type
@@ -46,27 +56,66 @@ def world_preset(name="approach", *, duration_s=10.0, seed=0, room_type="office"
         (d / 2, [1.8, 2.1, 1.5], 160),
         (d, [3.4, 1.3, 1.5], 150),
     ]
-    a = tracks[name]
-    b = (
-        [(0, [4.6, 3.3, 1.5], 180), (d, [1.7, 3.1, 1.5], 180)]
-        if name == "exchange"
-        else [(0, [4.8, 3.8, 1.5], 180)]
-    )
-    defs = [
-        ("speaker-a", "speaker-a", a, "target", 0),
-        ("speaker-b", "speaker-b", b, "interferer", -6),
-        ("noise", "fan", [(0, [3.5, 1, 0.8], 0)], "noise", -12),
-    ]
-    if name == "busy":
-        # Two people talk by the far wall, a fan runs and a humming machine
-        # is wheeled across the room behind them.
+    starts = {}
+    if name == "typing":
         defs = [
-            defs[0],
-            ("talker-c", "speaker-b", [(0, [4.7, 3.9, 1.5], 200)], "interferer", -6),
-            ("talker-d", "speaker-a-2", [(0, [3.6, 4.3, 1.5], 260)], "interferer", -9),
-            ("noise", "fan", [(0, [3.5, 1.0, 0.8], 0)], "noise", -15),
-            ("noise-2", "hum", [(0, [5.4, 0.8, 0.4], 0), (d, [5.4, 4.2, 0.4], 0)], "noise", -18),
+            ("speaker-c", "speaker-c", [(0, [1.65, 2.5, 1.4], 180)], "target", 0),
+            ("keyboard", "keyboard", [(0, [1.3, 2.15, 0.8], 0)], "noise", -4),
         ]
+    elif name == "rainy_window":
+        defs = [
+            ("speaker-d", "speaker-d", tracks["approach"], "target", 0),
+            ("rain", "rain", [(0, [5.7, 3.4, 1.8], 0)], "noise", -3),
+            ("traffic", "traffic", [(0, [5.7, 0.5, 1], 0), (d, [5.7, 4.5, 1], 0)], "noise", 0),
+        ]
+    elif name == "cafe":
+        defs = [
+            ("speaker-e", "speaker-e", [(0, [1.75, 2.5, 1.35], 180)], "target", 0),
+            ("speaker-d", "speaker-d", [(0, [2.6, 1.4, 1.35], 145)], "interferer", -3),
+            ("dishes", "cafe-dishes", [(0, [1.3, 3.3, 0.9], 0)], "noise", -3),
+            ("crowd", "babble", [(0, [3.2, 3.9, 1.5], 0)], "noise", 0),
+        ]
+        starts = {"speaker-d": 0.2 * d}
+    elif name == "interruption":
+        defs = [
+            ("speaker-f", "speaker-f", tracks["turn"], "target", 0),
+            ("phone", "phone-ring", [(0, [1.3, 3, 0.9], 0)], "noise", -2),
+        ]
+        starts = {"phone": 0.35 * d}
+    elif name == "lesson":
+        defs = [
+            ("speaker-g", "speaker-g", [(0, [1.8, 2.5, 1.5], 180), (d, [4.5, 3.5, 1.5], 195)], "target", 0),
+            ("steps", "footsteps", [(0, [2, 0.4, 0.15], 0), (d, [2, 4.6, 0.15], 0)], "noise", 0),
+        ]
+    elif name == "roundtable":
+        defs = [
+            ("speaker-h", "speaker-h", [(0, [1.75, 2.5, 1.4], 180)], "target", 0),
+            ("speaker-c", "speaker-c", [(0, [1.4, 1.25, 1.4], 108)], "interferer", -2),
+            ("speaker-e", "speaker-e", [(0, [1.4, 3.75, 1.4], 252)], "interferer", -2),
+        ]
+        starts = {"speaker-c": 0.25 * d, "speaker-e": 0.55 * d}
+    else:
+        a = tracks[name]
+        b = (
+            [(0, [4.6, 3.3, 1.5], 180), (d, [1.7, 3.1, 1.5], 180)]
+            if name == "exchange"
+            else [(0, [4.8, 3.8, 1.5], 180)]
+        )
+        defs = [
+            ("speaker-a", "speaker-a", a, "target", 0),
+            ("speaker-b", "speaker-b", b, "interferer", -6),
+            ("noise", "fan", [(0, [3.5, 1, 0.8], 0)], "noise", -12),
+        ]
+        if name == "busy":
+            # Two people talk by the far wall, a fan runs and a humming machine
+            # is wheeled across the room behind them.
+            defs = [
+                defs[0],
+                ("talker-c", "speaker-b", [(0, [4.7, 3.9, 1.5], 200)], "interferer", -6),
+                ("talker-d", "speaker-a-2", [(0, [3.6, 4.3, 1.5], 260)], "interferer", -9),
+                ("noise", "fan", [(0, [3.5, 1.0, 0.8], 0)], "noise", -15),
+                ("noise-2", "hum", [(0, [5.4, 0.8, 0.4], 0), (d, [5.4, 4.2, 0.4], 0)], "noise", -18),
+            ]
     sources = tuple(
         DynamicSource(
             sid,
@@ -74,7 +123,8 @@ def world_preset(name="approach", *, duration_s=10.0, seed=0, room_type="office"
             tuple(MotionKeyframe(t, tuple(p), yaw) for t, p, yaw in keys),
             role,
             gain,
-            repeat=True,
+            start_s=starts.get(sid, 0),
+            repeat=sid != "phone",
         )
         for sid, asset, keys, role, gain in defs
     )

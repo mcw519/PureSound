@@ -82,6 +82,33 @@ test("initial propagation delay is exact and seeking clears pending history", ()
   assert.ok(preview.block(4800).left.every(value => value === 0));
 });
 
+test("a reflection arrives after the direct sound and pans from the wall", () => {
+  const preview = worklet();
+  preview.send({ sources: [pose({ reflections: [pose({ gain: 0.4, pan: 1, delay: 0.02 })] })] });
+  preview.block(4800);
+  const { left, right } = preview.block(480, [0.5]);
+  near(left[0], 0.5);
+  assert.ok(right.subarray(0, 320).every(value => value < 1e-8));
+  near(right[320], 0.2);
+});
+
+test("the room tail decays, has stereo variation, and clears on a seek", () => {
+  function tail(reverb) {
+    const preview = worklet();
+    preview.send({ reverb, sources: [pose()] });
+    preview.block(4800);
+    return { preview, ...preview.block(12800, [0.5]) };
+  }
+  const room = tail(0.7);
+  const dry = tail(0);
+  const rms = channel => Math.sqrt(channel.reduce((sum, value) => sum + value ** 2, 0) / channel.length);
+  assert.ok(room.left[475] > 0.01 && room.right[475] < 1e-8);
+  assert.ok(rms(room.left.slice(1600, 3200)) > 20 * rms(room.left.slice(11000)));
+  assert.ok(dry.left.slice(1).every(value => value === 0));
+  room.preview.send({ reset: true, reverb: 0.7, sources: [pose()] });
+  assert.ok(room.preview.block(4800).left.every(value => value === 0));
+});
+
 test("occlusion low-pass is -3 dB at cutoff and attenuates the highs", () => {
   const rate = 48000;
   const preview = worklet({ rate });

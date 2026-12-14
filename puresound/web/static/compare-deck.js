@@ -330,11 +330,12 @@
     }
 
     /* Tracks ---------------------------------------------------------------- */
-    setTracks(specs) {
+    setTracks(specs, { reveal = [] } = {}) {
       this.stop();
       this.tracks = specs.map((spec) => ({ ...spec, buffer: null, samples: null, bytes: null, peak: 0, rms: 0, error: null }));
       const defaults = this.listeningEnabled ? this.tracks.filter((track) => track.levelReference || track.defaultVisible || track.id === "aligned") : this.tracks;
       this.visibleTracks = new Set((this.savedVisibility || defaults.map((track) => track.id)).filter((id) => this.track(id)));
+      for (const id of reveal) if (this.track(id)) this.visibleTracks.add(id);
       if (!this.visibleTracks.size && this.tracks.length) this.visibleTracks.add(this.tracks[0].id);
       this.selectedId = [...this.visibleTracks][0] || null;
       this.region = null;

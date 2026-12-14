@@ -30,10 +30,13 @@ ASSETS = {
     # Retain the existing scene/sample ID, but never use the verification
     # half-utterance as a world source. This is the same reader as speaker-a.
     "speaker-a-2": "samples/speaker-a-full.wav",
-    "speaker-b": "samples/speaker-b.wav",
+    **{f"speaker-{letter}": f"samples/speaker-{letter}.wav" for letter in "bcdefgh"},
     **{
         name: f"samples/pipeline/noise/{name}.wav"
-        for name in ("fan", "babble", "clatter", "hum", "pink", "rumble")
+        for name in (
+            "fan", "babble", "clatter", "hum", "pink", "rumble",
+            "rain", "keyboard", "traffic", "cafe-dishes", "phone-ring", "footsteps",
+        )
     },
 }
 # Sweep parameters change every source of one role, relative to its own

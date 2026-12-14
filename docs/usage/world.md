@@ -42,6 +42,14 @@ Pick a **Starting point** in Settings:
 | Turn while talking | The target talker stays put and turns away from the microphone and back. |
 | Walk behind a screen | The target talker walks behind a screen that blocks the direct sound. |
 | Busy room | The target talker walks past two other talkers who stand still; a fan runs and a humming machine crosses the room. |
+| Typing during a call | A seated talker speaks close to the microphone with a keyboard just below it. |
+| Rain by the window | The talker approaches and retreats as traffic passes a rainy window. |
+| Café conversation | A second voice joins over nearby dishes and background chatter. |
+| Phone interruption | A phone rings beside the microphone as the talker turns away. |
+| Classroom footsteps | The teacher walks away while footsteps cross the classroom. |
+| Three-way discussion | Two more voices enter from opposite sides at 25% and 55% of the scene. |
+
+The audio selector offers eight English readers and twelve noises. Voices C–H come from [LibriSpeech test-clean](https://www.openslr.org/12/) (Panayotov et al., 2015, [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). Complete utterances are peak-normalized to −3 dBFS. See the recording IDs in `tools/build_world_voices.py`.
 
 ### Sources
 
@@ -190,6 +198,8 @@ below one at each frequency. The preview uses a simplified obstruction filter.
 **Live preview** runs in a browser AudioWorklet on localhost or HTTPS. It follows the moving sources and microphone, approximating direct sound with distance gain, propagation delay, directionality, stereo panning and a low-pass filter behind obstacles. It omits reflected paths, the reverberant tail, microphone electronics and model inference. Use **S** for solo and **M** for mute. Multiple tracks can play solo together, and mute takes priority. **Loop preview** repeats the scene. Switch between **A · Dry** and **B · Spatial** at the same playback position. These controls never change the exported scene or scores.
 
 For a V2 server render, **Standard** uses 10 ms geometry and 40 ms filter steps. **Reference** uses 5 ms and 20 ms, halves the late pose spacing to 0.5 m, samples turns every 30°, and uses 32 delay lines, order-6 FDN filters and a 257-tap air filter. Both presets use fixed sampling. They preserve materials, obstacle acoustics and the device. Changing a resolution parameter can show **Custom**. Scene JSON stores the effective settings. Reference is a denser numerical configuration, not measured ground truth.
+
+For Voice Isolation, **Microphone mix-in** sets the share of the aligned microphone signal in the scored output (0–90%). The default is 10%. Set it to 0% to evaluate the model alone. For `world_render` and `world_sweep`, the optional top-level `dry_blend` is the model share, so 10% microphone uses `0.9` and 0% uses `1.0`. The result records the applied value in `model.dry_blend`.
 
 You can keep editing during a single render. When the submitted scene, assets, model or comparison settings differ from the editor, the result is marked outdated and its scores stay hidden. Render again or explicitly restore the rendered scene and model. Limit-map sweeps still lock editing while they run.
 

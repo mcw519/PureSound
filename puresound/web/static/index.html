@@ -433,8 +433,13 @@
                   </div>
                   <div class="world-transport">
                     <button class="button button-secondary button-icon button-small" id="world-play" type="button" aria-label="Play" data-i18n-attr="aria-label" disabled>▶</button>
-                    <div class="world-timeline"><input class="range" id="world-timeline" type="range" min="0" max="10" step="0.01" value="0" aria-label="Scene time" data-i18n-attr="aria-label" /><div class="world-ticks" id="world-ticks" aria-hidden="true"></div></div>
+                    <div class="world-timeline">
+                      <input class="range" id="world-timeline" type="range" min="0" max="10" step="0.01" value="0" aria-label="Scene time" data-i18n-attr="aria-label" />
+                      <div class="world-ticks" id="world-ticks" aria-hidden="true"></div>
+                      <div class="world-failure-ticks" id="world-failure-ticks" aria-hidden="true" hidden></div>
+                    </div>
                     <output class="world-clock" id="world-clock">0.00 s</output>
+                    <div class="world-failure-status" id="world-failure-status" hidden></div>
                   </div>
                   <div class="world-edit-actions world-preview">
                     <button class="button button-secondary button-small" id="world-preview" type="button" aria-pressed="false" data-i18n>Live preview</button>
@@ -444,7 +449,7 @@
                       <button type="button" data-audition="space" aria-pressed="true" data-i18n>B · Spatial</button>
                     </div>
                   </div>
-                  <p class="panel-help"><span data-i18n>A quick approximation in this browser, without echoes, reverberation or the model. Solo, mute and A/B change only what you hear here, never the scores.</span><span data-world-help="preview"></span></p>
+                  <p class="panel-help"><span data-i18n>A quick room approximation with reflections and reverb. Solo, mute and A/B affect preview only. Render to hear the model.</span><span data-world-help="preview"></span></p>
                   <div class="world-readout" id="world-readout"></div>
                   <details class="world-tracks" open>
                     <summary data-i18n>Scene tracks</summary>
@@ -488,6 +493,7 @@
                   <div class="world-panel-head">
                     <div><p class="eyebrow" data-i18n>Result</p><h2 class="world-result-title" id="world-result-title"></h2></div>
                     <div class="world-result-actions">
+                      <button class="button button-secondary button-small" id="world-pin" type="button" disabled data-i18n>Pin as baseline</button>
                       <button class="button button-secondary button-small" id="world-device" type="button" hidden><span class="button-spinner" aria-hidden="true"></span><span data-i18n>Run on this device</span></button>
                       <a class="button button-secondary button-small" id="world-edit-package" download="scene-edit.zip" hidden><span data-i18n>Editable ZIP</span> ↓</a>
                       <a class="button button-secondary button-small" id="world-package" download="scene.zip" hidden><span data-i18n>Full ZIP</span> ↓</a>
@@ -496,7 +502,9 @@
                   <div class="world-cell-banner" id="world-cell-banner" hidden></div>
                   <div class="world-policy-row"><span class="world-policy-label"><span data-i18n>Score against</span><span data-world-help="policy"></span></span><div class="segmented" data-world-policy role="radiogroup" aria-label="Score against" data-i18n-attr="aria-label"></div></div>
                   <p class="panel-help" id="world-policy-help"></p>
+                  <p class="form-note" id="world-interpretation" role="status"></p>
                   <div class="world-stats" id="world-stats"></div>
+                  <div class="world-comparison" id="world-baseline" hidden></div>
                   <div class="world-levels" id="world-levels" hidden></div>
                   <p class="form-note" id="world-result-note"></p>
                   <div class="world-failures" id="world-failures" hidden></div>
