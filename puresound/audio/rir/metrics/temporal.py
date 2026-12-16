@@ -18,6 +18,14 @@ from puresound.audio.rir.metrics.core import (
 )
 
 
+def _energy_ratio_db(early: float, late: float) -> float:
+    if late <= 0.0:
+        return float("inf")
+    # Keep the historical numerator floor. Forming the quotient first
+    # can overflow even when both energies and their dB ratio are finite.
+    return 10.0 * (math.log10(max(early, 1e-12)) - math.log10(late))
+
+
 def compute_drr_db(
     rir: Any,
     sample_rate: int,
@@ -43,9 +51,7 @@ def compute_drr_db(
     direct_end = min(peak + window, x.size)
     direct_energy = float(np.square(x[peak:direct_end], dtype=np.float64).sum())
     reverb_energy = float(np.square(x[direct_end:], dtype=np.float64).sum())
-    if reverb_energy <= 0.0:
-        return float("inf")
-    return 10.0 * math.log10(max(direct_energy, 1e-12) / reverb_energy)
+    return _energy_ratio_db(direct_energy, reverb_energy)
 
 
 def clarity_db(
@@ -70,9 +76,7 @@ def clarity_db(
     )
     early_energy = float(np.square(x[peak:boundary], dtype=np.float64).sum())
     late_energy = float(np.square(x[boundary:], dtype=np.float64).sum())
-    if late_energy <= 0.0:
-        return float("inf")
-    return 10.0 * math.log10(max(early_energy, 1e-12) / late_energy)
+    return _energy_ratio_db(early_energy, late_energy)
 
 
 def schroeder_decay_db(
