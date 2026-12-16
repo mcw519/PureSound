@@ -3,9 +3,9 @@
 The edge sequences come from a 3-D visibility graph. Path delays use actual
 polyline lengths. Each route is one equivalent knife edge: its magnitude is
 the Fresnel half-plane field ``|(1 + j) / 2 - F(v)| / sqrt(2)`` at the route's
-total excess length, ``v = sqrt(4 * excess / wavelength)``. The routes past the
-two sides of a screen then add to the Fresnel-Kirchhoff field of that screen
-(see ``occlusion``), and as there the diffracted share is ``1 - t`` for an
+total excess length, ``v = sqrt(4 * excess / wavelength)``. For a symmetric thin screen
+the two equal-delay routes approximate the strip field magnitude. The
+diffracted share is ``1 - t`` for an
 amplitude transmission ``t``. This approximation does not model wedge phase
 or material-dependent edge impedance.
 """
@@ -196,6 +196,12 @@ def _directivity(scene, direct, departure, arrival):
     return gains, band
 
 
+def _knife_edge_pressure(excess: float, frequencies: np.ndarray, sound_speed: float) -> np.ndarray:
+    """Shadow-side pressure magnitude for nonnegative path excess in metres."""
+    sine, cosine = fresnel(np.sqrt(4.0 * excess * frequencies / sound_speed))
+    return np.hypot(0.5 - cosine, 0.5 - sine) / math.sqrt(2.0)
+
+
 def _route_event(scene, direct, route, points, edges):
     vertices = np.asarray([points[i] for i in route])
     steps = np.diff(vertices, axis=0)
@@ -220,8 +226,7 @@ def _route_event(scene, direct, route, points, edges):
     # Half pressure at grazing incidence. Closely spaced bends of a thick
     # object count once, through the excess length of the whole detour.
     excess = max(0.0, distance - float(np.linalg.norm(vertices[-1] - vertices[0])))
-    sine, cosine = fresnel(np.sqrt(4.0 * excess * frequencies / direct.sound_speed_m_s))
-    pressure = opaque * np.hypot(0.5 - cosine, 0.5 - sine) / math.sqrt(2.0)
+    pressure = opaque * _knife_edge_pressure(excess, frequencies, direct.sound_speed_m_s)
     if not np.any(pressure):
         return None
     gains, directivity_band = _directivity(scene, direct, departure, arrival)

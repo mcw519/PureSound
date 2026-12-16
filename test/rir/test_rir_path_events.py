@@ -466,6 +466,33 @@ def test_shoebox_enumerates_the_image_lattice_with_exact_folded_paths(
         assert folded_distance == pytest.approx(expected_distance, abs=1e-12)
 
 
+def test_each_shoebox_bounce_reflects_only_the_normal_component():
+    events = _events(max_order=5).events
+    direct = next(event for event in events if not event.surface_ids)
+    for event in events:
+        if not event.surface_ids:
+            continue
+        vertices = np.array([SOURCE, *event.interaction_points_m, RECEIVER])
+        legs = np.diff(vertices, axis=0)
+        lengths = np.linalg.norm(legs, axis=1)
+        directions = legs / lengths[:, None]
+        assert event.delay_s > direct.delay_s
+        assert event.delay_s * SOUND_SPEED == pytest.approx(sum(lengths), abs=1e-12, rel=0)
+        # Independently reconstruct the image by reflecting in chronological
+        # order, without using the lattice translation or parity formula.
+        image = SOURCE.copy()
+        for i, boundary in enumerate(event.surface_ids):
+            axis, plane, _ = BOUNDARY_AXIS_PLANE_NORMAL[boundary]
+            assert vertices[i + 1, axis] == plane
+            outgoing = directions[i].copy()
+            outgoing[axis] *= -1
+            np.testing.assert_allclose(directions[i + 1], outgoing, atol=1e-11, rtol=0)
+            image[axis] = 2 * plane - image[axis]
+        np.testing.assert_allclose(
+            RECEIVER - image, directions[-1] * event.distance_m, atol=1e-11, rtol=0
+        )
+
+
 def test_no_image_above_max_order_comes_closer_than_the_next_order_shell():
     rng = np.random.default_rng(3)
     for _ in range(20):

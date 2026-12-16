@@ -495,25 +495,31 @@ def augment_scene_path_events_with_interactions(
                 scene, [obj for _, obj in intersections]
             )
             if energy_transmission > 0.0:
+                # Nested or overlapping prisms can interleave their endpoints.
+                # Keep the energy product per object, but order hits per ray.
+                hits = sorted(
+                    (
+                        (parameter, f"{obj.object_id}:{side}")
+                        for interval, obj in intersections
+                        for parameter, side in zip(interval, ("entry", "exit"))
+                    ),
+                    key=lambda hit: hit[0],
+                )
                 points = []
                 surface_ids = []
-                for interval, scene_object in intersections:
-                    points.extend(
-                        [
-                            (
-                                source + interval[0] * direct_vector
-                            ).tolist(),
-                            (
-                                source + interval[1] * direct_vector
-                            ).tolist(),
-                        ]
-                    )
-                    surface_ids.extend(
-                        [
-                            f"{scene_object.object_id}:entry",
-                            f"{scene_object.object_id}:exit",
-                        ]
-                    )
+                group_ids = []
+                group = -1
+                group_start = 0
+                for parameter, surface_id in hits:
+                    point = source + parameter * direct_vector
+                    if not points or not np.allclose(
+                        point, points[group_start], rtol=0.0, atol=1e-10
+                    ):
+                        group_start = len(points)
+                        group += 1
+                    points.append(point.tolist())
+                    surface_ids.append(surface_id)
+                    group_ids.append(group)
                 pressure_transmission = math.sqrt(energy_transmission)
                 departure_band = _departure_band_gain(
                     scene, direct.source_id, direct.source_directivity_id, direct.departure_direction_unit
@@ -541,7 +547,7 @@ def augment_scene_path_events_with_interactions(
                         ),
                         surface_ids=surface_ids,
                         interaction_types=["transmission"] * len(points),
-                        interaction_group_ids=list(range(len(points))),
+                        interaction_group_ids=group_ids,
                         interaction_points_m=points,
                         incidence_cosines=[1.0] * len(points),
                         gain_spectrum=ComplexPathGainSpectrum.constant(

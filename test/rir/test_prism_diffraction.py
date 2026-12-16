@@ -4,10 +4,10 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from scipy.special import fresnel
+from scipy.special import erfcx, fresnel
 
 from puresound.audio.rir.path_events import generate_scene_shoebox_path_events, render_path_events
-from puresound.audio.rir.path_events.prism_diffraction import _Prism
+from puresound.audio.rir.path_events.prism_diffraction import _Prism, _knife_edge_pressure
 from puresound.audio.rir.render.dynamic import render_dynamic_scene
 from puresound.audio.rir.scene.dynamic import DynamicRenderSettings, DynamicSceneSpec
 from puresound.audio.rir.scene.schema import Pose
@@ -109,3 +109,34 @@ def test_prisms_and_torso_shadow_replay_a_moving_scene():
     np.testing.assert_allclose(audio, replay.audio()["input"], atol=1e-6)
     other = render_dynamic_scene(replace(spec, render_settings=replace(settings, occlusion="visibility")), assets)
     assert not np.allclose(audio, other.audio()["input"])
+
+
+def test_grazing_to_deep_shadow():
+    # Choose units so v² = frequency. The complex erfc scaling has unit modulus.
+    v = np.r_[0.0, np.geomspace(1e-10, 100.0, 2048)]
+    pressure = _knife_edge_pressure(1.0, v**2, 4.0)
+    reference = abs(erfcx((1 - 1j) * np.sqrt(np.pi) * v / 2)) / 2
+    np.testing.assert_allclose(pressure, reference, atol=2e-14, rtol=1e-12)
+    assert pressure[0] == pytest.approx(0.5)
+    assert np.all((pressure >= 0) & (pressure <= 0.5 + 1e-15))
+    assert np.all(2 * np.diff(pressure) ** 2 <= np.diff(v) ** 2 + 1e-15)
+
+
+@pytest.mark.parametrize("transmission", [0.0, 0.25, 0.81, 1.0])
+def test_two_bends_share_one_pressure_factor(transmission):
+    room = room_with_screen()
+    screen = replace(room.objects[0], transmission=transmission, absorption=0.0)
+    events = routes(replace(room, objects=[screen]))
+    assert len(events) == (0 if transmission == 1 else 2)
+    for event in events:
+        assert len(event.interaction_points_m) == 2
+        f = np.asarray(event.band_gain.frequencies_hz)
+        k = f / event.sound_speed_m_s
+        excess = event.distance_m - 3.0
+        assert excess > 0
+        reference = abs(erfcx((1 - 1j) * np.sqrt(np.pi * excess * k))) / 2
+        gain = np.asarray(event.band_gain.magnitude)
+        np.testing.assert_allclose(
+            gain, (1 - np.sqrt(transmission)) * reference, atol=1e-13
+        )
+        assert np.all(3 * event.gain_spectrum.real[0] * gain <= 0.5)
