@@ -51,6 +51,9 @@ class MaterialSpectrum:
             raise ValueError("material spectrum center frequencies must be increasing")
         if not all(math.isfinite(value) for value in (*centers, *values, *uncertainty)):
             raise ValueError("material spectrum values must be finite")
+        # Distinct floats can collapse to a single knot in np.interp's coordinates.
+        if len(centers) > 1 and np.any(np.diff(np.log2(centers)) <= 0):
+            raise ValueError("material spectrum centers must remain distinct in log frequency")
         if uncertainty and len(uncertainty) != len(values):
             raise ValueError("material uncertainty must be empty or match spectrum length")
         if any(value < 0.0 for value in uncertainty):

@@ -26,6 +26,13 @@ def spectral_room():
     return replace(room, sources=[source], objects=[screen], materials={**room.materials, screen.material_id: material})
 
 
+def test_duplicate_log_knots_cannot_hide_an_overfull_low_frequency_band():
+    # With transmission 0.5, np.interp at both knots would see absorption
+    # 0.1, while the constant left extension uses 0.8 (total loss 1.3).
+    with pytest.raises(ValueError, match="distinct in log frequency"):
+        MaterialSpectrum([1000.0, np.nextafter(1000.0, np.inf)], [0.8, 0.1])
+
+
 def test_passivity_at_knots_and_between_misaligned_bands():
     room = spectral_room()
     material = room.materials[room.objects[0].material_id]

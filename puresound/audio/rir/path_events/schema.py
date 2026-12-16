@@ -17,7 +17,10 @@ import numpy as np
 from scipy.optimize import brentq, least_squares
 
 from puresound.audio.rir.contracts import RIRAlgorithm
-from puresound.audio.rir.physics.impedance.admittance import FirstOrderRelaxationAdmittance
+from puresound.audio.rir.physics.impedance.admittance import (
+    FirstOrderRelaxationAdmittance,
+    _reflection_ratio,
+)
 from puresound.audio.rir.scene.schema import RoomSceneV2
 from puresound.audio.rir.physics.wave.source_convention import (
     FREE_FIELD_1_OVER_R_RIR_CONVENTION,
@@ -225,10 +228,9 @@ def locally_reacting_reflection_coefficient(
         raise ValueError("normalized admittance must be finite")
     if not math.isfinite(cosine) or not 0.0 < cosine <= 1.0:
         raise ValueError("incidence cosine must lie in (0, 1]")
-    denominator = cosine + admittance
-    if abs(denominator) <= 1e-15:
+    if admittance.real < 0 and abs(cosine + admittance) <= 1e-15:
         raise ValueError("reflection coefficient denominator is zero")
-    return complex((cosine - admittance) / denominator)
+    return _reflection_ratio(cosine, admittance)
 
 
 def _finite_float_list(name: str, values: Iterable[float]) -> list[float]:

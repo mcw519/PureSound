@@ -1127,6 +1127,22 @@ def characteristic_impedance_pa_s_m(
     return density * sound_speed
 
 
+def _reflection_ratio(reference: float, load: complex) -> complex:
+    """Evaluate (reference - load)/(reference + load) at finite inputs."""
+    # Complex division can overflow internally even if the ratio is bounded.
+    # Scale both operands together only at the extremes of the float range.
+    if not math.isfinite(reference) or reference <= 0:
+        raise ValueError("reflection reference must be finite and positive")
+    scale = max(reference, abs(load.real), abs(load.imag))
+    if scale > 1e150 or scale < 1e-150:
+        reference /= scale
+        load = complex(load.real / scale, load.imag / scale)
+    denominator = reference + load
+    if denominator == 0:
+        raise ValueError("reflection coefficient denominator is zero")
+    return (reference - load) / denominator
+
+
 def normal_incidence_reflection_coefficient(
     surface_impedance_pa_s_m: complex | float,
     air_density_kg_m3: float,
@@ -1148,11 +1164,11 @@ def normal_incidence_reflection_coefficient(
     )
     if math.isnan(impedance.real) or math.isnan(impedance.imag):
         raise ValueError("surface impedance cannot contain NaN")
-    if math.isinf(abs(impedance)):
+    if not cmath.isfinite(impedance):
         return complex(1.0, 0.0)
     if impedance.real < 0.0:
         raise ValueError("a passive surface impedance cannot have a negative real part")
-    return complex((impedance - z0) / (impedance + z0))
+    return -_reflection_ratio(z0, impedance)
 
 
 def normal_incidence_absorption_coefficient(

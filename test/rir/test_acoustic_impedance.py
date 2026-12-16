@@ -5,6 +5,7 @@ import math
 import numpy as np
 import pytest
 
+from puresound.audio.rir.path_events import locally_reacting_reflection_coefficient
 from puresound.audio.rir.physics.impedance import admittance
 from puresound.audio.rir.physics.impedance.admittance import (
     DigitalBoundaryReflectionFilter,
@@ -24,6 +25,24 @@ from puresound.audio.rir.physics.impedance.admittance import (
 
 AIR_DENSITY = 1.204
 SOUND_SPEED = 343.0
+
+
+@pytest.mark.parametrize("cosine", [1.0, 0.37, 1e-16, 1e-310])
+def test_passive_reflection_at_grazing_incidence(cosine):
+    for ratio in (0j, 1j, -2j, 1.0, 0.5 + 0.25j):
+        gamma = locally_reacting_reflection_coefficient(cosine * ratio, cosine)
+        assert gamma == pytest.approx((1 - ratio) / (1 + ratio), abs=1e-12)
+        assert 1 - abs(gamma)**2 == pytest.approx(
+            4 * ratio.real / abs(1 + ratio)**2, abs=1e-12
+        )
+
+
+def test_extreme_finite_impedance_and_admittance_remain_bounded():
+    load = complex(1e308, 1e308)
+    assert locally_reacting_reflection_coefficient(load, 1.0) == pytest.approx(-1)
+    assert normal_incidence_reflection_coefficient(load, AIR_DENSITY, SOUND_SPEED) == pytest.approx(1)
+    with pytest.raises(ValueError, match="denominator"):
+        locally_reacting_reflection_coefficient(-0.5, 0.5)
 
 
 def test_first_order_batch_polynomials_match_scalar_at_normal_and_grazing_angles():
@@ -351,3 +370,88 @@ def test_angle_reflection_filter_impulse_matches_its_transfer_function():
             reflection_filter.frequency_response(float(frequencies[index])),
             abs=1e-10,
         )
+
+
+@pytest.mark.parametrize("rate", [16000.0, 48000.0])
+def test_relaxation_exact_warp_and_digital_endpoints(rate):
+    model = PassiveMultiPoleAdmittance(
+        normalized_admittance_static=0.03,
+        pole_frequencies_hz=(0.06 * rate, 0.35 * rate),
+        normalized_admittance_lowpass=(0.6, 0.05),
+        normalized_admittance_highpass=(0.2, 0.8),
+    )
+    b, a = digital_normalized_admittance_filter(model, rate)
+    for ratio in (0, 0.06, 0.25, 0.35, 0.49, 0.5):
+        delay = cmath.exp(-2j * math.pi * ratio)
+        actual = np.polynomial.polynomial.polyval(
+            delay, b
+        ) / np.polynomial.polynomial.polyval(delay, a)
+        expected = (
+            model.normalized_admittance_infinite
+            if ratio == 0.5
+            else model.normalized_admittance(rate * math.tan(math.pi * ratio) / math.pi)
+        )
+        assert actual == pytest.approx(expected, abs=2e-13, rel=0)
+
+
+@pytest.mark.parametrize("ratio,quality", [(0.01, 0.25), (0.125, 80.0), (0.49, 12.0)])
+def test_prewarped_peak_and_poles(ratio, quality):
+    rate = 48000.0
+    peak = 2.5
+    model = PassiveResonantAdmittance(
+        normalized_admittance_static=0.0,
+        resonance_frequencies_hz=(ratio * rate,),
+        quality_factors=(quality,),
+        peak_normalized_admittances=(peak,),
+    )
+    ((b0, b1, b2, a1, a2),) = model.digital_biquad_coefficients(rate)
+    a = math.tan(math.pi * ratio)
+    d = a / quality
+    expected = np.array([peak * d, 0, -peak * d, 2 * (a * a - 1), 1 - d + a * a]) / (
+        1 + d + a * a
+    )
+    np.testing.assert_allclose([b0, b1, b2, a1, a2], expected, rtol=2e-14, atol=1e-15)
+    assert np.all(np.abs(np.roots([1, a1, a2])) < 1)
+    assert model.digital_normalized_admittance(ratio * rate, rate) == pytest.approx(
+        peak, abs=2e-11, rel=0
+    )
+
+
+def test_parallel_prewarp_passivity_on_and_outside_unit_circle():
+    rate = 48000.0
+    static = 0.03
+    ratios, qualities, peaks = (0.08, 0.39), (3.0, 24.0), (0.8, 1.4)
+    model = PassiveResonantAdmittance(
+        normalized_admittance_static=static,
+        resonance_frequencies_hz=tuple(r * rate for r in ratios),
+        quality_factors=qualities,
+        peak_normalized_admittances=peaks,
+    )
+    b, a = digital_normalized_admittance_filter(model, rate)
+    assert np.all(np.abs(np.roots(a)) < 1)
+    cosine = 0.013
+    reflection = digital_locally_reacting_reflection_filter(model, cosine, rate)
+    assert reflection.maximum_pole_magnitude < 1
+    for radius in (1.0, 1.01, 2.0):
+        z = radius * np.exp(1j * np.linspace(0, np.pi, 1025))
+        z[-1] = -radius
+
+        def response(num, den):
+            return np.polynomial.polynomial.polyval(
+                1 / z, num
+            ) / np.polynomial.polynomial.polyval(1 / z, den)
+
+        actual = response(b, a)
+        expected = np.full_like(z, static)
+        for ratio, quality, peak in zip(ratios, qualities, peaks):
+            # Each resonance has a different bilinear rate.
+            mask = z != -1
+            s = (z[mask] - 1) / (z[mask] + 1) / math.tan(math.pi * ratio)
+            expected[mask] += peak * s / quality / (1 + s / quality + s * s)
+        np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=0)
+        assert actual.real.min() >= -1e-13
+        gamma = response(reflection.numerator, reflection.denominator)
+        np.testing.assert_allclose(
+            gamma, (cosine - expected) / (cosine + expected), atol=2e-12, rtol=0
+        )
+        assert np.abs(gamma).max() <= 1 + 1e-12
