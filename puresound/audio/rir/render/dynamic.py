@@ -99,6 +99,8 @@ def transport(signals, delay_samples, length, *, block_size=4096):
         # A constant delay is a time-invariant filter: convolve with its kernel.
         start, kernel = windowed_sinc_kernel(float(delay[0]))
         moved = np.zeros(values.shape[:-1] + (length,))
+        if start >= length:
+            return moved
         full = fftconvolve(np.atleast_2d(values), kernel[None, :], axes=-1)
         lo, hi = max(start, 0), min(length, start + full.shape[-1])
         moved.reshape(-1, length)[:, lo:hi] = full[:, lo - start : hi - start]

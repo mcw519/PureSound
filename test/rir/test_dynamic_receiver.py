@@ -30,6 +30,34 @@ def setup_receiver():
     return spec, assets
 
 
+def test_receiver_speed_tolerance_is_independent_of_segment_duration():
+    spec, _ = setup_receiver()
+    mic = np.array(spec.room.mic_pos)
+    with pytest.raises(ValueError, match="receiver speed"):
+        replace(spec, receiver_keyframes=(MotionKeyframe(1e-12, tuple(mic + [5e-10, 0, 0])),))
+
+
+def test_receiver_delay_at_speed_limit_matches_closed_form():
+    spec, _ = setup_receiver()
+    mic = np.array(spec.room.mic_pos)
+    environment = replace(spec.room.environment, sound_speed_m_s=250.0)
+    spec = replace(
+        spec,
+        room=replace(spec.room, environment=environment),
+        receiver_keyframes=(MotionKeyframe(0.5, tuple(mic + [1, 0, 0])),),
+    )
+    context = dynamic._RenderContext(spec, spec.render_settings, {}, spec.sample_rate, 512)
+    times = np.linspace(0, 0.48, 100)
+    images = np.tile(mic + [2, 0, 0], (len(times), 1))
+    delay, _ = context.reception(images, times)
+    # 250 d = 2 - 2(t + d). Initial delay uses the microphone at t=0.
+    expected = (2 - 2 * times) / 252
+    bound = (2 / 250) ** 6 * np.abs(2 / 250 - expected)
+    assert np.all(np.abs(delay - expected) <= bound + 1e-16)
+    assert np.all(delay >= 0)
+    assert np.all(np.diff(times + delay) > 0)
+
+
 def test_moving_receiver_doppler_and_roundtrip():
     spec, assets = setup_receiver()
     spec = replace(spec, receiver_keyframes=(MotionKeyframe(4, (2.6, 2.5, 1.4)),))

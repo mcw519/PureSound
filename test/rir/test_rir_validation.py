@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -38,6 +39,20 @@ def test_emission_time_of_a_constant_speed_approach_is_closed_form():
     t = np.linspace(0.1, 1.5, 50)
     c = ENVIRONMENT.sound_speed_m_s
     assert approach.emission_times(t) == pytest.approx((t - 3 / c) / (1 - 1 / c), abs=1e-12)
+
+
+@pytest.mark.parametrize("velocity", [-2.0, 2.0])
+def test_emission_bound_at_speed_limits(velocity):
+    track = ((0.0, 5.0), (2.0, 5.0 + 2 * velocity))
+    moving = replace(case(track), environment=EnvironmentConfig(sound_speed_m_s=250.0))
+    reception = np.linspace(0.1, 1.9, 100)
+    root = (250 * reception - 5) / (250 + velocity)
+    emission = moving.emission_times(reception)
+    bound = (abs(velocity) / 250) ** 8 * np.abs(reception - root)
+    # At this scale the exact iteration error is smaller than float64 roundoff.
+    assert np.all(np.abs(emission - root) <= bound + 4 * np.spacing(reception))
+    assert np.all(emission <= reception)
+    assert np.all(np.diff(emission) > 0)
 
 
 def test_moving_score_recovers_lag_snr_and_modulation():

@@ -9,11 +9,10 @@ is amplitude-modulated at the rate its fractional part cycles.  A windowed
 sinc keeps the response flat almost to Nyquist for every fraction (Laakso et
 al., "Splitting the unit delay", IEEE SPM 1996).
 
-With the defaults (32 taps, Kaiser beta 6) the magnitude stays within 0.01 dB
-up to 0.875 x Nyquist (7 kHz at 16 kHz) for every fraction.  The kernel is
-symmetric, so a delayed impulse rings for ``half_width - 1`` samples before
-its arrival; that is the band-limited representation of the arrival, not a
-causality violation of the modelled sound.
+With the defaults (32 taps, Kaiser beta 6), the sampled response deviates
+by about 0.0123 dB or less through 0.875 x Nyquist on the regression grid.
+Support starts at floor(delay) - 15 and ends at floor(delay) + 16. Short
+delays may require clipping before sample zero or a forward-only kernel.
 """
 
 from __future__ import annotations
@@ -136,11 +135,12 @@ def fractional_read(
     beta: float = WINDOWED_SINC_BETA,
     block_size: int = 4096,
 ) -> np.ndarray:
-    """Read ``signals`` at fractional sample ``positions``; outside reads zero.
+    """Read ``signals`` at fractional sample ``positions`` with zero padding.
 
     ``signals`` is ``(N,)`` or ``(channels, N)``; every channel is read at
     the same positions.  Taps come from a phase table with linear
-    interpolation between adjacent phases (error below -120 dB).
+    interpolation between adjacent phases. Reads vanish when the entire
+    kernel misses the signal.
     """
     values = np.asarray(signals, dtype=np.float64)
     single = values.ndim == 1

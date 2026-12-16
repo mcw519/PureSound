@@ -314,7 +314,8 @@ class DynamicSceneSpec:
                 start, stop = np.array(a.position_m), np.array(b.position_m)
                 if np.any(stop <= 0) or np.any(stop >= dims):
                     raise ValueError("receiver must remain inside the room")
-                if np.linalg.norm(stop-start) > MAX_SPEED_M_S*(b.time_s-a.time_s)+1e-9:
+                # Keep the tolerance in m/s even for very short segments.
+                if np.linalg.norm(stop - start) > (MAX_SPEED_M_S + 1e-9) * (b.time_s - a.time_s):
                     raise ValueError("receiver speed exceeds the limit")
                 if any(obj.contains_point(stop) or (np.linalg.norm(stop-start) > 1e-10 and segment_intersects_scene_object(start, stop, obj))
                        for obj in self.room.objects):
