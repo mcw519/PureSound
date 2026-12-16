@@ -15,6 +15,7 @@ from puresound.audio.rir.physics.impedance.admittance import (
 from puresound.audio.rir.physics.wave.fdtd import (
     BOUNDARIES,
     FDTDReferenceConfig,
+    _staggered_spatial_symbol,
     absorption_to_impedance,
     fdtd_discrete_plane_wave_reflection,
     impedance_to_absorption,
@@ -73,6 +74,70 @@ FOURTH_ORDER = {
     "spatial_derivative_order": 4,
 }
 FOURTH_ORDER_3D = {**FOURTH_ORDER, "near_wall_closure": "third_order_one_sided"}
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf])
+@pytest.mark.parametrize("field", [
+    "room_dim_m", "grid_spacing_m", "duration_s", "sound_speed_m_s", "air_density_kg_m3",
+])
+def test_nonfinite_grid_and_medium_parameters_are_rejected(field, value):
+    with pytest.raises(ValueError, match="finite"):
+        FDTDReferenceConfig(**{field: (value, 2.5, 2.0) if field == "room_dim_m" else value})
+
+
+def test_rigid_3d_mode_preserves_staggered_energy_near_cfl_limit():
+    # Highest cell-centered cosine mode on an anisotropic rigid grid.
+    dims = np.array([0.81, 0.72, 0.58])
+    cells = np.array([8, 7, 6])
+    spacing = dims / cells
+    cfl = 0.999
+    speed = 343.0
+    dt = cfl / (speed * np.linalg.norm(1 / spacing))
+    steps = 512
+    config = FDTDReferenceConfig(
+        room_dim_m=tuple(dims), grid_spacing_m=0.1, duration_s=(steps - 0.5) * dt,
+        cfl=cfl, sound_speed_m_s=speed, source_position_m=(0.2, 0.2, 0.2),
+        receiver_position_m=(0.4, 0.4, 0.4),
+    )
+    phase = np.pi * (cells - 1) / cells
+    x, y, z = [np.cos((np.arange(n) + 0.5) * w) for n, w in zip(cells, phase)]
+    mode = np.einsum("i,j,k->kji", x, y, z)
+    impulse = np.zeros(steps)
+    impulse[0] = 1
+    result = simulate_fdtd_reference(
+        config, boundary_absorption=0.0, source_signal=impulse,
+        source_spatial_weights_zyx=mode, receiver_spatial_weights_zyx=mode / np.sum(mode**2),
+        remove_output_dc=False,
+    )
+    k = 2 * speed * dt * np.linalg.norm(np.sin(phase / 2) / spacing)
+    p = result.rir
+    # Recover v from successive pressure samples, independently of the
+    # velocity update. The impulse sets p[0]=1 with zero initial velocity.
+    v = np.r_[0.0, -np.diff(p) / k]
+    assert result.time_step_s == pytest.approx(dt, rel=1e-14)
+    np.testing.assert_allclose(np.diff(v), k * p[:-1], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(p*p + v*v + k*p*v, 1, atol=1e-11, rtol=0)
+
+
+@pytest.mark.parametrize("order,maximum", [(2, 1.0), (4, 7 / 6)])
+def test_interior_symbol_limit_and_critical_mode(order, maximum):
+    phases = np.linspace(-np.pi / 2, np.pi / 2, 257)
+    symbols = [_staggered_spatial_symbol(t, 1.0, order) for t in phases]
+    assert max(map(abs, symbols)) == pytest.approx(maximum)
+    # Only the isolated worst-case mode is stepped outside the solver's
+    # allowed CFL range. Its coupling k is twice the interior Courant number.
+    for courant in (0.999, 1.0, 1.001):
+        k = 2 * courant
+        p, v = 1.0, 0.0
+        for _ in range(128):
+            v += k*p
+            p -= k*v
+        if courant < 1:
+            assert p*p + v*v <= 2 / (2-k)
+        elif courant == 1:
+            assert (p, v) == (257, -256)
+        else:
+            assert abs(p) > 1e5
 
 
 def test_absorption_impedance_conversion_round_trips():

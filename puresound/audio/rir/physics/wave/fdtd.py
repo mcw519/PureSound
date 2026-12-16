@@ -53,6 +53,11 @@ class FDTDReferenceConfig:
     near_wall_closure: str = "second_order"
 
     def __post_init__(self) -> None:
+        if not all(math.isfinite(value) for value in (
+            *self.room_dim_m, self.grid_spacing_m, self.duration_s,
+            self.sound_speed_m_s, self.air_density_kg_m3,
+        )):
+            raise ValueError("FDTD grid, duration and medium parameters must be finite")
         if len(self.room_dim_m) != 3 or any(value <= 0.0 for value in self.room_dim_m):
             raise ValueError("room dimensions must be three positive values")
         if self.grid_spacing_m <= 0.0 or self.duration_s <= 0.0:
