@@ -36,8 +36,16 @@ def effective_crossover_match_band(
             raise ValueError(
                 "crossover_match_band_hz must contain crossover_hz"
             )
-    lo_hz = max(20.0, min(float(lo_hz), nyquist * 0.95))
-    hi_hz = max(lo_hz + 1.0, min(float(hi_hz), nyquist * 0.99))
+    # Keep the usual guard bands unless they would exclude the crossover.
+    fc = float(config.crossover_hz)
+    floor = 20.0 if fc > 20.0 else 0.7 * fc
+    lo_hz = max(floor, min(float(lo_hz), nyquist * 0.95))
+    ceiling = nyquist * 0.99
+    if ceiling <= fc:
+        ceiling = fc + (nyquist - fc) / 2
+    hi_hz = min(ceiling, max(lo_hz + 1.0, float(hi_hz)))
+    if not 0 < lo_hz < fc < hi_hz < nyquist:
+        raise ValueError("cannot represent a match band around crossover_hz below Nyquist")
     return float(lo_hz), float(hi_hz)
 
 

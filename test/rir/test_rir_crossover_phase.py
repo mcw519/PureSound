@@ -4,7 +4,11 @@ import numpy as np
 import pytest
 
 from puresound.audio.rir.contracts import HybridRIRConfig
-from puresound.audio.rir.render.crossover import hybrid_crossover
+from puresound.audio.rir.render.crossover import (
+    effective_crossover_match_band,
+    hybrid_crossover,
+    hybrid_crossover_with_metadata,
+)
 from puresound.audio.rir.render.high_frequency import (
     PyroomacousticsHighFrequencyBackend,
 )
@@ -42,6 +46,45 @@ def _config():
         match_crossover_energy=False,
         rir_algorithm="v2",
     )
+
+
+@pytest.mark.parametrize("fc", [10, 20, 1000, 7970])
+def test_match_band_keeps_crossover_inside_frequency_limits(fc):
+    config = replace(_config(), crossover_hz=fc, match_crossover_energy=True)
+    lo, hi = effective_crossover_match_band(config)
+    assert 0 < lo < fc < hi < config.sample_rate / 2
+    impulse = np.zeros((1, config.num_samples))
+    impulse[0, 0] = 1
+    _, metadata = hybrid_crossover_with_metadata(impulse, impulse, config)
+    assert metadata["low_band_gain_by_channel"] == pytest.approx([1.0])
+
+
+@pytest.mark.parametrize("fc", [250, 1000, 3200])
+def test_lr4_complex_response_matches_warped_butterworth_pair(fc):
+    config = replace(_config(), crossover_hz=fc)
+    impulse = np.zeros((1, config.num_samples))
+    impulse[0, 0] = 1
+    zero = np.zeros_like(impulse)
+    low = np.fft.rfft(hybrid_crossover(impulse, zero, config)[0].astype(float))
+    high = np.fft.rfft(hybrid_crossover(zero, impulse, config)[0].astype(float))
+    freq = np.fft.rfftfreq(config.num_samples, 1 / config.sample_rate)
+    # Nyquist is the limit x -> infinity; check it via the all-pass sum.
+    x = np.tan(np.pi * freq[:-1] / config.sample_rate) / np.tan(np.pi * fc / config.sample_rate)
+    denominator = 1 - x**2 + 1j * np.sqrt(2) * x
+    np.testing.assert_allclose(low[:-1], 1 / denominator**2, atol=2e-7, rtol=0)
+    np.testing.assert_allclose(high[:-1], x**4 / denominator**2, atol=2e-7, rtol=0)
+    np.testing.assert_allclose(abs(low + high), 1, atol=2e-7, rtol=0)
+
+
+@pytest.mark.parametrize("delay", [0, 4, 8, 12, 16])
+def test_lr4_relative_delay_at_crossover(delay):
+    config = replace(_config(), crossover_hz=1000)
+    impulse = np.zeros((1, config.num_samples))
+    impulse[0, 0] = 1
+    output = hybrid_crossover(impulse, np.roll(impulse, delay, axis=-1), config)
+    omega = 2 * np.pi * config.crossover_hz / config.sample_rate
+    response = output[0] @ np.exp(-1j * omega * np.arange(config.num_samples))
+    assert abs(response) == pytest.approx(abs(np.cos(omega * delay / 2)), abs=2e-7)
 
 
 def test_close_first_wall_reflection_preserves_physical_notch():

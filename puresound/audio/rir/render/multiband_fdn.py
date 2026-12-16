@@ -157,7 +157,9 @@ class MultibandFDNDesign:
                 "target_rt60_s": float(self.target_rt60_s[index]),
                 "minimum_loop_gain": float(np.min(gains)),
                 "maximum_loop_gain": float(np.max(gains)),
-                "feedback_operator_2norm": float(np.max(gains)),
+                "feedback_operator_2norm": float(
+                    np.linalg.norm(self.feedback_matrix * gains, ord=2)
+                ),
             }
         result: dict[str, Any] = {
             "policy": MULTIBAND_FDN_POLICY,
@@ -410,6 +412,11 @@ def _validate_design(design: MultibandFDNDesign) -> None:
         raise ValueError("feedback matrix must be orthogonal")
     if np.any(design.loop_gains <= 0.0) or np.any(design.loop_gains >= 1.0):
         raise ValueError("every loop gain must lie strictly between zero and one")
+    # ||A diag(g)||² <= (1 + ||AᵀA - I||) max(g)². Near unity the
+    # orthogonality tolerance alone can exceed the attenuation margin.
+    peak = float(np.max(design.loop_gains))
+    if orthogonality_error * peak**2 >= (1 - peak) * (1 + peak):
+        raise ValueError("feedback attenuation must exceed the orthogonality error bound")
     if not math.isclose(
         float(np.sum(np.square(design.band_weights))),
         1.0,
