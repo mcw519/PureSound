@@ -84,7 +84,7 @@ def main() -> int:
     parser.add_argument("--sample-rate", type=int, default=16000)
     parser.add_argument("--duration", type=float, default=1.2)
     parser.add_argument("--source-index", type=int, default=0)
-    parser.add_argument("--max-order", type=int, default=4)
+    parser.add_argument("--max-order", type=int, help="Fixed image order (default: automatic)")
     parser.add_argument("--delay-lines", type=int, default=16)
     parser.add_argument("--plane-waves", type=int, default=128)
     parser.add_argument("--seed", type=int, default=20260731)

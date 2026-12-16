@@ -394,6 +394,55 @@ def render_path_events_ambisonic(
     return ambisonic
 
 
+def _transition_energy_target(
+    signal: np.ndarray,
+    early: np.ndarray,
+    start: int,
+    end: int,
+    sample_rate: int,
+    targets: Mapping[float, float],
+) -> tuple[float, dict[str, float | int | str]]:
+    """Infer the finite tail from the energy retained by the early taper."""
+    if not targets or any(not 0 < float(hz) < math.inf for hz in targets):
+        raise ValueError("FDN center frequencies must be finite and positive")
+    rt60_values = np.asarray(list(targets.values()), dtype=np.float64)
+    if not np.all(np.isfinite(rt60_values)) or np.any(rt60_values <= 0):
+        raise ValueError("material RT60 targets must be finite and positive")
+
+    # A very short taper or a gap in the path train provides no useful
+    # estimate of diffuse power. Keep the terminal estimator in that case.
+    retained = signal[start:end] * early[start:end]
+    measured = float(retained @ retained)
+    short = end - start < sample_rate / min(map(float, targets))
+    if short or measured == 0.0:
+        legacy, info = extrapolated_path_tail_energy_target(
+            signal, start, sample_rate, targets
+        )
+        info["fallback"] = (
+            "less_than_one_lowest_band_cycle" if short else "silent_transition"
+        )
+        return legacy, info
+
+    # For expected energy A exp(-alpha*n), solve for A using exactly
+    # the cosine-squared weights of the coherent branch. Integrate only
+    # to the record boundary and never discard known path energy.
+    rt60 = float(np.median(rt60_values))
+    alpha = 6.0 * math.log(10.0) / (sample_rate * rt60)
+    weights = np.square(early[start:end])
+    window = float(weights @ np.exp(-alpha * np.arange(end - start)))
+    total = math.expm1(-alpha * (signal.size - start)) / math.expm1(-alpha)
+    finite = float(signal[start:] @ signal[start:])
+    target = max(finite, measured * (total / window))
+    return target, {
+        "policy": "cosine_weighted_transition_rt60.v1",
+        "effective_rt60_s": rt60,
+        "finite_energy": finite,
+        "extrapolated_energy": target - finite,
+        "retained_energy": measured,
+        "modeled_retained_fraction": window / total,
+    }
+
+
 def couple_receiver_array_early_late(
     coherent_rirs: Any,
     spatial_late_rirs: Any,
@@ -403,9 +452,12 @@ def couple_receiver_array_early_late(
     mixing_time_s: float = 0.024,
     transition_duration_s: float = 0.016,
     target_rt60_s_by_hz: Mapping[float, float] | None = None,
+    tail_energy_policy: str = "transition",
 ) -> SpatialEarlyLateRender:
     """Couple synchronized receiver PathEvents to synchronized spatial tails."""
 
+    if tail_energy_policy not in ("transition", "terminal"):
+        raise ValueError("tail_energy_policy must be transition or terminal")
     coherent_input = np.asarray(coherent_rirs, dtype=np.float64)
     late_input = np.asarray(spatial_late_rirs, dtype=np.float64)
     if coherent_input.ndim != 2 or coherent_input.shape != late_input.shape:
@@ -448,6 +500,11 @@ def couple_receiver_array_early_late(
         if target_rt60_s_by_hz is None:
             target_energy = finite_target
             extrapolation = None
+        elif tail_energy_policy == "transition":
+            target_energy, extrapolation = _transition_energy_target(
+                coherent_input[receiver_index], early, start, end, sample_rate,
+                target_rt60_s_by_hz,
+            )
         else:
             target_energy, extrapolation = extrapolated_path_tail_energy_target(
                 coherent_input[receiver_index],
@@ -492,12 +549,17 @@ def couple_receiver_array_early_late(
             for index, (_center, start, _end) in enumerate(transition_rows)
         ]
     )
+    # Channel-wise sums and the concatenated dot product can round in
+    # opposite directions when the finite path energy sets the floor.
+    aggregate_target = max(
+        float(sum(target_energies)), float(np.dot(original_tails, original_tails))
+    )
     shared_gain, aggregate_energy = energy_preserving_diffuse_gain(
         original_tails,
         coherent_tails,
         diffuse_tails,
         0,
-        target_energy=float(sum(target_energies)),
+        target_energy=aggregate_target,
     )
     diffuse_components *= shared_gain
     output = coherent_components + diffuse_components

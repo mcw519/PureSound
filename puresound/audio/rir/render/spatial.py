@@ -24,6 +24,7 @@ from puresound.audio.rir.path_events import (
     material_absorption_relaxation_models,
     render_path_events,
 )
+from puresound.audio.rir.path_events.geometry import shoebox_first_image_above_order_distance
 from puresound.audio.rir.scene.schema import RoomSceneV2
 from puresound.audio.rir.render.spatial_late_field import (
     SpatialEarlyLateRender,
@@ -103,19 +104,45 @@ def _direct_sample(event_set: PathEventSet, sample_rate: int) -> int:
     return int(round(direct.delay_s * sample_rate))
 
 
+def _spatial_order(
+    dimensions: np.ndarray,
+    source: np.ndarray,
+    receivers: np.ndarray,
+    mixing_distance: float,
+) -> tuple[int, bool]:
+    """Cover the direct-relative mixing horizon in an elongated shoebox.
+
+    Test bounded image shells instead of allocating a lattice proportional
+    to the whole room length. Use one order for the array and FOA origin.
+    """
+    order = 4
+    if max(dimensions[:2]) < 3 * min(dimensions[:2]):
+        return order, False
+    for receiver in receivers:
+        radius = np.linalg.norm(receiver - source) + mixing_distance
+        while shoebox_first_image_above_order_distance(
+            dimensions, source, receiver, order
+        ) <= radius:
+            if order == 10:
+                return order, True
+            order += 1
+    return order, False
+
+
 def render_room_scene_spatial_rir(
     scene: RoomSceneV2,
     *,
     sample_rate: int = 16000,
     duration_s: float = 1.2,
     source_index: int = 0,
-    max_order: int = 4,
+    max_order: int | None = None,
     mixing_time_s: float = 0.024,
     transition_duration_s: float = 0.016,
     delay_line_count: int = 16,
     plane_wave_count: int = 128,
     seed: int = 20260731,
-    minimum_fdn_center_hz: float = 500.0,
+    minimum_fdn_center_hz: float = 125.0,
+    tail_energy_policy: str = "transition",
     material_reference_frequency_hz: float = 1000.0,
     decoder: AmbisonicBinauralDecoder | None = None,
 ) -> SpatialRoomRIRRender:
@@ -125,7 +152,14 @@ def render_room_scene_spatial_rir(
     default of ``generate_hybrid_rir``.  Coherent direct/early paths are
     generated per receiver.  A single passive material-derived FDN drives one
     shared isotropic plane-wave late field, which is then coupled with exact
-    early preservation and per-channel post-transition energy matching.
+    early preservation and shared post-transition energy matching.
+    The spatial FDN uses octave centers from 125 through 4000 Hz subject
+    to Nyquist. The transition taper estimates late energy by default.
+    Set tail_energy_policy="terminal" for the previous extrapolation.
+    Set minimum_fdn_center_hz=500 for the original band set.
+    An explicit max_order is a hard limit. With None, empty rooms with
+    horizontal aspect ratio >= 3 use orders 4–10 to reach the mixing
+    center. Other rooms retain order 4.
     """
 
     if sample_rate <= 0:
@@ -134,6 +168,19 @@ def render_room_scene_spatial_rir(
         raise ValueError("duration_s must be finite and positive")
     if not 0 <= int(source_index) < len(scene.sources):
         raise ValueError("source_index is outside the scene source list")
+    positions = np.asarray([r.pose.position_m for r in scene.receivers], dtype=np.float64)
+    receiver_centroid = positions.mean(axis=0)
+    automatic = max_order is None
+    capped = False
+    if automatic:
+        max_order = 4
+        if not scene.objects:
+            max_order, capped = _spatial_order(
+                np.asarray(scene.dimensions_m),
+                np.asarray(scene.sources[int(source_index)].pose.position_m),
+                np.vstack((positions, receiver_centroid)),
+                float(scene.environment.sound_speed_m_s) * float(mixing_time_s),
+            )
     if not 0 <= int(max_order) <= 20:
         raise ValueError("max_order must be in [0, 20]")
     sample_count = max(3, int(round(float(duration_s) * sample_rate)))
@@ -204,13 +251,6 @@ def render_room_scene_spatial_rir(
 
     # FOA early paths use an omnidirectional reference at the array centroid,
     # matching the fixed reference used by the plane-wave late field.
-    receiver_centroid = np.mean(
-        np.asarray(
-            [receiver.pose.position_m for receiver in scene.receivers],
-            dtype=np.float64,
-        ),
-        axis=0,
-    )
     reference_receiver = replace(
         scene.receivers[0],
         transducer_id=f"{scene.receivers[0].transducer_id}:foa-centroid",
@@ -255,7 +295,7 @@ def render_room_scene_spatial_rir(
     )
     ambisonic_direct_sample = _direct_sample(ambisonic_event_set, sample_rate)
 
-    target_centers = (500.0, 1000.0, 2000.0, 4000.0)
+    target_centers = (125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0)
     target_rt60 = {
         float(key): air_adjusted_rt60_s(
             float(value),
@@ -302,6 +342,7 @@ def render_room_scene_spatial_rir(
         mixing_time_s=float(mixing_time_s),
         transition_duration_s=float(transition_duration_s),
         target_rt60_s_by_hz=target_rt60,
+        tail_energy_policy=tail_energy_policy,
     )
     ambisonic_coupling = couple_receiver_array_early_late(
         coherent_ambisonic,
@@ -311,6 +352,7 @@ def render_room_scene_spatial_rir(
         mixing_time_s=float(mixing_time_s),
         transition_duration_s=float(transition_duration_s),
         target_rt60_s_by_hz=target_rt60,
+        tail_energy_policy=tail_energy_policy,
     )
     binaural = (
         render_ambisonic_brir(
@@ -334,6 +376,8 @@ def render_room_scene_spatial_rir(
         "sample_count": int(sample_count),
         "duration_s": float(duration_s),
         "max_path_event_order": int(max_order),
+        "path_order_policy": "automatic" if automatic else "fixed",
+        "automatic_order_capped": capped,
         "direct_samples": direct_samples,
         "ambisonic_origin_receiver_id": reference_receiver.transducer_id,
         "ambisonic_origin_position_m": receiver_centroid.astype(float).tolist(),
@@ -342,6 +386,7 @@ def render_room_scene_spatial_rir(
             f"{center:g}": value for center, value in target_rt60.items()
         },
         "mixing_time_s": float(mixing_time_s),
+        "tail_energy_policy": tail_energy_policy,
         "transition_duration_s": float(transition_duration_s),
         "plane_wave_count": int(plane_wave_count),
         "seed": int(seed),
