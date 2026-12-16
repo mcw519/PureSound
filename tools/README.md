@@ -6,6 +6,7 @@ imported by `puresound` and are not part of the runtime package.
 
 | Tool | Use |
 |---|---|
+| [`evaluate_cavora.py`](evaluate_cavora.py) | [Compare spatial RIRs with Cavora simulations](#cavora-rir-450) |
 | [`evaluate_world_rir.py`](evaluate_world_rir.py) | Compare simulated responses with measured classroom RIRs |
 | [`search_world.py`](search_world.py) | [Search and replay model failures](../docs/usage/world_regression.md) |
 | [`build_world_dataset.py`](build_world_dataset.py) | [Generate isolated audio splits](../docs/usage/world_regression.md) |
@@ -145,3 +146,164 @@ Relative timing subtracts the offset at 30x00y to cancel recording latency.
 Octave metrics use each band's own peak. Bias is simulated minus measured.
 Inspect missing counts before interpreting MAE. Noise-compensated decay fits
 can be unavailable when a recording lacks enough usable decay range.
+
+## Cavora RIR-450
+
+Download the [test Parquet](https://huggingface.co/datasets/KEJIACT/Cavora-RIR/resolve/d3d33ddf9961f98dafa820068fa774f1fcd6dc84/releases/rir-450/parquet/test-00000-of-00001.parquet)
+from [KEJIACT/Cavora-RIR](https://huggingface.co/datasets/KEJIACT/Cavora-RIR)
+([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)). This comparison
+derives new metrics from simulated WAVs. It does not redistribute audio.
+
+```sh
+python -m tools.evaluate_cavora /tmp/test-00000-of-00001.parquet /tmp/cavora-report.json
+```
+
+For the test split the tool checks the release SHA-256 and remeasures all 30 WAVs.
+Only nine omni channel-zero sources are paired. Fifteen horn presets and
+six other source channels are excluded to avoid substituting a different
+radiation pattern. Each of the three empty shoeboxes has one omni and
+two cardioid receivers across its three paired examples. The asset ZIP
+was checked separately for geometry. The pinned Parquet supplies the
+dimensions, wall absorption and scattering, positions, receiver axes,
+temperature, humidity, sound speed and seeds.
+
+PureSound uses `render_room_scene_spatial_rir` at 48 kHz for 3 seconds
+with order 3 early reflections and a selectable spatial FDN lower center. Both signals
+use the nearest geometric arrival sample, a 2.5 ms DRR window, v2 fits
+and no noise compensation. The published Cavora metrics use a separate
+protocol. Bias is PureSound minus Cavora. Missing fits are excluded per
+metric. This small simulator comparison cannot establish physical accuracy.
+
+### Initial test results (500 Hz lower center)
+
+| Metric | Pairs | Bias | MAE |
+|---|---:|---:|---:|
+| drr_db | 9 | +3.2131 | 3.2542 |
+| c50_db | 9 | +5.0045 | 5.0045 |
+| c80_db | 9 | +5.2265 | 5.2265 |
+| edt_s | 8 | -0.0905 | 0.1062 |
+| t20_s | 9 | -0.1793 | 0.1793 |
+| t30_s | 9 | -0.2170 | 0.2170 |
+| t20_125hz_s | 9 | -0.7568 | 0.7568 |
+| t20_250hz_s | 9 | -0.5327 | 0.5327 |
+| t20_500hz_s | 9 | -0.1860 | 0.1920 |
+| t20_1000hz_s | 9 | -0.1973 | 0.2152 |
+| t20_2000hz_s | 9 | -0.1943 | 0.1943 |
+| t20_4000hz_s | 9 | -0.1314 | 0.1314 |
+| t20_8000hz_s | 9 | -0.0534 | 0.1008 |
+
+The corridor has the largest mean C50 difference (+10.25 dB). The
+largest T20 gaps occur at 125 and 250 Hz, below the original spatial
+FDN target centers of 500–4000 Hz. This comparison does not isolate a cause.
+Use validation rooms for tuning and reserve new rooms for confirmation.
+
+### Low-frequency spatial FDN comparison
+
+The new spatial default includes 125 and 250 Hz. Pass
+`minimum_fdn_center_hz=500` to the Python renderer for the original bands.
+The standalone hybrid high-frequency backend is unchanged.
+
+The [validation Parquet](https://huggingface.co/datasets/KEJIACT/Cavora-RIR/resolve/d3d33ddf9961f98dafa820068fa774f1fcd6dc84/releases/rir-450/parquet/validation-00000-of-00001.parquet)
+contains 50 responses. We require six material entries and a volume
+matching the bounding box, excluding the L-shaped and furnished office
+geometries. Nine source-compatible pairs remain in the living room,
+rectangular room and meeting room. Repeat for the test split above.
+The test results are a recheck of previously inspected rooms.
+
+```sh
+for hz in 500 125; do
+    python -m tools.evaluate_cavora /tmp/validation-00000-of-00001.parquet "/tmp/cavora-$hz.json" --minimum-fdn-center-hz "$hz" --tail-energy-policy terminal
+done
+```
+
+Mean absolute T20 differences in milliseconds, nine pairs per split.
+Each run uses the same input seeds. Changing the number of bands also
+changes the assignment of random carriers and shared gain.
+
+| Octave (Hz) | Validation old | Validation new | Test old | Test new |
+|---|---:|---:|---:|---:|
+| 125 | 797.8 | 79.3 | 756.8 | 163.4 |
+| 250 | 451.6 | 56.9 | 532.7 | 213.7 |
+| 500 | 109.5 | 63.0 | 192.0 | 178.9 |
+| 1000 | 75.2 | 68.1 | 215.2 | 221.8 |
+| 2000 | 98.0 | 98.1 | 194.3 | 181.3 |
+| 4000 | 84.3 | 89.8 | 131.4 | 135.6 |
+| 8000 | 37.1 | 37.2 | 100.8 | 104.9 |
+
+### Spatial early and late energy
+
+With the 125 Hz lower center fixed, compare the previous terminal-window
+extrapolation and the new transition estimator on either split.
+
+```sh
+for policy in terminal transition; do
+    python -m tools.evaluate_cavora /tmp/validation-00000-of-00001.parquet "/tmp/$policy.json" --tail-energy-policy "$policy"
+done
+```
+
+The transition policy measures coherent energy under the squared cosine
+taper. It divides by the fraction of an exponential energy envelope retained
+under that taper, using the median material RT60 and the actual record length.
+The finite rendered tail sets a lower bound. Silent windows and windows
+shorter than one cycle of the lowest target band use the terminal policy.
+A single gain per array still accounts for coherent/diffuse interference.
+Use `tail_energy_policy="terminal"` to reproduce the previous renderer.
+
+Mean absolute differences against Cavora for nine pairs per split
+(eight test pairs for EDT), terminal → transition. Validation informed
+the estimator choice. The test rooms were previously inspected.
+
+| Metric | Validation | Test |
+|---|---:|---:|
+| DRR (dB) | 1.62 → 1.37 | 3.23 → 2.98 |
+| C50 (dB) | 2.57 → 1.59 | 4.61 → 3.33 |
+| C80 (dB) | 2.23 → 1.40 | 4.57 → 3.51 |
+| EDT (ms) | 104 → 76 | 91 → 89 |
+| T20 (ms) | 56 → 48 | 174 → 150 |
+| T30 (ms) | 92 → 82 | 200 → 179 |
+| T20 at 125 Hz (ms) | 79 → 89 | 163 → 168 |
+| T20 at 250 Hz (ms) | 57 → 57 | 214 → 235 |
+
+A few strong reflections can dominate the estimated power. Meeting-room
+C50 MAE rose from 3.11 to 3.44 dB on validation. Corridor C50 MAE fell
+from 10.06 to 7.12 dB on test and remains the largest discrepancy.
+
+### Corridor reflection order
+
+The original Cavora benchmark fixes order 3 to match the dataset's image
+order. The spatial renderer previously defaulted to order 4. Explicit
+orders still take precedence. Automatic order uses the geometry of
+object-free shoeboxes with a horizontal long-to-short ratio of at least
+3. For every receiver and the FOA centroid, the first omitted image must
+be farther away than the direct distance plus sound speed times mixing
+time, unless the shared order reaches 10. This covers image centers up to
+the nominal mixing time, subject to the generator's edge exclusions.
+Metadata reports the selected order and whether the cap limited coverage.
+The aspect threshold and cap are engineering choices. Additional image
+paths cost CPU time. This change leaves directional late decay unchanged.
+
+Use the four original [training shards](https://huggingface.co/datasets/KEJIACT/Cavora-RIR/tree/d3d33ddf9961f98dafa820068fa774f1fcd6dc84/releases/rir-450/parquet)
+in one directory with their original names. The tool verifies all four
+hashes. Validation contains no corridors. Compare the four training
+corridors (12 pairs) and the previously inspected test corridor (3 pairs)
+separately. Keep the 125 Hz lower center and transition estimator fixed.
+
+```sh
+for order in 3 4 auto; do
+    python -m tools.evaluate_cavora /tmp/train "/tmp/train-$order.json" --corridors --order "$order"
+    python -m tools.evaluate_cavora /tmp/test-00000-of-00001.parquet "/tmp/test-$order.json" --corridors --order "$order"
+done
+```
+
+| Split | Order | C50 MAE (dB) | C80 MAE (dB) | DRR MAE (dB) | T20 MAE (ms) |
+|---|---|---:|---:|---:|---:|
+| Train | 3 | 4.24 | 5.05 | 4.21 | 88 |
+| Train | 4 | 3.10 | 4.16 | 3.59 | 76 |
+| Train | Auto | 1.82 | 2.80 | 2.99 | 71 |
+| Test | 3 | 7.12 | 7.26 | 6.25 | 217 |
+| Test | 4 | 5.15 | 5.30 | 4.72 | 151 |
+| Test | Auto | 1.73 | 1.60 | 2.56 | 128 |
+
+The test orders were 5, 6 and 9. At 13 m the signed C50 difference changed
+from +9.95 dB at order 4 to −0.78 dB. At 1 m it changed from −2.91 to
+−3.17 dB. These simulation comparisons do not establish real-room accuracy.
